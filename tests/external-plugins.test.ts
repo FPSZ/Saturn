@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { CommandId, HostCommand, RunId, SessionId, TurnId, WorkspaceId } from '@saturn-universe/core';
+import { SATURN_PLUGIN_SDK_VERSION } from '@saturn-universe/plugin-sdk';
 import { openSqliteStore } from '@saturn-universe/storage';
 import { expect, it, vi } from 'vitest';
 import { composeRuntime } from '../apps/runtime-host/src/composition.js';
@@ -39,7 +40,11 @@ async function setup(processScenario = false) {
   await mkdir(pluginRoot, { recursive: true });
   await writeFile(
     path.join(pluginRoot, 'package.json'),
-    JSON.stringify(processScenario ? {} : { peerDependencies: { '@saturn-universe/plugin-sdk': '^0.1.0' } }),
+    JSON.stringify(
+      processScenario
+        ? {}
+        : { peerDependencies: { '@saturn-universe/plugin-sdk': `^${SATURN_PLUGIN_SDK_VERSION}` } },
+    ),
   );
   await writeFile(
     path.resolve(home, entry),
