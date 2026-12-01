@@ -8,7 +8,14 @@ function listWorkspaceProjects(root) {
   const lifecyclePnpm = process.env.npm_config_user_agent?.startsWith('pnpm/')
     ? process.env.npm_execpath
     : undefined;
-  const pnpm = process.env.SATURN_PNPM || lifecyclePnpm || 'pnpm';
+  const windowsPnpmShim =
+    process.platform === 'win32' && process.env.PNPM_HOME
+      ? path.join(process.env.PNPM_HOME, 'pnpm.cmd')
+      : undefined;
+  const pnpm =
+    process.env.SATURN_PNPM ||
+    lifecyclePnpm ||
+    (windowsPnpmShim && fs.existsSync(windowsPnpmShim) ? windowsPnpmShim : 'pnpm');
   const args = ['--recursive', 'list', '--depth', '-1', '--json'];
   const options = { cwd: root, encoding: 'utf8' };
   if (process.platform === 'win32' && (pnpm === 'pnpm' || /\.(?:cmd|bat)$/i.test(pnpm))) {
