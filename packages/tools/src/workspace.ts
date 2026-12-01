@@ -126,25 +126,42 @@ export interface WorkspaceToolsOptions {
   readonly phase2?: boolean;
 }
 
-// The local Host is the workspace owner. A process can modify several files, so its
-// approved execution shares the same write queue as atomic file replacements.
-const workspaceWriters = new Map<string, Promise<void>>();
+// Approved processes and file changes share a queue for overlapping workspace directories.
+const workspaceWriters = new Map<string, Map<string, Promise<void>>>();
 
-async function withWorkspaceWrite<T>(root: string, signal: AbortSignal, run: () => Promise<T>): Promise<T> {
-  const key = process.platform === 'win32' ? root.toLowerCase() : root;
-  const previous = workspaceWriters.get(key) ?? Promise.resolve();
+async function withWorkspaceWrite<T>(
+  root: string,
+  context: ToolContext,
+  targets: readonly string[],
+  run: () => Promise<T>,
+): Promise<T> {
+  const assigned = context.workspaceWriteDirectory;
+  const directory =
+    assigned &&
+    isContainedPath(root, assigned) &&
+    targets.every((target) => isContainedPath(assigned, target))
+      ? assigned
+      : root;
+  const rootKey = process.platform === 'win32' ? root.toLowerCase() : root;
+  const key = process.platform === 'win32' ? directory.toLowerCase() : directory;
+  let writers = workspaceWriters.get(rootKey);
+  if (!writers) workspaceWriters.set(rootKey, (writers = new Map()));
+  const previous = [...writers].flatMap(([other, pending]) =>
+    isContainedPath(other, key) || isContainedPath(key, other) ? [pending] : [],
+  );
   let release!: () => void;
   const next = new Promise<void>((resolve) => {
     release = resolve;
   });
-  workspaceWriters.set(key, next);
-  await previous;
+  writers.set(key, next);
+  await Promise.all(previous);
   try {
-    signal.throwIfAborted();
+    context.signal.throwIfAborted();
     return await run();
   } finally {
     release();
-    if (workspaceWriters.get(key) === next) workspaceWriters.delete(key);
+    if (writers.get(key) === next) writers.delete(key);
+    if (writers.size === 0) workspaceWriters.delete(rootKey);
   }
 }
 
@@ -586,7 +603,8 @@ export function createWorkspaceTools(
   ) =>
     withWorkspaceWrite(
       sandboxRoot(context.workingDirectory, targetFor(context)),
-      context.signal,
+      context,
+      [resources[1]!],
       async () => {
         if (
           JSON.stringify(await processResources(input, context.workingDirectory, targetFor(context))) !==
@@ -704,7 +722,7 @@ export function createWorkspaceTools(
         }
         const file = resolvedWorkspacePath(resource!);
         const effectiveRoot = ctx.effectiveRoot;
-        return withWorkspaceWrite(effectiveRoot, context.signal, async () => {
+        return withWorkspaceWrite(effectiveRoot, context, [file], async () => {
           const currentResolved = phase2
             ? await resolveWritableFile(context.workingDirectory, supplied, target)
             : await workspacePath(context.workingDirectory, supplied, 'file', false, false, target);
@@ -795,7 +813,7 @@ export function createWorkspaceTools(
         const target = targetFor(context);
         const file = resolvedWorkspacePath(resource!);
         const effectiveRoot = sandboxRoot(context.workingDirectory, target);
-        return withWorkspaceWrite(effectiveRoot, context.signal, async () => {
+        return withWorkspaceWrite(effectiveRoot, context, [file], async () => {
           const byteLength = Buffer.byteLength(content, 'utf8');
           if (byteLength > maxFileBytes)
             return failure('FILE_TOO_LARGE', 'Content exceeds the 256 KiB file limit');
@@ -937,7 +955,7 @@ export function createWorkspaceTools(
       async (input, context, [cwd]) => {
         const target = targetFor(context);
         const ctx = executionContext(context.workingDirectory, target);
-        return withWorkspaceWrite(ctx.effectiveRoot, context.signal, async () => {
+        return withWorkspaceWrite(ctx.effectiveRoot, context, [cwd!], async () => {
           if ((await shellResources(input, context.workingDirectory, target))[0] !== cwd)
             return failure('APPROVAL_SCOPE_CHANGED', 'Resolved shell cwd has changed');
           const invocation = ctx.backend.shellInvocation(input.command, target);
@@ -1250,10 +1268,10 @@ export function createWorkspaceTools(
           if (ctx.kind === 'container' && ctx.readonly) {
             throw new RuntimeError('SANDBOX_READONLY', 'Write operation denied in read-only sandbox');
           }
-          return withWorkspaceWrite(ctx.effectiveRoot, context.signal, async () => {
+          const targets = approvedTargets.map(resolvedWorkspacePath);
+          return withWorkspaceWrite(ctx.effectiveRoot, context, targets, async () => {
             const cwd = context.workingDirectory;
             const patches = parseTextPatch(input.input);
-            const targets = approvedTargets.map(resolvedWorkspacePath);
             const verifyTargets = async () => {
               if (JSON.stringify(await resources(input, cwd, target)) !== JSON.stringify(approvedTargets))
                 throw new RuntimeError('APPROVAL_SCOPE_CHANGED', 'Resolved patch resources have changed');

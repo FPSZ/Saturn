@@ -16,6 +16,7 @@ import {
   defaultTeamConcurrency,
   validateTeamConfig,
   validateTeamHintConfig,
+  validateWorkSubpath,
 } from '@saturn-universe/core';
 import type {
   AgentSessionId,
@@ -300,6 +301,28 @@ async function assembleRuntime(
       }
     }
   }
+  async function resolveWorkspaceAssignment({
+    runId,
+    agentSessionId,
+  }: {
+    runId: RunId;
+    agentSessionId: AgentSessionId;
+  }): Promise<{ role: 'main' | 'worker'; workSubpath?: string } | undefined> {
+    const main = await store.environmentReader.load(runId);
+    if (main.route.agentSessionId === agentSessionId) return { role: 'main' };
+    const team = await store.stateReader.team?.(runId);
+    let member = team?.members.find((candidate) => candidate.agentSessionId === agentSessionId);
+    if (!member?.parent) return undefined;
+    // A leaf inherits its parent's assignment when it omits workSubpath.
+    while (member?.parent) {
+      const env = await store.environmentReader.load(runId, member.agentSessionId);
+      const workSubpath = env.config.team?.members.find(({ id }) => id === member?.id)?.workSubpath;
+      if (workSubpath) return { role: 'worker', workSubpath: validateWorkSubpath(workSubpath) };
+      const parentId: string = member.parent;
+      member = team?.members.find(({ id }) => id === parentId);
+    }
+    return { role: 'worker' };
+  }
   const hostContext = await startHostContext(store, root, {
     ...(options.hostPlugins ? { requiredPlugins: options.hostPlugins } : {}),
     ...(options.hostPluginTimeoutMs !== undefined ? { timeoutMs: options.hostPluginTimeoutMs } : {}),
@@ -334,25 +357,7 @@ async function assembleRuntime(
           redactExportValue(status, secrets) as Readonly<Record<string, JsonValue>>,
         );
       },
-      async resolveWorkspaceAssignment({ runId, agentSessionId }) {
-        const main = await store.environmentReader.load(runId);
-        if (main.route.agentSessionId === agentSessionId) return { role: 'main' };
-        const team = await store.stateReader.team?.(runId);
-        let member = team?.members.find((candidate) => candidate.agentSessionId === agentSessionId);
-        if (!member?.parent) return undefined;
-        // The sandbox inherits a parent assignment when a leaf omits workSubpath.
-        while (member?.parent) {
-          const env = await store.environmentReader.load(runId, member.agentSessionId);
-          const workSubpath = env.config.team?.members.find(({ id }) => id === member?.id)?.workSubpath;
-          if (workSubpath) {
-            const normalized = workSubpath.trim().replaceAll('\\', '/').replace(/\/+$/, '');
-            if (normalized) return { role: 'worker', workSubpath: normalized };
-          }
-          const parentId: string = member.parent;
-          member = team?.members.find(({ id }) => id === parentId);
-        }
-        return { role: 'worker' };
-      },
+      resolveWorkspaceAssignment,
       async syncWorkspaceSubpaths(context, subpaths) {
         if (!syncWorkspaceSubpathsImpl) return { synced: [], skipped: [], partial: false };
         return syncWorkspaceSubpathsImpl(context, subpaths);
@@ -499,8 +504,25 @@ async function assembleRuntime(
     journal,
     policy: tools.policy,
     hooks,
-    isAgentIsolated: (runId, agentSessionId) =>
-      Boolean(saturnSandbox?.isAgentIsolated(runId, agentSessionId)),
+    async toolPermitScope(env) {
+      const { runId, agentSessionId } = env.route;
+      if (saturnSandbox?.isAgentIsolated(runId, agentSessionId)) return { key: `${runId}:${agentSessionId}` };
+      const sandbox = activeMode.sandbox;
+      if (sandbox && sandbox.backend !== 'host' && sandbox.scope !== 'none') return undefined;
+      const memberId = env.membership?.role === 'worker' ? env.membership.teamMemberId : undefined;
+      const workSubpath =
+        memberId &&
+        (env.config.team?.members.find(({ id }) => id === memberId)?.workSubpath ??
+          (await resolveWorkspaceAssignment(env.route))?.workSubpath);
+      const directory = env.membership?.branchWorkingDirectoryUri
+        ? path.resolve(env.workingDirectory)
+        : workSubpath
+          ? path.resolve(root, validateWorkSubpath(workSubpath))
+          : undefined;
+      if (!directory) return undefined;
+      const normalized = process.platform === 'win32' ? directory.toLowerCase() : directory;
+      return { key: `${runId}:subpath:${normalized}`, workspaceWriteDirectory: directory };
+    },
     clock,
     hash,
     id: randomUUID,
@@ -818,8 +840,8 @@ async function assembleRuntime(
   let closing = false;
   let closeTask: Promise<void> | undefined;
   async function cleanupRunProcesses(runId: string, terminalStatus?: string) {
+    executor.clearRun(runId as RunId);
     await workers.release(runId as RunId);
-    executor.clearFileSnapshots(runId as RunId);
     const processes = await processManager?.stopRun(runId);
     for (const process of processes ?? []) {
       if (process.status === 'unknown' || !process.terminationConfirmed)

@@ -1585,6 +1585,8 @@ export interface ToolContext {
   readonly executionKey: string;
   readonly workingDirectory: string;
   readonly checkpointSourceRunId?: string;
+  /** Host assignment used to serialize workspace writes within the same directory. */
+  readonly workspaceWriteDirectory?: string;
   readonly resources?: readonly string[];
   /** In-memory revisions from successful file tools, scoped to this Run and agent session. */
   readonly fileSnapshots?: Map<string, string>;

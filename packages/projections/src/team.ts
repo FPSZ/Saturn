@@ -142,19 +142,13 @@ export function planTeam(
       };
       return;
     }
-    const incomingConcurrency =
-      team.concurrency !== undefined
-        ? teamConcurrency(team)
-        : (current?.concurrency ?? teamConcurrency(team));
+    const incomingConcurrency = resolveEffectiveTeamConcurrency(team.concurrency, mainMembership.config);
     const mergedConcurrency =
       asyncCoordinator && current ? Math.max(current.concurrency, incomingConcurrency) : incomingConcurrency;
-    const cappedConcurrency = resolveEffectiveTeamConcurrency(
-      mainMembership.config.teamDefaultConcurrency !== undefined ? team.concurrency : mergedConcurrency,
-      mainMembership.config,
-    );
+    const cappedConcurrency = resolveEffectiveTeamConcurrency(mergedConcurrency, mainMembership.config);
     s.teams[runId] = {
       runId,
-      concurrency: Math.max(1, cappedConcurrency),
+      concurrency: cappedConcurrency,
       members: [mainMember, ...(current?.members.slice(1) ?? [])],
       tasks: [
         ...historicalTasks,
@@ -248,13 +242,15 @@ export function attachTeamMember(s: ProjectionState, m: RunAgent): void {
           currentTasks.some((cur) => cur.memberId === expected.memberId && cur.task === expected.task),
         )
       : canonicalJson(expectedTasks) === canonicalJson(currentTasks);
-    const concurrency =
-      rootConfig.teamDefaultConcurrency === undefined
-        ? teamConcurrency(config)
-        : resolveEffectiveTeamConcurrency(config.concurrency, rootConfig);
-    const concurrencyValid = asyncCoordinator
-      ? concurrency <= current.concurrency
-      : concurrency === current.concurrency;
+    const concurrency = resolveEffectiveTeamConcurrency(config.concurrency, rootConfig);
+    // Legacy attachments with an explicit request must also fit the projected limit before capping.
+    const legacyRequestExceedsLimit =
+      rootConfig.teamDefaultConcurrency === undefined &&
+      config.concurrency !== undefined &&
+      config.concurrency > current.concurrency;
+    const concurrencyValid =
+      !legacyRequestExceedsLimit &&
+      (asyncCoordinator ? concurrency <= current.concurrency : concurrency === current.concurrency);
     if (
       !worker ||
       !concurrencyValid ||
