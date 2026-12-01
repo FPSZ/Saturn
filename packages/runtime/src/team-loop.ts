@@ -75,9 +75,12 @@ interface Dependencies {
   id(): string;
 }
 
+export const workerStopReason = Symbol('Worker stopped by main');
+
 export interface TeamWake {
   readonly target: EventTarget;
   readonly waiters: Set<() => void>;
+  readonly workers: Map<string, AbortController>;
 }
 
 export async function driveTeam(
@@ -280,6 +283,21 @@ export async function driveTeam(
       const team = await readTeam();
       const asyncCoordinator = isAsyncCoordinatorConfig(mainEnv.config);
       const main = team.members.find((member) => member.id === teamRootId)!;
+      const stoppingMember = team.members.find(
+        (member) =>
+          member.stopRequest && ['running', 'paused'].includes(member.status) && !inFlight.has(member.id),
+      );
+      if (stoppingMember) {
+        // A persisted request can outlive its original driver or race with a tool pause.
+        const turn = await d.state.turn(stoppingMember.turnId!);
+        await runMember(
+          stoppingMember,
+          await routeFor(stoppingMember),
+          turn,
+          AbortSignal.abort(workerStopReason),
+        );
+        continue;
+      }
       for (const member of team.members) {
         if (member.parent !== null && member.status === 'running' && !workerStartedAt.has(member.id)) {
           workerStartedAt.set(member.id, Date.now());
@@ -677,6 +695,35 @@ export async function driveTeam(
               }
             }
           }
+          if (
+            member.status === 'stopped' &&
+            member.parent &&
+            !inFlight.has(member.id) &&
+            !hasFinalReport(team.inbox, member)
+          ) {
+            await finishWorker(member, 'interrupted');
+            const pending = await d.state.pendingTools(member.turnId!);
+            const text = JSON.stringify({
+              status: 'stopped',
+              memberId: member.id,
+              requestedBy: member.stopRequest!.requestedBy,
+              reason: member.stopRequest!.reason,
+              cleanup: pending.length ? 'tool_outcome_unconfirmed' : 'complete',
+              ...(pending.length ? { unresolvedToolCallIds: pending.map(({ call }) => call.id) } : {}),
+            });
+            const recipients = new Set([teamRootId, member.parent]);
+            await d.journal.append(
+              `team:${runId}:stop-report:${member.turnId}`,
+              [...recipients].map((to) =>
+                d.journal.event('run.team.message.sent', scope, {
+                  messageId: `${member.turnId}:stop-report:${to}`,
+                  from: member.id,
+                  to,
+                  text,
+                }),
+              ),
+            );
+          }
           if (member.parent && ['completed', 'failed', 'interrupted'].includes(member.status)) {
             await finishWorker(member, member.status as 'completed' | 'failed' | 'interrupted');
           }
@@ -732,12 +779,16 @@ export async function driveTeam(
         const latestMain = latestTeam.members.find((member) => member.id === teamRootId)!;
         const { inbox } = latestTeam;
         const activeWorkers = latestTeam.members.filter(
-          (member) => member.parent !== null && member.status !== 'completed' && !degraded.has(member.id),
+          (member) =>
+            member.parent !== null &&
+            member.status !== 'completed' &&
+            member.status !== 'stopped' &&
+            !degraded.has(member.id),
         );
         const unreportedFinished = latestTeam.members.filter(
           (member) =>
             member.parent !== null &&
-            (member.status === 'completed' || degraded.has(member.id)) &&
+            (member.status === 'completed' || member.status === 'stopped' || degraded.has(member.id)) &&
             !hasFinalReport(inbox, member),
         );
         const unreadForMain = inbox.filter((message) => message.to === teamRootId && !message.readAt);
@@ -773,6 +824,22 @@ export async function driveTeam(
                 ),
               ),
             );
+          const latestRun = await d.state.run(runId);
+          if (
+            latestTeam.members.some(({ status }) => status === 'stopped') &&
+            latestRun.unresolvedCallIds.length
+          ) {
+            return {
+              status: 'failed',
+              turnId: latestMain.turnId!,
+              error: {
+                code: 'WORKER_STOP_OUTCOME_UNKNOWN',
+                message: 'A stopped worker has tool outcomes that still require reconciliation.',
+                retryable: false,
+              },
+              usage: latestRun.chargedUsage,
+            };
+          }
           return result;
         }
 
@@ -795,7 +862,8 @@ export async function driveTeam(
               .filter((child) => child.parent === member.id)
               .every(
                 (child) =>
-                  (child.status === 'completed' || degraded.has(child.id)) && hasFinalReport(inbox, child),
+                  (child.status === 'completed' || child.status === 'stopped' || degraded.has(child.id)) &&
+                  hasFinalReport(inbox, child),
               ),
         );
         const mainReady =
@@ -962,7 +1030,11 @@ export async function driveTeam(
           } else if (!workerStartedAt.has(member.id)) {
             workerStartedAt.set(member.id, Date.now());
           }
-          const work = runMember(member, route, turn, signal, latestTeam.members)
+          const workerController =
+            asyncCoordinator && member.parent !== null ? new AbortController() : undefined;
+          if (workerController) wake.workers.set(member.id, workerController);
+          const memberSignal = workerController ? AbortSignal.any([signal, workerController.signal]) : signal;
+          const work = runMember(member, route, turn, memberSignal, latestTeam.members)
             .then(
               () => {},
               (cause: unknown) => {
@@ -981,6 +1053,7 @@ export async function driveTeam(
               if (member.id === teamRootId) {
                 lastMainActivityAt = Date.now();
               }
+              wake.workers.delete(member.id);
               settled.add(member.id);
               notifyCompletion();
             });
@@ -989,7 +1062,11 @@ export async function driveTeam(
         if (!signal.aborted) {
           const latestAfterLaunch = await readTeam();
           const remainingActiveWorkers = latestAfterLaunch.members.filter(
-            (member) => member.parent !== null && member.status !== 'completed' && !degraded.has(member.id),
+            (member) =>
+              member.parent !== null &&
+              member.status !== 'completed' &&
+              member.status !== 'stopped' &&
+              !degraded.has(member.id),
           );
           const latestMainAfterLaunch = latestAfterLaunch.members.find((member) => member.id === teamRootId)!;
           const shouldWatchdog =

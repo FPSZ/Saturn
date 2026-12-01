@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { configForDerivedAgent, RuntimeError } from '@saturn-universe/core';
+import { configForDerivedAgent, isAsyncCoordinatorConfig, RuntimeError } from '@saturn-universe/core';
 import type {
   AgentSessionId,
   ModelCapabilities,
@@ -20,6 +20,7 @@ import {
   plannerToolName,
   spawnTeamToolName,
   teamNotifyParentToolName,
+  isTeamMemberControlTool,
   todoWriteToolName,
 } from '@saturn-universe/tools';
 import type { ProviderCatalog } from '../../provider-catalog.js';
@@ -419,7 +420,8 @@ function createToolsService(
       if (
         definition.name === spawnTeamToolName ||
         definition.name === todoWriteToolName ||
-        definition.name === teamNotifyParentToolName
+        definition.name === teamNotifyParentToolName ||
+        isTeamMemberControlTool(definition.name)
       )
         return { decision: 'allow' };
       if (definition.name === skillToolName) return { decision: 'allow' };
@@ -506,10 +508,12 @@ function createToolsService(
     const rawDefinitions = runConfig.team
       ? snapshot.definitions.map((definition) => teamVariant(definition, runConfig.toolSetVersion))
       : snapshot.definitions;
-    const definitions =
-      target.role === 'worker' && !config.workerAllowTargetServices
-        ? rawDefinitions.filter(({ name }) => !sandboxTargetToolNames.has(name))
-        : rawDefinitions;
+    const allowMemberControl = target.role === 'main' && isAsyncCoordinatorConfig(runConfig);
+    const definitions = rawDefinitions.filter(
+      ({ name }) =>
+        (allowMemberControl || !isTeamMemberControlTool(name)) &&
+        (target.role !== 'worker' || config.workerAllowTargetServices || !sandboxTargetToolNames.has(name)),
+    );
     const allowed = runConfig.contextExtensions?.mode?.allowedTools;
     const denied = runConfig.contextExtensions?.mode?.deniedTools;
     if (allowed) {
@@ -627,6 +631,7 @@ function createToolsService(
         .filter(
           ({ name }) =>
             name !== todoWriteToolName &&
+            !isTeamMemberControlTool(name) &&
             (allowSpawnTeam || name !== spawnTeamToolName) &&
             (allowNotifyParent || name !== teamNotifyParentToolName) &&
             (allowTargetServices || !sandboxTargetToolNames.has(name)),

@@ -45,6 +45,7 @@ import {
   isDegradedWorkerTurn,
   planTeam,
   projectTeamMessage,
+  projectTeamStopRequest,
   projectTeamTurn,
 } from './team.js';
 import { reduceSearchEvent } from './search.js';
@@ -417,6 +418,9 @@ function applyEvent(s: ProjectionState, e: RuntimeEvent, hash: Hash): void {
     case 'run.team.planned':
       planTeam(s, e, r);
       break;
+    case 'run.team.member.stop_requested':
+      projectTeamStopRequest(s, e, r);
+      break;
     case 'run.team.message.sent':
     case 'run.team.message.read':
       projectTeamMessage(s, e, r);
@@ -678,6 +682,7 @@ function reduceRunEvent(
           team?.members.some(
             (member) =>
               member.status !== 'completed' &&
+              member.status !== 'stopped' &&
               !(member.parent !== null && isDegradedWorkerTurn(s, member.turnId)),
           )
         )

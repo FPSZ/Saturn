@@ -8,6 +8,11 @@ export type { ExploreHypothesisInput } from './search.js';
 export {
   createSpawnTeamTool,
   createTeamNotifyParentTool,
+  createTeamSteerMemberTool,
+  createTeamStopMemberTool,
+  isTeamMemberControlTool,
+  teamStopMemberToolName,
+  teamSteerMemberToolName,
   spawnTeamToolName,
   teamNotifyParentToolName,
 } from './team.js';
@@ -17,6 +22,7 @@ export type {
   SpawnTeamCallerContext,
   TeamNotifyParentCallerContext,
   TeamNotifyParentDelivery,
+  TeamMemberAction,
 } from './team.js';
 export { createTodoWriteTool, todoWriteToolName } from './todo.js';
 export { createDataReviewTool, dataReviewToolName, dataReviewToolSet } from './data-review.js';

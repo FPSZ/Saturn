@@ -171,10 +171,10 @@ function matchesScopeFilters(item, categorySet, idSet) {
 
 export default {
   id: 'ctf',
-  version: '0.1.2-dev.5',
+  version: '0.1.2-dev.6',
   kind: 'saturn-registrar',
   apiVersion: 1,
-  sdkVersion: '0.1.2-dev.5',
+  sdkVersion: '0.1.2-dev.6',
   async setup(api, config = {}) {
     const { boardToken, boardPublicHost, ...boardSettings } = settingsFor(config);
     if (boardToken) api.registerSecret?.(boardToken);

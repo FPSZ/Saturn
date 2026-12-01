@@ -1,6 +1,11 @@
 import type { PlannerConfig, RunConfig, TeamConfig, TeamHintConfig } from './contracts.js';
 import { RuntimeError } from './diagnostics.js';
 
+export interface TeamMemberActionResult {
+  readonly status: 'accepted' | 'ended' | 'inactive' | 'invalid_target' | 'forbidden';
+  readonly message: string;
+}
+
 export const teamRootId = 'main';
 export const plannerMemberId = 'planner';
 export const defaultTeamConcurrency = 4;

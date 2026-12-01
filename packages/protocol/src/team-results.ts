@@ -13,13 +13,14 @@ export type TeamInboxResult = Pick<TeamState, 'runId' | 'inbox'>;
 const id = z.string().min(1);
 const brandedId = <K extends string>() => id.transform((value) => value as Id<K>);
 const runId = brandedId<'run'>();
-const workStatus = z.enum(['waiting', ...turnStatuses]);
+const workStatus = z.enum(['waiting', 'stopped', ...turnStatuses]);
 const member = z.object({
   id,
   parent: id.nullable(),
   agentSessionId: brandedId<'agent-session'>(),
   turnId: brandedId<'turn'>().optional(),
   status: workStatus,
+  stopRequest: z.object({ requestedBy: z.literal('main'), reason: z.string() }).optional(),
 });
 const task = z.object({
   memberId: id,

@@ -47,7 +47,7 @@ describe('workerSoftCheckpointMs reminder', () => {
   async function runWithClock(
     agentDepth: number,
     stepClockMs: readonly number[],
-    options?: { failSoftCheckpoint?: boolean },
+    options?: { failSoftCheckpoint?: boolean; steerAt?: 'model' | 'tool' },
   ) {
     let seq = 0;
     let clockIdx = 0;
@@ -91,6 +91,15 @@ describe('workerSoftCheckpointMs reminder', () => {
     const appended: EventIntent[] = [];
     let lastAssistant: AssistantMessage | undefined;
     let invokeCount = 0;
+    const order: string[] = [];
+    const steerWorker = () =>
+      loop.steer(agentSessionId, 'steer-worker' as CommandId, {
+        type: 'run.steer',
+        runId,
+        agentSessionId,
+        source: 'main',
+        content: 'Use the corrected target.',
+      });
 
     const binding: ProviderBinding = {
       profileId: 'prof',
@@ -154,9 +163,14 @@ describe('workerSoftCheckpointMs reminder', () => {
           } as unknown as Awaited<ReturnType<ModelGateway['describe']>>['capabilities'],
         };
       },
-      async execute(request): Promise<ModelResponse> {
+      async execute(request, invocation): Promise<ModelResponse> {
         invokeCount += 1;
         if (invokeCount === 1) {
+          if (options?.steerAt === 'model') {
+            await steerWorker();
+            expect(invocation.signal.aborted).toBe(true);
+            invocation.signal.throwIfAborted();
+          }
           clockIdx = 1;
           return {
             requestId: request.id,
@@ -176,10 +190,17 @@ describe('workerSoftCheckpointMs reminder', () => {
             usage: { inputTokens: 10, outputTokens: 5, accuracy: 'reported' },
           };
         }
+        order.push('next model request');
         return {
           requestId: request.id,
           providerResponseId: 'resp-2',
-          content: [{ type: 'text', text: 'DONE' }],
+          content: [
+            {
+              type: 'text',
+              text:
+                options?.steerAt && order.includes('steering recorded') ? 'Corrected target used' : 'DONE',
+            },
+          ],
           toolCalls: [],
           continuation: { mode: 'stateless' } as unknown as ModelResponse['continuation'],
           turnDisposition: 'final',
@@ -194,7 +215,13 @@ describe('workerSoftCheckpointMs reminder', () => {
     };
 
     const executor: ToolExecutor = {
-      async executeBatch() {
+      async executeBatch(batch) {
+        if (options?.steerAt === 'tool') {
+          await steerWorker();
+          expect(batch.signal.aborted).toBe(false);
+          expect(order).not.toContain('steering recorded');
+          order.push('tool batch settled');
+        }
         return { status: 'settled', callIds: [] };
       },
       async recover() {
@@ -298,6 +325,14 @@ describe('workerSoftCheckpointMs reminder', () => {
           const events = typeof build === 'function' ? build(1) : build;
           appended.push(...events);
           for (const ev of events) {
+            if (ev.type === 'message.user.added' && ev.payload.steeringSource === 'main')
+              order.push('steering recorded');
+            if (ev.type === 'model.failed') {
+              const idx = attempts.findIndex((a) => a.stepId === ev.payload.stepId);
+              if (idx >= 0) {
+                attempts[idx] = { ...attempts[idx]!, status: 'failed', error: ev.payload.error };
+              }
+            }
             if (ev.type === 'turn.completed') turn = { ...turn, status: 'completed' };
             if (ev.type === 'message.assistant.added') lastAssistant = ev.payload.message;
             if (ev.type === 'model.responded') {
@@ -378,6 +413,8 @@ describe('workerSoftCheckpointMs reminder', () => {
     );
     return {
       result,
+      order,
+      lastAssistant,
       softCheckpoints: appended.filter(
         (ev): ev is Extract<EventIntent, { type: 'message.user.added' }> =>
           ev.type === 'message.user.added' &&
@@ -385,6 +422,16 @@ describe('workerSoftCheckpointMs reminder', () => {
       ),
     };
   }
+
+  it.each([
+    { steerAt: 'model', order: ['steering recorded', 'next model request'] },
+    { steerAt: 'tool', order: ['tool batch settled', 'steering recorded', 'next model request'] },
+  ] as const)('applies a coordinator correction during $steerAt', async ({ steerAt, order }) => {
+    const run = await runWithClock(1, [0, 0], { steerAt });
+    expect(run.result.status).toBe('completed');
+    expect(run.order).toEqual(order);
+    expect(run.lastAssistant?.content).toEqual([{ type: 'text', text: 'Corrected target used' }]);
+  });
 
   it('injects periodic steering soft checkpoint reminder for Depth-1 worker when threshold elapses and skips Depth-2 helper', async () => {
     const d1 = await runWithClock(1, [0, 960_000]);

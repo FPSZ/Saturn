@@ -4,6 +4,8 @@ import {
   isTerminalRunStatus,
   maxRunTeamWorkers,
   RuntimeError,
+  teamMemberIdPattern,
+  teamRootId,
   validateStartedRun,
   validateTeamConfig,
 } from '@saturn-universe/core';
@@ -26,9 +28,13 @@ import type {
   RunCompletionPolicy,
   ToolExecutionReader,
   EventIntent,
+  EventDataMap,
   SurfaceReader,
   RunConfig,
   TeamConfig,
+  TeamMemberActionResult,
+  TeamMemberState,
+  ToolContext,
   Turn,
   TurnId,
   RuntimeFailure,
@@ -37,13 +43,21 @@ import type {
 } from '@saturn-universe/core';
 import type { CommandDependencies } from './command-dependencies.js';
 import { createCommandHandler } from './command-handler.js';
-import { approvalResumeDeadline, driveTeam, extractSpawnTeamCall, type TeamWake } from './team-loop.js';
+import {
+  approvalResumeDeadline,
+  driveTeam,
+  extractSpawnTeamCall,
+  type TeamWake,
+  workerStopReason,
+} from './team-loop.js';
 import {
   driveSelectiveSearch,
   formatSearchResultMessage,
   hasSearchBudget,
   searchTokenUsage,
 } from './search-loop.js';
+type MemberToolCaller = Pick<ToolContext, 'runId' | 'agentSessionId' | 'executionKey'>;
+type SteeringCommand = Parameters<ReturnType<typeof import('./agent-loop.js').createAgentLoop>['steer']>[2];
 type PrepareRun = (signal: AbortSignal) => Promise<void>;
 export const defaultCompletionPolicy: RunCompletionPolicy = {
   decide(state, result) {
@@ -99,6 +113,8 @@ export function createRunLoop(
   resumeAutomatically(runId: RunId, commandId: CommandId): Promise<boolean>;
   wakeTeam(runId: RunId): Promise<void> | undefined;
   steer(commandId: CommandId, command: Extract<HostCommand, { type: 'run.steer' }>): Promise<void>;
+  steerMember(caller: MemberToolCaller, memberId: string, message: string): Promise<TeamMemberActionResult>;
+  stopMember(caller: MemberToolCaller, memberId: string, reason: string): Promise<TeamMemberActionResult>;
   requestCancel(runId: RunId, commandId: CommandId, reason: string): Promise<{ work: Promise<void> }>;
   drain(): Promise<void>;
   stop(): Promise<void>;
@@ -125,6 +141,154 @@ export function createRunLoop(
     }
   >();
   const cancellations = new Set<Promise<void>>();
+
+  async function findTeamWorker(
+    caller: MemberToolCaller,
+    memberId: string,
+  ): Promise<TeamMemberState | TeamMemberActionResult> {
+    const { route, config } = await d.environment.load(caller.runId);
+    if (route.agentSessionId !== caller.agentSessionId || !isAsyncCoordinatorConfig(config))
+      return {
+        status: 'forbidden',
+        message: 'Only the main coordinator of an asynchronous Run can control workers.',
+      };
+    const team = await d.state.team?.(caller.runId);
+    const member = team?.members.find(({ id }) => id === memberId);
+    if (!teamMemberIdPattern.test(memberId) || memberId === teamRootId || !member?.parent)
+      return { status: 'invalid_target', message: `Worker "${memberId}" does not belong to this Run.` };
+    return member;
+  }
+
+  function endedMember(memberId: string): TeamMemberActionResult {
+    return { status: 'ended', message: `Worker "${memberId}" has already ended.` };
+  }
+
+  function isFinishedWorker(member: TeamMemberState): boolean {
+    return ['completed', 'failed', 'interrupted', 'stopped'].includes(member.status);
+  }
+
+  async function steer(commandId: CommandId, command: SteeringCommand): Promise<void> {
+    const { runId, agentSessionId } = command;
+    const { route } = await d.environment.load(runId, agentSessionId);
+    if (!d.agent.steer)
+      throw new RuntimeError('STEER_UNAVAILABLE', 'Runtime agent does not support steering');
+    try {
+      await d.agent.steer(route.agentSessionId, commandId, command);
+    } catch (error) {
+      if (!(error instanceof RuntimeError) || error.code !== 'STEER_UNAVAILABLE') throw error;
+      const [runState, teamState, mainEnv] = await Promise.all([
+        d.state.run(runId),
+        d.state.team?.(runId) ?? Promise.resolve(null),
+        d.environment.load(runId),
+      ]);
+      const isIdleAsyncMain =
+        runState.status === 'running' &&
+        Boolean(teamState) &&
+        isAsyncCoordinatorConfig(mainEnv.config) &&
+        route.agentSessionId === mainEnv.route.agentSessionId;
+      if (!isIdleAsyncMain) throw error;
+      if (await d.journal.receipt(`steer:${commandId}`, command)) return;
+      const runSteers = getPendingCoordinatorSteers(runId);
+      const existing = runSteers.get(commandId);
+      if (existing && existing.content !== command.content) {
+        throw new RuntimeError('COMMAND_CONFLICT', 'Steering command ID is already in use');
+      }
+      runSteers.set(commandId, { commandId, content: command.content });
+      const wake = teamWakes.get(runId);
+      if (wake) {
+        wake.target.dispatchEvent(new Event('wake'));
+      }
+    }
+  }
+
+  async function steerMember(
+    caller: MemberToolCaller,
+    memberId: string,
+    message: string,
+  ): Promise<TeamMemberActionResult> {
+    const worker = await findTeamWorker(caller, memberId);
+    if (!('agentSessionId' in worker)) return worker;
+    if (isFinishedWorker(worker)) return endedMember(memberId);
+    if (worker.status === 'running') {
+      try {
+        await steer(`team-steer:${caller.runId}:${caller.executionKey}` as CommandId, {
+          type: 'run.steer',
+          runId: caller.runId,
+          agentSessionId: worker.agentSessionId,
+          source: teamRootId,
+          content: `[Steering directive from main]\n${message}`,
+        });
+        return { status: 'accepted', message: `Steering accepted for worker "${memberId}".` };
+      } catch (error) {
+        if (!(error instanceof RuntimeError) || error.code !== 'STEER_UNAVAILABLE') throw error;
+        const latest = (await d.state.team?.(caller.runId))?.members.find(({ id }) => id === memberId);
+        if (latest && isFinishedWorker(latest)) return endedMember(memberId);
+      }
+    }
+    return { status: 'inactive', message: `Worker "${memberId}" has no active turn accepting steering.` };
+  }
+  async function stopMember(
+    caller: MemberToolCaller,
+    memberId: string,
+    reason: string,
+  ): Promise<TeamMemberActionResult> {
+    const worker = await findTeamWorker(caller, memberId);
+    if (!('agentSessionId' in worker)) return worker;
+    if (isFinishedWorker(worker)) return endedMember(memberId);
+    const wake = teamWakes.get(caller.runId);
+    const controller = wake?.workers.get(memberId);
+    const inactive: TeamMemberActionResult = {
+      status: 'inactive',
+      message: `Worker "${memberId}" has no active turn to stop.`,
+    };
+    if (worker.stopRequest)
+      return { status: 'accepted', message: `Stop already requested for worker "${memberId}".` };
+    if (!wake || !controller || worker.status !== 'running' || !worker.turnId) return inactive;
+
+    const { workspaceId, sessionId, runId } = await d.environment
+      .load(caller.runId)
+      .then(({ route }) => route);
+    const request: EventDataMap['run.team.member.stop_requested'] = {
+      memberId,
+      turnId: worker.turnId,
+      requesterAgentSessionId: caller.agentSessionId,
+      requestedBy: teamRootId,
+      reason,
+    };
+    try {
+      await d.journal.append(
+        `team-stop:${runId}:${caller.executionKey}`,
+        [
+          d.journal.event(
+            'run.team.member.stop_requested',
+            { kind: 'run', workspaceId, sessionId, runId },
+            request,
+          ),
+        ],
+        undefined,
+        request,
+      );
+    } catch (error) {
+      if (
+        !(error instanceof RuntimeError) ||
+        !['INVALID_TRANSITION', 'VERSION_CONFLICT', 'PROJECTION_FAILED'].includes(error.code)
+      )
+        throw error;
+      const latest = (await d.state.team?.(runId))?.members.find(({ id }) => id === memberId);
+      if (latest && isFinishedWorker(latest)) return endedMember(memberId);
+      if (latest?.stopRequest)
+        return { status: 'accepted', message: `Stop already requested for worker "${memberId}".` };
+      if (latest?.status !== 'running' || (await d.state.run(runId)).status !== 'running') return inactive;
+      throw error;
+    }
+    controller.abort(workerStopReason);
+    wake.target.dispatchEvent(new Event('wake'));
+    return {
+      status: 'accepted',
+      message: `Stop requested for worker "${memberId}". Cleanup is in progress.`,
+    };
+  }
+
   let stopping = false;
   async function drive(runId: RunId, signal: AbortSignal, prepare?: PrepareRun): Promise<void> {
     const existing = active.get(runId);
@@ -314,7 +478,7 @@ export function createRunLoop(
       const shouldDriveTeam = Boolean(teamState && teamState.members.length > 1 && !teamCompleted);
       let stepResult: AgentResult | undefined;
       if (shouldDriveTeam) {
-        const wake: TeamWake = { target: new EventTarget(), waiters: new Set() };
+        const wake: TeamWake = { target: new EventTarget(), waiters: new Set(), workers: new Map() };
         teamWakes.set(runId, wake);
         try {
           stepResult = await driveTeam(
@@ -849,39 +1013,9 @@ export function createRunLoop(
     drive,
     checkPluginVersions,
     requestCancel,
-    async steer(commandId, command) {
-      const { runId, agentSessionId } = command;
-      const { route } = await d.environment.load(runId, agentSessionId);
-      if (!d.agent.steer)
-        throw new RuntimeError('STEER_UNAVAILABLE', 'Runtime agent does not support steering');
-      try {
-        await d.agent.steer(route.agentSessionId, commandId, command);
-      } catch (error) {
-        if (!(error instanceof RuntimeError) || error.code !== 'STEER_UNAVAILABLE') throw error;
-        const [runState, teamState, mainEnv] = await Promise.all([
-          d.state.run(runId),
-          d.state.team?.(runId) ?? Promise.resolve(null),
-          d.environment.load(runId),
-        ]);
-        const isIdleAsyncMain =
-          runState.status === 'running' &&
-          Boolean(teamState) &&
-          isAsyncCoordinatorConfig(mainEnv.config) &&
-          route.agentSessionId === mainEnv.route.agentSessionId;
-        if (!isIdleAsyncMain) throw error;
-        if (await d.journal.receipt(`steer:${commandId}`, command)) return;
-        const runSteers = getPendingCoordinatorSteers(runId);
-        const existing = runSteers.get(commandId);
-        if (existing && existing.content !== command.content) {
-          throw new RuntimeError('COMMAND_CONFLICT', 'Steering command ID is already in use');
-        }
-        runSteers.set(commandId, { commandId, content: command.content });
-        const wake = teamWakes.get(runId);
-        if (wake) {
-          wake.target.dispatchEvent(new Event('wake'));
-        }
-      }
-    },
+    steer,
+    steerMember,
+    stopMember,
     async cancel(runId: RunId, commandId: CommandId, reason: string) {
       const { work } = await requestCancel(runId, commandId, reason);
       await work;
