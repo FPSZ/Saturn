@@ -2,6 +2,7 @@ import { parseArgs } from 'node:util';
 import { CliError } from './cli-diagnostics.js';
 import { workspaceRoot } from './client.js';
 import { sendHostCommand } from './host-command.js';
+import { inspectHostModes } from './host-launcher.js';
 import { renderConfigCheck, renderConfigInit, renderConfigSummary } from './renderer.js';
 import { initUserConfig, inspectUserConfig } from './user-config.js';
 
@@ -35,17 +36,26 @@ export async function runConfigCommand(configArgs: string[]): Promise<void> {
     typeof parsed.values.workspace === 'string' ? parsed.values.workspace : process.cwd(),
   );
   const inspection = await inspectUserConfig(workdir);
-  const status = await sendHostCommand(workdir, { type: 'host.status' }, { timeoutMs: 2000 }).catch(
-    () => undefined,
-  );
+  const [status, availableModes] = await Promise.all([
+    sendHostCommand(workdir, { type: 'host.status' }, { timeoutMs: 2000 }).catch(() => undefined),
+    sub === 'check' ? inspectHostModes(workdir) : undefined,
+  ]);
   if (json) {
     process.stdout.write(
-      JSON.stringify({ ok: true, result: { ...inspection, ...(status ? { host: status } : {}) } }) + '\n',
+      JSON.stringify({
+        ok: true,
+        result: {
+          ...inspection,
+          ...(status ? { host: status } : {}),
+          ...(availableModes ? { availableModes } : {}),
+        },
+      }) + '\n',
     );
     return;
   }
   process.stdout.write(
-    (sub === 'check' ? renderConfigCheck(inspection, status) : renderConfigSummary(inspection, status)) +
-      '\n',
+    (sub === 'check'
+      ? renderConfigCheck(inspection, status, availableModes)
+      : renderConfigSummary(inspection, status)) + '\n',
   );
 }

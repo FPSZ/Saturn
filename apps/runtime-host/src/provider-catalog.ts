@@ -239,7 +239,7 @@ export function parseProviderCatalog(value: unknown): ProviderCatalog {
       throw invalid();
     for (const modelId of models) profiles.push(expandProfile(providerId, modelId, value));
   }
-  if (!data.providers && !data.profiles) throw invalid();
+  if (!data.providers && !data.profiles && !data.modes) throw invalid();
   const names = new Set<string>();
   const identities = new Set<string>();
   const revisions = new Map<string, string>();

@@ -1250,13 +1250,18 @@ export function renderConfigSummary(inspection: UserConfigInspection, status?: H
   return [
     cyan('[Config] 当前设置'),
     '  工作区：' + inspection.workdir,
-    active ? '  使用的配置文件：' + active.path : '  目前使用内置设置。',
+    active ? '  使用的配置文件：' + active.path : '  未找到 config.toml。',
     status ? '  工作台已连接。默认模型：' + (status.defaultProfile ?? '尚未选择') : '  工作台未连接。',
   ].join('\n');
 }
 
-export function renderConfigCheck(inspection: UserConfigInspection, status?: HostStatusSnapshot): string {
+export function renderConfigCheck(
+  inspection: UserConfigInspection,
+  status?: HostStatusSnapshot,
+  availableModes = status?.availableModes,
+): string {
   const lines = [renderConfigSummary(inspection, status)];
+  if (availableModes?.length) lines.push('  可用模式：' + availableModes.map(({ ref }) => ref).join('、'));
   if (!inspection.files.workspaceConfig.exists && !inspection.files.userConfig.exists) {
     lines.push('  运行 saturn provider add 连接第一个 AI 服务。');
   } else if (!status) {

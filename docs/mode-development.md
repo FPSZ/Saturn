@@ -8,7 +8,7 @@ This guide explains how to design, configure, extend, and test custom **Modes** 
 
 In Saturn, one Runtime Host instance owns one workspace and binds to **one active `ModeDefinition`** for its lifetime (`apps/runtime-host/src/modes.ts`):
 
-1. The Host builds the mode catalog from built-in modes and `[modes."<ref>"]` entries. An entry with a built-in reference overrides that mode. A new reference defines a custom mode.
+1. The Host starts with built-in Modes, scans `$SATURN_HOME/modes/*/mode.toml` (default `~/.saturn/modes/*/mode.toml`), then applies `[modes."<ref>"]` overrides from `config.toml`. The scan sorts directories by name and uses the last definition when packages share a ref. Config overrides preserve fields they omit.
 2. The Host and CLI use the same selector. A versioned reference selects that exact mode. A short name such as `ctf` selects the highest matching version. Two digit-only versions compare numerically. Other pairs compare using locale order. The legacy name `m4-c` selects `default@1`.
 3. Every `run.submit` command is validated against the active Mode (`MODE_MISMATCH` if they differ). Switching Modes in the TUI via `/mode` restarts the Host into the target Mode.
 
@@ -68,7 +68,7 @@ permission_mode = "default"       # "strict" | "default" | "full"
 # Bind the Plugin inside this Mode. The Plugin is loaded only when this Mode is active.
 [modes."code-audit@1".plugins.audit_helper]
 enabled = true
-entry = "./plugins/audit-helper/index.mjs"
+entry = "./plugin/index.mjs"
 allowed_tools = ["audit_record_finding", "audit_list_findings"]
 read_only_tools = ["audit_list_findings"]
 auto_approve_tools = ["audit_record_finding"]
@@ -107,7 +107,7 @@ ttl_hours = 24
 - **Do not duplicate top-level & nested prompt/tool keys**: `instructions`, `allowed_tools`, and `denied_tools` can be specified either directly under `[modes."..."]` or under `[modes."...".prompts]` / `[modes."...".tools]`, not both simultaneously.
 - **Plugin tool subset rule**: `read_only_tools` and `auto_approve_tools` must both be subsets of `allowed_tools`.
 - **Mode ownership**: A Plugin entry, configuration, and tool grant live in the Mode binding. The Plugin is loaded only when that Mode is active.
-- **Trusted config required for plugins**: Any Mode binding that enables an executable external plugin (`entry = "..."`) must live in `~/.saturn/config.toml` or an explicit `--config FILE`. Enabling an external plugin inside workspace `.saturn/config.toml` is rejected before import with `PLUGIN_TRUST_REQUIRED`.
+- **Trusted config required for plugins**. Use a Mode package under `$SATURN_HOME/modes/`, the user `config.toml`, or an explicit `--config FILE`. Package entries resolve relative to `mode.toml`. A missing entry that starts with `./modes/` also resolves relative to `$SATURN_HOME` for compatibility. Workspace `.saturn/config.toml` cannot enable or reconfigure executable plugins.
 - **Read-only mount prefix**: Every `sandbox.readonly_mounts[].container_path` must normalize under `/readonly/`.
 
 ---
@@ -231,7 +231,7 @@ Modes can combine three complementary Skill mechanisms:
 
 ### Local Registration & Launch
 
-1. Add `[modes."code-audit@1"]` (and any `[providers.<id>]`) to `~/.saturn/config.toml`.
+1. Save `[modes."code-audit@1"]` to `$SATURN_HOME/modes/code-audit/mode.toml` with its `plugin/` directory. Put bundled Agent Skills under `skills/` in the same directory to discover them at user scope.
 2. Validate your configuration:
    ```bash
    saturn config check

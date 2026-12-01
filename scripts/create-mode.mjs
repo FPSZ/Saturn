@@ -38,7 +38,7 @@ permission_mode = "strict"
 
 [modes."${name}@1".plugins."${name}"]
 enabled = true
-entry = "./modes/${name}/plugin/index.mjs"
+entry = "./plugin/index.mjs"
 allowed_tools = ["${name}_status"]
 read_only_tools = ["${name}_status"]
 
@@ -89,7 +89,7 @@ This directory contains one Mode and the Plugin owned by that Mode.
 
 1. Run saturn config init to find or create your user config.toml.
 2. Put this directory at modes/${name}, relative to that config.toml.
-3. Append the tables from mode.toml to the user config.toml, then run saturn config check.
+3. Run saturn config check to verify that Saturn discovers the Mode.
 4. In a fresh workspace, run saturn host --mode ${name}@1.
 5. In a second terminal in the same workspace, run saturn status --json. Check that the active Mode is ${name}@1 and the ${name} Plugin is active, then run saturn shutdown.
 
@@ -110,5 +110,5 @@ for (const [relative, content] of Object.entries(files)) {
 }
 console.log(`Created ${target}`);
 console.log(
-  `Add ${path.join(target, 'mode.toml')} to your trusted Saturn config, then run saturn --mode ${name}@1.`,
+  `Place this directory under your Saturn home's modes directory, then run saturn --mode ${name}@1.`,
 );

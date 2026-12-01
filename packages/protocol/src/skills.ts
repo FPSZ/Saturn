@@ -82,6 +82,23 @@ export function isInsideSkillDir(rootDir: string, targetPath: string): boolean {
   return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !rel.startsWith('../');
 }
 
+export async function userModeDirectories(env: NodeJS.ProcessEnv = process.env): Promise<string[]> {
+  try {
+    const home = await realpath(saturnHomeDir(env));
+    const modes = path.join(home, 'modes');
+    if (path.relative(modes, await realpath(modes)) !== '') return [];
+    const entries = await readdir(modes, { withFileTypes: true });
+    return entries
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort()
+      .map((name) => path.join(modes, name));
+  } catch (error) {
+    if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) return [];
+    throw error;
+  }
+}
+
 export function validateRelativeSkillResourcePath(
   rawPath: unknown,
 ):
@@ -397,6 +414,7 @@ export async function discoverAgentSkills(
     source: string,
     indexedBySecurityPlugin?: boolean,
     allowedSkills?: readonly string[],
+    packageRoot?: string,
   ) => {
     let resolvedDir: string;
     try {
@@ -404,6 +422,7 @@ export async function discoverAgentSkills(
     } catch {
       return;
     }
+    if (packageRoot && !isInsideSkillDir(packageRoot, resolvedDir)) return;
     const dirKey = process.platform === 'win32' ? resolvedDir.toLowerCase() : resolvedDir;
     const previous = scannedDirs.get(dirKey);
     if (previous && !indexedBySecurityPlugin) return;
@@ -412,6 +431,7 @@ export async function discoverAgentSkills(
 
     const allowSet = allowedSkills ? new Set(allowedSkills) : undefined;
     for (const skill of candidates) {
+      if (packageRoot && !isInsideSkillDir(resolvedDir, skill.rootDir)) continue;
       if (allowSet && !allowSet.has(skill.name) && !allowSet.has(path.basename(skill.rootDir))) {
         continue;
       }
@@ -434,6 +454,16 @@ export async function discoverAgentSkills(
   // Precedence: 1. Project (.saturn/skills, .agents/skills) > 2. User (~/.saturn/skills, ~/.agents/skills) > 3. Active Mode > 4. Legacy config [skills]
   for (const { dir, scope, source } of localSkillSearchDirectories(workspaceRoot, env)) {
     await registerFromDir(dir, scope, source);
+  }
+  for (const dir of await userModeDirectories(env)) {
+    await registerFromDir(
+      path.join(dir, 'skills'),
+      'user',
+      `user:.saturn/modes/${path.basename(dir)}/skills`,
+      undefined,
+      undefined,
+      dir,
+    );
   }
   for (const modeDir of options.modeSkillDirs ?? []) {
     await registerFromDir(

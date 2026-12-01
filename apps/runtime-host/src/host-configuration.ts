@@ -10,6 +10,7 @@ import {
 } from '@saturn-universe/protocol';
 import { parseProviderToml } from './provider-catalog.js';
 import type { ProviderCatalog } from './provider-catalog.js';
+import { loadModeConfiguration } from './mode-configuration.js';
 
 export type ConfigSource = 'explicit' | 'workspace' | 'user' | 'none';
 
@@ -26,11 +27,14 @@ export function parseHostArguments(args: readonly string[]) {
   let profile: string | undefined;
   let taskProfile: string | undefined;
   let mode: string | undefined;
+  let inspectModes = false;
   let allowUnsafeSandboxFallback = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (arg === '--allow-unsafe-sandbox-fallback') {
       allowUnsafeSandboxFallback = true;
+    } else if (arg === '--inspect-modes') {
+      inspectModes = true;
     } else if (['--config', '--profile', '--task-profile', '--mode'].includes(arg)) {
       const value = args[++i];
       if (!value || value.startsWith('--')) throw invalid();
@@ -61,6 +65,7 @@ export function parseHostArguments(args: readonly string[]) {
     ...(profile ? { profile } : {}),
     ...(taskProfile ? { taskProfile } : {}),
     ...(mode ? { mode } : {}),
+    ...(inspectModes ? { inspectModes: true } : {}),
     ...(allowUnsafeSandboxFallback ? { allowUnsafeSandboxFallback: true } : {}),
   };
 }
@@ -102,6 +107,7 @@ export async function loadHostConfiguration(
   configPath: string | undefined;
   trustedMcp: boolean;
   trustedPlugins: boolean;
+  modePluginSources?: Awaited<ReturnType<typeof loadModeConfiguration>>['modePluginSources'];
   webSearch?: ProviderCatalog['webSearch'];
   mcpServers?: ProviderCatalog['mcpServers'];
   mcpServerMeta?: Readonly<Record<string, McpServerMeta>>;
@@ -149,6 +155,22 @@ export async function loadHostConfiguration(
   }
 
   const userCatalog = configSource === 'user' ? resolvedCatalog : await readOptionalUserCatalog(env);
+  const { modes, modePluginSources } = await loadModeConfiguration(env, [
+    ...(configSource !== 'user' && userCatalog?.modes
+      ? [
+          {
+            modes: userCatalog.modes,
+            pluginSource: { directory: path.dirname(userConfigPath(env)), bundled: false },
+          },
+        ]
+      : []),
+    {
+      modes: resolvedCatalog?.modes,
+      ...(trusted && configPath
+        ? { pluginSource: { directory: path.dirname(configPath), bundled: false } }
+        : {}),
+    },
+  ]);
   const trustedWorkspaces = new Set(
     (userCatalog?.trustedMcpWorkspaces ?? []).map((entry) => normalizeWorkspaceTrustPath(entry)),
   );
@@ -201,11 +223,12 @@ export async function loadHostConfiguration(
   // A workspace-controlled TOML cannot select which Host secret to send to a remote endpoint.
   const webSearch = trusted ? resolvedCatalog?.webSearch : userCatalog?.webSearch;
   return {
-    catalog: resolvedCatalog,
+    catalog: modes ? { ...(resolvedCatalog ?? { profiles: [], taskProfiles: {} }), modes } : resolvedCatalog,
     configSource,
     configPath,
     trustedMcp: trusted,
     trustedPlugins: trusted,
+    modePluginSources,
     ...(webSearch ? { webSearch } : {}),
     ...(hasMergedMcp ? { mcpServers: mergedMcpServers, mcpServerMeta } : {}),
     ...(projectMcp.error ? { mcpJsonError: projectMcp.error } : {}),
