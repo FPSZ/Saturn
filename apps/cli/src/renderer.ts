@@ -29,6 +29,8 @@ import {
 } from './usage.js';
 import type { InitUserConfigResult, UserConfigInspection } from './user-config.js';
 
+const SATURN_CLI_VERSION = '0.1.2-dev.1';
+
 export type ToolBlock =
   | { readonly kind: 'fact'; readonly id?: string; readonly category?: string }
   | { readonly kind: 'hypothesis'; readonly id?: string; readonly status?: string }
@@ -387,7 +389,7 @@ export function renderBanner(info: BannerInfo): string {
       : undefined;
 
   const metaLines = [
-    `${brightCyan('>_')} ${whiteBold('Saturn')} ${dim('(v0.1.1)')}`,
+    `${brightCyan('>_')} ${whiteBold('Saturn')} ${dim(`(v${SATURN_CLI_VERSION})`)}`,
     dim('Ringed Agent Kernel · Orbiting Agent Teams'),
     `Workspace: ${info.workdir}`,
     `Config:    ${info.status.configSource ?? 'none'} · Profile: ${profileLabel}`,

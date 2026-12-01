@@ -239,17 +239,22 @@ function createModelService(ctx: Context, options: ModelResponsesOptions) {
                     )!.name,
                   }
                 : {}),
-              profiles: catalog.profiles.map((p) => ({
-                name: p.name,
-                providerId: p.providerId,
-                revision: p.revision,
-                codecVersion: p.codecVersion,
-                ...(p.protocol ? { protocol: p.protocol } : {}),
-                ...defaultModelDisplay(profileModel(p), p.defaultReasoningEffort),
-                capabilityDigest: providers.resolve(profileModel(p)).binding.capabilityDigest,
-                ...profilePricing(p),
-                ready: Boolean(credential(p.credentialRef)?.trim()),
-              })),
+              profiles: catalog.profiles.map((p) => {
+                const model = profileModel(p);
+                const { profile, binding } = providers.resolve(model);
+                return {
+                  name: p.name,
+                  providerId: p.providerId,
+                  revision: p.revision,
+                  codecVersion: p.codecVersion,
+                  protocol: profile.protocol,
+                  baseURL: profile.baseURL,
+                  ...defaultModelDisplay(model, p.defaultReasoningEffort),
+                  capabilityDigest: binding.capabilityDigest,
+                  ...profilePricing(p),
+                  ready: Boolean(credential(p.credentialRef)?.trim()),
+                };
+              }),
             }
           : {}),
       };

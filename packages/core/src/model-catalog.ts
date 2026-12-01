@@ -166,7 +166,10 @@ export interface ProviderPreset {
   readonly defaultBaseUrl?: string;
   readonly defaultProtocol: ProviderProtocol;
   readonly defaultEnvKey: string;
+  readonly openCodeModelsUrl?: string;
 }
+
+export const openCodeClientHeaders = { 'x-opencode-client': 'saturn' } as const;
 
 export const providerPresets: readonly ProviderPreset[] = (
   [
@@ -200,9 +203,28 @@ export const providerPresets: readonly ProviderPreset[] = (
       defaultBaseUrl: 'https://openrouter.ai/api/v1',
       defaultProtocol: 'openai-responses',
     },
-    { id: 'custom', label: 'Custom', defaultProtocol: 'openai-responses' },
-  ] satisfies Omit<ProviderPreset, 'defaultEnvKey'>[]
-).map((preset) => ({ ...preset, defaultEnvKey: providerCredentialKey(preset.id) }) satisfies ProviderPreset);
+    {
+      id: 'opencode-go',
+      label: 'OpenCode Go Subscription',
+      defaultBaseUrl: 'https://opencode.ai/inference/go/openai/v1',
+      defaultProtocol: 'openai-chat',
+      defaultEnvKey: 'OPENCODE_API_KEY',
+      openCodeModelsUrl: 'https://opencode.ai/zen/go/v1/models',
+    },
+    {
+      id: 'opencode-zen',
+      label: 'OpenCode Zen',
+      defaultBaseUrl: 'https://opencode.ai/inference/openai/v1',
+      defaultProtocol: 'openai-chat',
+      defaultEnvKey: 'OPENCODE_API_KEY',
+      openCodeModelsUrl: 'https://opencode.ai/zen/v1/models',
+    },
+    { id: 'custom', label: 'Custom', defaultProtocol: 'openai-chat' },
+  ] satisfies (Omit<ProviderPreset, 'defaultEnvKey'> & Partial<Pick<ProviderPreset, 'defaultEnvKey'>>)[]
+).map((preset) => ({
+  ...preset,
+  defaultEnvKey: 'defaultEnvKey' in preset ? preset.defaultEnvKey : providerCredentialKey(preset.id),
+}));
 
 export function normalizeProviderBaseUrl(value: string): string | undefined {
   try {

@@ -39,6 +39,8 @@ import {
 } from './fixtures/responses-fixtures.js';
 import { listenLoopbackFixture } from './fixtures/fixture-server.js';
 
+import ctfManifest from '../plugins/saturn-plugin-ctf/package.json' with { type: 'json' };
+
 const CTF_PLUGIN_ENTRY = path.resolve('plugins/saturn-plugin-ctf/index.mjs');
 
 afterEach(() => {
@@ -429,7 +431,7 @@ it('loads ctf@1, invokes its tools, and omits registered credentials from the CL
     await harness.start('ctf');
     expect(harness.host.status.activeMode).toMatchObject({ ref: 'ctf@1', displayName: '多题并行编排模式' });
     expect(harness.host.status.plugins).toEqual([
-      { id: 'ctf', version: '0.1.1', kind: 'saturn-registrar', status: 'active' },
+      { id: 'ctf', version: ctfManifest.version, kind: 'saturn-registrar', status: 'active' },
     ]);
     const { workspaceId, sessionId } = await harness.createWorkspaceAndSession();
     const { runId } = (await harness.send({
@@ -691,7 +693,7 @@ allowed_tools = ["ctf_board_status"]
         displayName: '多题并行编排模式',
       });
       expect(ctf.host.status.plugins).toEqual([
-        { id: 'ctf', version: '0.1.1', kind: 'saturn-registrar', status: 'active' },
+        { id: 'ctf', version: ctfManifest.version, kind: 'saturn-registrar', status: 'active' },
       ]);
       const { workspaceId, sessionId } = await ctf.createWorkspaceAndSession();
       const ctfRun = (await ctf.send({
@@ -1229,7 +1231,7 @@ entry = "./stale.mjs"
         displayName: '多题并行编排模式',
       });
       expect(f.host.status.plugins).toEqual([
-        { id: 'ctf', version: '0.1.1', kind: 'saturn-registrar', status: 'active' },
+        { id: 'ctf', version: ctfManifest.version, kind: 'saturn-registrar', status: 'active' },
       ]);
       const { workspaceId, sessionId } = await f.createWorkspaceAndSession();
       const { runId } = (await f.send({

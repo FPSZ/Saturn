@@ -446,6 +446,7 @@ export {
   lookupModelMetadata,
   normalizeProviderBaseUrl,
   normalizeProviderProtocol,
+  openCodeClientHeaders,
   providerCredentialKey,
   providerIdPattern,
   providerPresets,

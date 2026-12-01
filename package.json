@@ -1,6 +1,6 @@
 {
   "name": "@saturn-universe/core-runtime",
-  "version": "0.1.1",
+  "version": "0.1.2-dev.1",
   "private": true,
   "license": "AGPL-3.0-only",
   "type": "module",
@@ -24,6 +24,7 @@
     "package:npm": "pnpm build && python scripts/package-npm.py --output dist/npm --force",
     "publish:npm": "pnpm build && pnpm -r publish --access public --no-git-checks",
     "mode:create": "node scripts/create-mode.mjs",
+    "version:bump": "node scripts/bump-version.mjs",
     "format": "node scripts/lint.mjs --write"
   },
   "devDependencies": {
@@ -42,6 +43,7 @@
     "better-sqlite3": "13.0.3",
     "pino": "10.4.0",
     "prettier": "3.6.2",
+    "semver": "7.8.6",
     "tinyglobby": "0.2.17",
     "typescript": "6.0.3",
     "vite": "6.4.0",

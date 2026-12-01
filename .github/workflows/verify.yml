@@ -99,7 +99,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: pnpm install --frozen-lockfile
-      - run: python -B scripts/package-release.py --output dist/release
+      - run: pnpm exec python -B scripts/package-release.py --output dist/release
       - name: Verify the platform archive
         shell: bash
         run: python -B scripts/verify-release.py dist/release/*.zip --scenarios

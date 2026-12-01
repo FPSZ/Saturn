@@ -22,6 +22,14 @@ it('matches by provider and exact model without changing discovery order', async
   });
 });
 
+it('returns OpenCode catalog prices without calling models.dev', async () => {
+  const request = vi.fn<typeof fetch>();
+  const models = [{ id: 'big-pickle' }];
+  expect(await enrichPrices('https://opencode.ai/inference/openai/v1', models, request)).toBe(models);
+  expect(await enrichPrices('https://opencode.ai/inference/go/openai/v1', models, request)).toBe(models);
+  expect(request).not.toHaveBeenCalled();
+});
+
 it('retains the complete model list when the catalog is offline', async () => {
   const models = [{ id: 'private-model' }];
   expect(await enrichPrices('https://relay.example/v1', models, vi.fn().mockRejectedValue(new Error()))).toBe(

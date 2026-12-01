@@ -7,6 +7,8 @@ import {
   normalizeProviderProtocol,
   parseDotenvText,
   providerCredentialKey,
+  providerModelRouteSchema,
+  providerPresets,
   resolveCredentialMap,
   userAuthCredentialsPath,
   userConfigPath,
@@ -38,6 +40,7 @@ interface ConfiguredProfile {
   readonly revision: string;
   readonly codecVersion: number;
   readonly layered: boolean;
+  readonly modelRoute?: ReturnType<typeof providerModelRouteSchema.parse>;
 }
 
 function table(value: unknown): TomlTable {
@@ -85,17 +88,29 @@ function configuredProfiles(config: TomlTable): ConfiguredProfile[] {
       layered,
     };
   };
-  const profiles = Object.entries(table(config.profiles)).map(([name, value]) => {
+  const profiles: ConfiguredProfile[] = Object.entries(table(config.profiles)).map(([name, value]) => {
     const entry = table(value);
     return read(name, entry.provider_id, entry.model_id, entry, false);
   });
   for (const [providerId, value] of Object.entries(table(config.providers))) {
     const entry = table(value);
-    if (!Array.isArray(entry.models) || !entry.models.length)
+    const modelTable = Array.isArray(entry.models) ? undefined : table(entry.models);
+    const models = modelTable ? Object.keys(modelTable) : entry.models;
+    if (!Array.isArray(models) || !models.length)
       throw new AuthError('Could not read provider models in config.toml.');
-    for (const model of entry.models) {
+    const overrides = table(entry.model_overrides);
+    for (const model of models) {
       if (typeof model !== 'string') throw new AuthError('Could not read provider models in config.toml.');
-      profiles.push(read(`${providerId}/${model.trim()}`, providerId, model, entry, true));
+      const modelId = model.trim();
+      const modelRoute = providerModelRouteSchema.safeParse({
+        ...table(own(overrides, modelId)),
+        ...(modelTable ? table(own(modelTable, model)) : {}),
+      });
+      if (!modelRoute.success) throw new AuthError('Could not read provider models in config.toml.');
+      profiles.push({
+        ...read(providerId + '/' + modelId, providerId, modelId, entry, true),
+        modelRoute: modelRoute.data,
+      });
     }
   }
   return profiles;
@@ -192,50 +207,77 @@ export async function saveProviderLogin(input: LoginConfig, env: NodeJS.ProcessE
     const providers = table(config.providers);
     const previous = table(own(providers, input.providerId));
     const priorOverrides = table(previous.model_overrides);
+    const priorModels =
+      previous.models !== undefined && !Array.isArray(previous.models) ? table(previous.models) : undefined;
     const credentialKey = providerCredentialKey(input.providerId);
     const credentialRef = input.credentialRef ?? `env:${credentialKey}`;
+    const sharesOpenCodeKey = (id: string) =>
+      providerPresets.some(
+        (preset) =>
+          preset.id === id && preset.openCodeModelsUrl && credentialRef === 'env:' + preset.defaultEnvKey,
+      );
     if (
       configuredProfiles(config).some(
         (p) =>
           p.providerId !== input.providerId &&
-          (p.credentialRef === credentialRef ||
+          ((p.credentialRef === credentialRef &&
+            !(sharesOpenCodeKey(input.providerId) && sharesOpenCodeKey(p.providerId))) ||
             (p.layered && providerCredentialKey(p.providerId) === credentialKey)),
       )
     )
       throw new AuthError('The credential name is already used by another provider.');
 
     const discovered = new Map(input.discovered.map((model) => [model.id, model]));
+    const useModelTable =
+      priorModels || input.models.some((id) => discovered.get(id)?.protocol !== undefined);
     const overrides = Object.fromEntries(
       input.models.flatMap((id) => {
         const model = discovered.get(id);
         const metadata = lookupModelMetadata(id);
-        const previous = table(own(priorOverrides, id));
+        const previous = {
+          ...table(own(priorOverrides, id)),
+          ...(priorModels ? table(own(priorModels, id)) : {}),
+        };
+        const pricing =
+          model?.priceSource === 'models.dev' || model?.priceSource === 'opencode'
+            ? model.pricing
+            : undefined;
         const values = {
-          ...(model?.contextWindow !== undefined && metadata?.contextWindow !== model.contextWindow
+          ...(model?.protocol === undefined ? {} : { protocol: model.protocol }),
+          ...(model?.baseUrl === undefined ? {} : { base_url: model.baseUrl }),
+          ...(model?.tools === undefined ? {} : { tools: model.tools }),
+          ...(model?.structuredOutput === undefined ? {} : { structured_output: model.structuredOutput }),
+          ...(model?.images === undefined ? {} : { images: model.images }),
+          ...(model?.contextWindow !== undefined &&
+          (model.protocol || metadata?.contextWindow !== model.contextWindow)
             ? { context_window: model.contextWindow }
             : {}),
-          ...(model?.maxOutputTokens !== undefined && metadata?.maxOutputTokens !== model.maxOutputTokens
+          ...(model?.maxOutputTokens !== undefined &&
+          (model.protocol || metadata?.maxOutputTokens !== model.maxOutputTokens)
             ? { max_output_tokens: model.maxOutputTokens }
             : {}),
           ...(model?.reasoningModel !== undefined ? { reasoning_model: model.reasoningModel } : {}),
-          ...(model?.reasoningModel !== false && model?.reasoningEfforts?.length
+          ...(model?.reasoningModel !== false &&
+          model?.reasoningEfforts &&
+          (model.protocol || model.reasoningEfforts.length)
             ? { reasoning_efforts: [...model.reasoningEfforts] }
             : {}),
           ...(model?.defaultReasoningEffort
             ? { default_reasoning_effort: model.defaultReasoningEffort }
             : {}),
-          ...(model?.priceSource === 'models.dev' && model.pricing
+          ...previous,
+          ...(pricing
             ? {
                 pricing: {
-                  input_per_million: model.pricing.inputPerMillion,
-                  output_per_million: model.pricing.outputPerMillion,
-                  ...(model.pricing.cachedInputPerMillion === undefined
+                  input_per_million: pricing.inputPerMillion,
+                  output_per_million: pricing.outputPerMillion,
+                  ...(pricing.cachedInputPerMillion === undefined
                     ? {}
-                    : { cached_input_per_million: model.pricing.cachedInputPerMillion }),
+                    : { cached_input_per_million: pricing.cachedInputPerMillion }),
+                  ...table(previous.pricing),
                 },
               }
             : {}),
-          ...previous,
         };
         return Object.keys(values).length ? [[id, values]] : [];
       }),
@@ -247,8 +289,8 @@ export async function saveProviderLogin(input: LoginConfig, env: NodeJS.ProcessE
       base_url: input.baseUrl,
       protocol: input.protocol,
       credential_ref: credentialRef,
-      models,
-      ...(Object.keys(overrides).length ? { model_overrides: overrides } : {}),
+      models: useModelTable ? Object.fromEntries(models.map((id) => [id, own(overrides, id) ?? {}])) : models,
+      ...(!useModelTable && Object.keys(overrides).length ? { model_overrides: overrides } : {}),
     };
     config.providers = { ...providers, [input.providerId]: entry };
     const profiles = configuredProfiles(config);
@@ -343,5 +385,10 @@ export async function configuredEndpoint(profile: string, root: string, env: Nod
   if (!item) throw new AuthError('请选择支持对话的模型。');
   const key = (await resolveCredentialMap(root, env)).values.get(item.credentialRef.slice(4));
   if (!key?.trim()) throw new AuthError('尚未填写这个服务的密钥。');
-  return { baseUrl: item.baseUrl, model: item.modelId, key, protocol: item.protocol };
+  return {
+    baseUrl: item.modelRoute?.base_url ?? item.baseUrl,
+    model: item.modelId,
+    key,
+    protocol: item.modelRoute?.protocol ?? item.protocol,
+  };
 }

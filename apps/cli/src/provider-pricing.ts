@@ -73,7 +73,9 @@ export async function enrichPrices(
 ): Promise<readonly DiscoveredModel[]> {
   if (!models.length) return models;
   const endpoint = normalizeProviderBaseUrl(baseUrl);
-  const preset = providerPresets.find((p) => p.defaultBaseUrl && p.defaultBaseUrl === endpoint)?.id;
+  const matchedPreset = providerPresets.find((p) => p.defaultBaseUrl && p.defaultBaseUrl === endpoint);
+  if (matchedPreset?.openCodeModelsUrl) return models;
+  const preset = matchedPreset?.id;
   try {
     const response = await request('https://models.dev/api.json', {
       signal: AbortSignal.timeout(4000),

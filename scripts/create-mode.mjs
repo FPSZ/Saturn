@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 
@@ -20,6 +20,9 @@ if (!name || !/^[a-z][a-z0-9-]{1,63}$/.test(name)) {
 }
 
 const target = path.resolve(values.output ?? path.join('modes', name));
+const { version: sdkVersion } = JSON.parse(
+  await readFile(new URL('../packages/plugin-sdk/package.json', import.meta.url), 'utf8'),
+);
 const files = {
   'mode.toml': `[modes."${name}@1"]
 display_name = "${name} Mode"
@@ -49,7 +52,7 @@ fallback_policy = "fail_closed"
   version: '0.1.0',
   kind: 'saturn-registrar',
   apiVersion: 1,
-  sdkVersion: '0.1.1',
+  sdkVersion: '${sdkVersion}',
   async setup(api) {
     api.registerTool(
       {

@@ -1,6 +1,12 @@
 import { readFile } from 'node:fs/promises';
 import { z } from 'zod';
-import { providerIdPattern, RuntimeError } from '@saturn-universe/core';
+import {
+  normalizeProviderBaseUrl,
+  normalizeProviderProtocol,
+  providerIdPattern,
+  providerProtocolInputs,
+  RuntimeError,
+} from '@saturn-universe/core';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -40,6 +46,22 @@ export function workspaceEnvPath(root: string): string {
 const envKeyNameSource = '[A-Za-z_][A-Za-z0-9_]*';
 const envKeyPattern = new RegExp(`^${envKeyNameSource}$`);
 export const providerIdSchema = z.string().max(197).regex(providerIdPattern);
+export const providerBaseUrlSchema = z.string().transform((value, ctx) => {
+  const url = normalizeProviderBaseUrl(value);
+  if (url !== undefined) return url;
+  ctx.addIssue({ code: 'custom', message: 'Invalid endpoint' });
+  return z.NEVER;
+});
+export const providerModelIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(200)
+  .regex(/^[^\u0000-\u001f\u007f]+$/);
+export const providerModelRouteSchema = z.object({
+  protocol: z.enum(providerProtocolInputs).transform(normalizeProviderProtocol).optional(),
+  base_url: providerBaseUrlSchema.optional(),
+});
 export const credentialRefSchema = z.string().regex(new RegExp(`^env:${envKeyNameSource}$`));
 const credentialsSchema = z.strictObject({
   version: z.literal(1),

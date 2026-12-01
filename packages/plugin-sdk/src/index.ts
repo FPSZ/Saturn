@@ -1,3 +1,4 @@
+import semver from 'semver';
 import type {
   AgentSessionId,
   ContextProvider,
@@ -15,8 +16,10 @@ import type {
 export type { ContextProviderInput, ToolContext };
 
 export const SATURN_PLUGIN_API_VERSION = 1;
-export const SATURN_PLUGIN_SDK_VERSION = '0.1.1';
+export const SATURN_PLUGIN_SDK_VERSION = '0.1.2-dev.1';
 export const SUPPORTED_CORDIS_VERSION = '4.1.0';
+
+const { major, minor } = new semver.SemVer(SATURN_PLUGIN_SDK_VERSION);
 
 interface PluginV1 {
   readonly apiVersion: typeof SATURN_PLUGIN_API_VERSION;
@@ -172,19 +175,17 @@ export function validatePluginCompatibility(input: PluginCompatibilityInput): Pl
         message: `Expected Saturn plugin API ${SATURN_PLUGIN_API_VERSION}, received ${input.apiVersion}`,
       },
     };
-  // SDK 0.1.1 uses the same plugin API as 0.1.0.
-  if (
-    input.sdkVersion !== undefined &&
-    input.sdkVersion !== SATURN_PLUGIN_SDK_VERSION &&
-    input.sdkVersion !== '0.1.0'
-  )
-    return {
-      ok: false,
-      error: {
-        code: 'PLUGIN_SDK_INCOMPATIBLE',
-        message: `Expected Saturn plugin SDK ${SATURN_PLUGIN_SDK_VERSION} or 0.1.0, received ${input.sdkVersion}`,
-      },
-    };
+  if (input.sdkVersion !== undefined) {
+    const version = semver.parse(input.sdkVersion);
+    if (!version || version.major !== major || version.minor !== minor)
+      return {
+        ok: false,
+        error: {
+          code: 'PLUGIN_SDK_INCOMPATIBLE',
+          message: `Expected Saturn plugin SDK ${major}.${minor}.x, received ${input.sdkVersion}`,
+        },
+      };
+  }
   if (input.kind === 'cordis') {
     if (input.cordisVersion !== SUPPORTED_CORDIS_VERSION)
       return {

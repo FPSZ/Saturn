@@ -7,6 +7,7 @@ import type {
   ModelRequest,
   ModelToolCall,
   ModelCapabilities,
+  ProtocolJsonObject,
   ResponsesCodec,
   ResponsesInputItem,
   ResponsesOutputItem,
@@ -16,13 +17,32 @@ import { GatewayError } from './errors.js';
 export const digest = (value: unknown): string =>
   createHash('sha256').update(canonicalJson(value)).digest('hex');
 
-export const reasoningItemSchema = z.object({
+const reasoningItemSchema = z.object({
   type: z.literal('reasoning'),
   id: z.string().min(1),
   summary: z.array(z.object({ type: z.literal('summary_text'), text: z.string() }).passthrough()),
 });
 
-export function hasEncryptedReasoning(value: import('@saturn-universe/core').ProtocolJsonObject): boolean {
+export function isResponsesOutputItem(value: ProtocolJsonObject): boolean {
+  return value.type === 'message' || value.type === 'reasoning' || value.type === 'function_call';
+}
+
+export function reasoningSummaryParts(value: ProtocolJsonObject): string[] {
+  const texts = (source: unknown): string[] => {
+    if (typeof source === 'string') return source.trim() ? [source] : [];
+    if (!Array.isArray(source)) return [];
+    return source.flatMap((part) => {
+      const text = typeof part === 'string' ? part : part?.text;
+      return typeof text === 'string' && text.trim() ? [text] : [];
+    });
+  };
+  const summary = texts(value.summary);
+  if (summary.length || hasEncryptedReasoning(value)) return summary;
+  const content = texts(value.content);
+  return content.length ? content : texts(value.reasoning_text);
+}
+
+export function hasEncryptedReasoning(value: ProtocolJsonObject): boolean {
   return typeof value.encrypted_content === 'string' && Boolean(value.encrypted_content.trim());
 }
 
@@ -58,8 +78,7 @@ export const responsesCodec: ResponsesCodec = {
   version: 1,
   decodeOutput(items) {
     return items.map((value) => {
-      if (!['message', 'reasoning', 'function_call'].includes(String(value.type)))
-        throw new GatewayError('unsupported_item');
+      if (!isResponsesOutputItem(value)) throw new GatewayError('unsupported_item');
       if (value.type === 'reasoning' && ('content' in value || 'reasoning_text' in value))
         throw new GatewayError('unsupported_capability');
       if (value.type === 'reasoning' && !hasEncryptedReasoning(value))
