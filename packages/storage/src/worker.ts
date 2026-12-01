@@ -1,3 +1,4 @@
+import { packStoredJson, unpackStoredJson } from './stored-json.js';
 import { parentPort, workerData } from 'node:worker_threads';
 import { existsSync } from 'node:fs';
 import { copyFile, mkdtemp, mkdir, rename, rm } from 'node:fs/promises';
@@ -170,7 +171,7 @@ const commands = {
     const terminalEventParameters = terminalRunEventTypes.map(() => '?').join(', ');
     return db
       .prepare(
-        `SELECT * FROM events WHERE run_id=? AND position>? AND position<=? AND (
+        `SELECT * FROM events_decoded WHERE run_id=? AND position>? AND position<=? AND (
         event_type IN ('run.started','run.paused','run.resumed',${terminalEventParameters},'run.plugin.availability',
           'run.team.planned','run.team.member.stop_requested','run.team.message.sent','run.search.started','run.search.branch.created',
           'run.search.branch.evaluated','run.search.converged','model.failed')
@@ -185,7 +186,7 @@ const commands = {
     return Boolean(
       db
         .prepare(
-          `SELECT 1 FROM events WHERE run_id=? AND event_type IN ('tool.call.completed','tool.call.settled')
+          `SELECT 1 FROM events_decoded WHERE run_id=? AND event_type IN ('tool.call.completed','tool.call.settled')
         AND (json_extract(payload_json,'$.result.outcome.data.kind')='review_numeric_data'
           OR json_extract(payload_json,'$.message.result.outcome.data.kind')='review_numeric_data') LIMIT 1`,
         )
@@ -345,6 +346,7 @@ function requireWriteLease(requestEpoch = epoch): void {
 async function open() {
   db.pragma(`busy_timeout=${DATABASE_BUSY_TIMEOUT_MS}`);
   db.pragma('foreign_keys=ON');
+  db.pragma('page_size=512'); // Takes effect only before the first page of a new database is allocated.
   await enableWriteAheadLog();
   db.pragma('synchronous=FULL');
   const integrity = db
@@ -375,6 +377,25 @@ async function open() {
       return verified;
     })
     .immediate();
+  // Migration can free many pages. Recheck on open so an interruption or
+  // a competing writer does not leave the old allocation in place forever.
+  const sparse = db
+    .prepare(
+      `
+    SELECT freelist_count >= 64 AND freelist_count * 4 >= page_count AS reclaim
+    FROM pragma_freelist_count(), pragma_page_count()
+  `,
+    )
+    .get();
+  if (sparse?.reclaim) {
+    try {
+      db.exec('VACUUM');
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? '';
+      if (!/^(SQLITE_BUSY|SQLITE_LOCKED|SQLITE_FULL)(_|$)/.test(code)) throw error;
+      process.emitWarning('SQLite page reclamation deferred until the next open', { code });
+    }
+  }
   return { epoch, generation, startupTimings, ...integrity };
 }
 
@@ -539,7 +560,7 @@ function insertEvent(e: RuntimeEvent): void {
     e.metadata.commandEventIndex,
     e.metadata.commandEventCount,
     JSON.stringify(e.metadata.actor),
-    JSON.stringify(e.payload),
+    packStoredJson(JSON.stringify(e.payload)),
   );
 }
 function eventFromRow(row: Row): RuntimeEvent {
@@ -564,7 +585,7 @@ function eventFromRow(row: Row): RuntimeEvent {
     position: eventPositionCodec.fromDatabase(row.position as bigint),
     occurredAt: row.occurred_at,
     recordedAt: row.recorded_at,
-    payload: JSON.parse(String(row.payload_json)),
+    payload: JSON.parse(unpackStoredJson(String(row.payload_json))),
     metadata: {
       actor: JSON.parse(String(row.actor_json)),
       correlationId: row.correlation_id,

@@ -107,7 +107,7 @@ export function readRunDependencies(
   const checkpoints = db
     .prepare(
       `
-    SELECT e.run_id FROM events e JOIN run_states r ON r.run_id=e.run_id
+    SELECT e.run_id FROM events_decoded e JOIN run_states r ON r.run_id=e.run_id
     WHERE r.generation=? AND r.status='failed' AND e.event_type='run.failed'
     AND e.position<=? AND json_type(e.payload_json, '$.error.checkpoint')='object'
     AND e.run_id NOT IN (
@@ -180,7 +180,7 @@ export function createProjectionReaders(
       const resolution = db
         .prepare(
           `
-        SELECT resolution.event_type, resolution.payload_json FROM events AS resolution
+        SELECT resolution.event_type, resolution.payload_json FROM events_decoded AS resolution
         WHERE resolution.run_id = ?
           AND (
             (resolution.event_type IN ('tool.approval.resolved', 'tool.call.reconciled')
@@ -375,7 +375,7 @@ export function createProjectionReaders(
         runState.status === 'failed'
           ? db
               .prepare(
-                "SELECT event_id,payload_json FROM events WHERE run_id=? AND event_type='run.failed' ORDER BY position DESC LIMIT 1",
+                "SELECT event_id,payload_json FROM events_decoded WHERE run_id=? AND event_type='run.failed' ORDER BY position DESC LIMIT 1",
               )
               .get(id)
           : undefined;
@@ -792,7 +792,7 @@ export function readSessionHistory(
   if (command.type === 'session.history.message') {
     const row = db
       .prepare(
-        `SELECT payload_json, run_id FROM events e WHERE e.position=? AND e.session_id=? AND e.agent_session_id=? AND ${visible}`,
+        `SELECT payload_json, run_id FROM events_decoded e WHERE e.position=? AND e.session_id=? AND e.agent_session_id=? AND ${visible}`,
       )
       .get(eventPositionCodec.toDatabase(command.position), sessionId, agent ?? null, generation, generation);
     return historyMessage(
@@ -810,7 +810,7 @@ export function readSessionHistory(
   const rows = agent
     ? db
         .prepare(
-          `SELECT e.position,e.payload_json,e.run_id FROM events e WHERE e.agent_session_id=? AND e.session_id=?
+          `SELECT e.position,e.payload_json,e.run_id FROM events_decoded e WHERE e.agent_session_id=? AND e.session_id=?
        AND e.position ${command.before ? '<' : '<='} ? AND ${visible}
        ORDER BY e.position DESC LIMIT ?`,
         )
@@ -893,7 +893,7 @@ export function readSessionList(
   );
   const firstUserStmt = db.prepare(
     `SELECT e.payload_json
-     FROM events e
+     FROM events_decoded e
      JOIN runs r ON r.generation = ? AND r.run_id = e.run_id AND r.input_message_id = json_extract(e.payload_json, '$.message.id')
      WHERE e.session_id = ? AND e.event_type = 'message.user.added'
      ORDER BY e.position ASC
@@ -1023,7 +1023,7 @@ export function readSessionExport(
   const rows = db
     .prepare(
       `SELECT position, event_type, run_id, agent_id, agent_session_id, occurred_at, payload_json
-       FROM events
+       FROM events_decoded
        WHERE session_id = ? AND position > ? AND position <= ?
        ORDER BY position ASC
        LIMIT ?`,
@@ -1053,7 +1053,7 @@ export function readSessionExport(
   const platformCredentials = db
     .prepare(
       `SELECT json_extract(e.payload_json, '$.call.arguments.value.auth') AS auth
-       FROM events e
+       FROM events_decoded e
        WHERE e.session_id = ? AND e.event_type = 'tool.call.requested'
          AND json_extract(e.payload_json, '$.call.toolName') = 'ctf_platform_connect'`,
     )

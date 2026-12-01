@@ -1,4 +1,6 @@
 import { createRequire } from 'node:module';
+import { packStoredJson, unpackStoredJson } from './stored-json.js';
+
 export type Row = Record<string, string | number | bigint | null>;
 export type SqlValue = string | number | bigint | null;
 export interface Statement {
@@ -9,6 +11,7 @@ export interface Statement {
   safeIntegers(value?: boolean): Statement;
 }
 export interface Database {
+  function(name: string, options: { deterministic: boolean }, fn: (value: string) => string): void;
   prepare(sql: string): Statement;
   exec(sql: string): void;
   pragma(sql: string): unknown;
@@ -16,7 +19,15 @@ export interface Database {
   backup(destination: string): Promise<unknown>;
   close(): void;
 }
-export const Sqlite = createRequire(import.meta.url)('better-sqlite3') as new (
+const NativeSqlite = createRequire(import.meta.url)('better-sqlite3') as new (
   path: string,
   options?: { readonly?: boolean; fileMustExist?: boolean },
 ) => Database;
+
+export class Sqlite extends NativeSqlite {
+  constructor(...args: ConstructorParameters<typeof NativeSqlite>) {
+    super(...args);
+    this.function('saturn_pack_json', { deterministic: true }, packStoredJson);
+    this.function('saturn_unpack_json', { deterministic: true }, unpackStoredJson);
+  }
+}

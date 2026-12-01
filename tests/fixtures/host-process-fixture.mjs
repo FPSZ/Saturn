@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import Database from 'better-sqlite3';
+import { Sqlite as Database } from '../../packages/storage/dist/driver.js';
 import { request } from '../../apps/cli/dist/client.js';
 import { CliError } from '../../apps/cli/dist/cli-diagnostics.js';
 import { fixtureEntrypoint } from './cli-process-fixture.mjs';
@@ -51,7 +51,7 @@ export function facts(root) {
   try {
     return db
       .prepare(
-        'SELECT position,event_id,event_type,run_id,causation_id,correlation_id,occurred_at,recorded_at,payload_json FROM events ORDER BY position',
+        'SELECT position,event_id,event_type,run_id,causation_id,correlation_id,occurred_at,recorded_at,payload_json FROM events_decoded ORDER BY position',
       )
       .all()
       .map((row) => ({ ...row, payload: JSON.parse(row.payload_json), payload_json: undefined }));

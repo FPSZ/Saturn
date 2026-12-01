@@ -205,6 +205,66 @@ describe('real worker SQLite commits', () => {
     }
   });
 
+  it('migrates plain JSON atomically and preserves the original event and command receipt', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/storage-json-migration-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    const store = await openSqliteStore({ filename, instanceId: 'original', checkpointInterval: 1 });
+    const input = request(store.epoch, [workspace('file:///' + '資料/'.repeat(1024))]);
+    const receipt = await store.commit(input);
+    const snapshot = await store.snapshot();
+    const events = await store.readGlobal('0' as EventPosition, snapshot.state.through, 10);
+    await store.close();
+
+    // Recreate the v2 representation for this single-workspace fixture.
+    const db = new Sqlite(filename);
+    try {
+      const guard = String(
+        db.prepare("SELECT sql FROM sqlite_schema WHERE name='events_no_update'").get()!.sql,
+      );
+      db.transaction(() => {
+        db.exec(`DROP VIEW events_decoded;
+          DROP TRIGGER events_no_update;
+          UPDATE events SET payload_json=saturn_unpack_json(payload_json);
+          UPDATE checkpoints SET snapshot_json=saturn_unpack_json(snapshot_json);
+          DELETE FROM schema_migrations WHERE version=3;`);
+        db.exec(guard);
+      })();
+      db.exec(
+        "CREATE TRIGGER reject_pack BEFORE UPDATE ON checkpoints BEGIN SELECT RAISE(ABORT,'interrupted migration'); END",
+      );
+      await expect(openSqliteStore({ filename, instanceId: 'failed' })).rejects.toThrow(
+        'interrupted migration',
+      );
+      expect(db.prepare('SELECT max(version) AS version FROM schema_migrations').get()?.version).toBe(2);
+      expect(db.prepare('SELECT json_type(payload_json) AS kind FROM events').get()?.kind).toBe('object');
+      expect(() => db.exec('UPDATE events SET payload_json=payload_json')).toThrow('events are append-only');
+      db.exec('DROP TRIGGER reject_pack');
+    } finally {
+      db.close();
+    }
+
+    const upgraded = await openSqliteStore({ filename, instanceId: 'retry' });
+    try {
+      expect(await upgraded.readGlobal('0' as EventPosition, snapshot.state.through, 10)).toEqual(events);
+      expect((await upgraded.receipt(input.commandId, input.commandHash))?.events).toEqual(receipt.events);
+      await upgraded.rebuild();
+      expect((await upgraded.snapshot()).state).toEqual(snapshot.state);
+      const physical = new Sqlite(filename, { readonly: true });
+      try {
+        expect(physical.prepare('SELECT json_type(payload_json) AS kind FROM events').get()?.kind).toBe(
+          'text',
+        );
+        expect(
+          physical.prepare('SELECT json_type(payload_json) AS kind FROM events_decoded').get()?.kind,
+        ).toBe('object');
+      } finally {
+        physical.close();
+      }
+    } finally {
+      await upgraded.close();
+    }
+  });
+
   it('rebuilds a previous projection version from EventLog before exposing current state', async () => {
     const root = await mkdtemp(path.resolve('.tmp/m2-projection-upgrade-'));
     const filename = path.join(root, 'runtime.sqlite');

@@ -245,7 +245,7 @@ it(
       try {
         db.exec('DROP TRIGGER events_no_update');
         const replace = db.prepare(
-          'UPDATE events SET payload_json=json_set(payload_json, ?, json(?)) WHERE run_id=? AND event_type=?',
+          'UPDATE events SET payload_json=json_set(saturn_unpack_json(payload_json), ?, json(?)) WHERE run_id=? AND event_type=?',
         );
         replace.run(
           '$.chargedUsage',
