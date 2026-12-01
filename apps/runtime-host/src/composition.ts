@@ -168,6 +168,7 @@ async function assembleRuntime(
       }
     },
   };
+  let steerMemberImpl: import('@saturn-universe/tools').TeamMemberAction | undefined;
   let notifyParentImpl:
     | ((delivery: import('@saturn-universe/tools').TeamNotifyParentDelivery) => Promise<void>)
     | undefined;
@@ -303,6 +304,10 @@ async function assembleRuntime(
           ),
       },
       previousDataReview: (runId) => store.hasNumericReview(runId),
+      steerMember: (ctx, memberId, message) => {
+        if (!steerMemberImpl) throw new RuntimeError('INVALID_RUN_STATE', 'Team steering is not initialized');
+        return steerMemberImpl(ctx, memberId, message);
+      },
       notifyParent: (delivery) => {
         if (!notifyParentImpl) {
           return Promise.reject(new RuntimeError('INVALID_RUN_STATE', 'Team notifier is not initialized'));
@@ -568,6 +573,7 @@ async function assembleRuntime(
       });
     },
   });
+  steerMemberImpl = loop.steerMember;
   notifyParentImpl = async ({ runId, from, to, messageId, text }) => {
     const { route } = await environment.load(runId);
     const scope = { kind: 'run' as const, workspaceId: route.workspaceId, sessionId: route.sessionId, runId };

@@ -15,9 +15,11 @@ import {
   createPlannerTool,
   createSpawnTeamTool,
   createTeamNotifyParentTool,
+  createTeamSteerMemberTool,
   createTodoWriteTool,
   dataReviewToolSet,
   teamNotifyParentToolName,
+  type TeamMemberAction,
   type TeamNotifyParentDelivery,
 } from '@saturn-universe/tools';
 import type { ToolConfiguration } from './tools-core-plugin.js';
@@ -48,6 +50,7 @@ export function createBuiltinAgentToolsPlugin(
   suppressedGuidanceRoles?: ReadonlySet<'main' | 'worker'>,
   skillService?: SkillRegistryService,
   notifyParent?: (delivery: TeamNotifyParentDelivery) => Promise<void>,
+  steerMember?: TeamMemberAction,
 ) {
   return {
     name: 'builtin-agent-tools',
@@ -174,6 +177,16 @@ export function createBuiltinAgentToolsPlugin(
           order: { tier: 'tail', priority: 5 },
         }),
       );
+
+      if (steerMember) {
+        const { definition, handler } = createTeamSteerMemberTool(steerMember);
+        ctx.effect(() =>
+          tools.registerTool(definition, handler, sets.defaultVersions, {
+            scope: { kind: 'role', roles: ['main'] },
+            order: { tier: 'tail', priority: 6 },
+          }),
+        );
+      }
 
       registerToolGuidance(ctx, 'agent-tool-guidance', -30, (visible, config) => {
         const lines: string[] = [];

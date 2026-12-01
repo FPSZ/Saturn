@@ -1,5 +1,9 @@
 import type { RunId, ToolBinding } from '@saturn-universe/core';
-import type { ProcessManagerOptions, TeamNotifyParentDelivery } from '@saturn-universe/tools';
+import type {
+  ProcessManagerOptions,
+  TeamMemberAction,
+  TeamNotifyParentDelivery,
+} from '@saturn-universe/tools';
 import type { SkillRegistryService } from '../../skills-runtime.js';
 import type { RequiredHostPlugin } from '../required-host-plugin.js';
 import { createBuiltinAgentToolsPlugin } from './builtin-agent-tools-plugin.js';
@@ -18,6 +22,7 @@ export interface HostToolOptions {
   previousDataReview?: (runId: RunId) => Promise<boolean>;
   suppressedGuidanceRoles?: ReadonlySet<'main' | 'worker'>;
   skillService?: SkillRegistryService;
+  steerMember?: TeamMemberAction;
   notifyParent?: (delivery: TeamNotifyParentDelivery) => Promise<void>;
 }
 
@@ -37,6 +42,7 @@ export function createToolPlugins(
     suppressedGuidanceRoles,
     skillService,
     notifyParent,
+    steerMember,
   } = options;
   const effectiveWorkspaceTools = Boolean(config.workspaceTools);
   const effectiveProcessManager = config.processManager ?? effectiveWorkspaceTools;
@@ -73,6 +79,7 @@ export function createToolPlugins(
               suppressedGuidanceRoles,
               skillService,
               notifyParent,
+              steerMember,
             ),
           ),
         ]

@@ -20,6 +20,7 @@ import type {
   RuntimeEvent,
   SessionId,
   SessionSurface,
+  TeamMemberState,
   ToolCallId,
   Turn,
   TurnId,
@@ -66,6 +67,8 @@ function makeConfig(): RunConfig {
 
 function createRunLoopHarness(options: {
   initialTurns?: Turn[];
+  teamMembers?: TeamMemberState[];
+  steer?: NonNullable<Parameters<typeof createRunLoop>[0]['agent']['steer']>;
   initialRunStatus?: RunState['status'];
   search?: RunConfig['search'];
   completionPolicy?: Parameters<typeof createRunLoop>[0]['completionPolicy'];
@@ -81,6 +84,7 @@ function createRunLoopHarness(options: {
   let resumeCount = 0;
   const config: RunConfig = {
     ...makeConfig(),
+    ...(options.teamMembers ? { teamAsyncCoordinator: true } : {}),
     ...(options.search ? { search: options.search } : {}),
   };
   const committed: { key: string; events: readonly EventIntent[] }[] = [];
@@ -128,7 +132,8 @@ function createRunLoopHarness(options: {
     },
   ];
 
-  const agent: AgentLoop = {
+  const agent = {
+    ...(options.steer ? { steer: options.steer } : {}),
     async execute() {
       throw new Error('unexpected execute');
     },
@@ -151,7 +156,7 @@ function createRunLoopHarness(options: {
         usage: runState.chargedUsage,
       };
     },
-  };
+  } satisfies AgentLoop & Pick<Parameters<typeof createRunLoop>[0]['agent'], 'steer'>;
 
   const loop = createRunLoop({
     commit: {
@@ -172,11 +177,16 @@ function createRunLoopHarness(options: {
     rootUri: 'file:///w',
     ...(options.completionPolicy ? { completionPolicy: options.completionPolicy } : {}),
     environment: {
-      async load(): Promise<ExecutionEnvironment> {
-        return { route, config, workingDirectory: 'file:///w' };
+      async load(_runId, target = agentSessionId): Promise<ExecutionEnvironment> {
+        return { route: { ...route, agentSessionId: target }, config, workingDirectory: 'file:///w' };
       },
     },
     state: {
+      async team() {
+        return options.teamMembers
+          ? { runId, concurrency: 1, members: options.teamMembers, tasks: [], inbox: [] }
+          : null;
+      },
       async run() {
         return runState;
       },
@@ -285,6 +295,48 @@ function createRunLoopHarness(options: {
 
   return { loop, committed, turns, getRunState: () => runState };
 }
+
+it('routes coordinator steering only to an active worker in the same Run', async () => {
+  const activeWorker = 'as-active' as AgentSessionId;
+  const deliveries: { target: AgentSessionId; content: string }[] = [];
+  const h = createRunLoopHarness({
+    onResumeTurn() {
+      throw new Error('unexpected resume');
+    },
+    teamMembers: [
+      { id: 'main', parent: null, agentSessionId, status: 'running' },
+      { id: 'active', parent: 'main', agentSessionId: activeWorker, status: 'running' },
+      {
+        id: 'finished',
+        parent: 'main',
+        agentSessionId: 'as-finished' as AgentSessionId,
+        status: 'completed',
+      },
+    ],
+    async steer(target, _commandId, command) {
+      deliveries.push({ target, content: command.content });
+      expect(command.source).toBe('main');
+    },
+  });
+  const caller = { runId, agentSessionId, executionKey: 'test-steer' };
+  await expect(h.loop.steerMember(caller, 'active', 'Use the new target')).resolves.toMatchObject({
+    status: 'accepted',
+  });
+  await expect(h.loop.steerMember(caller, 'finished', 'new target')).resolves.toMatchObject({
+    status: 'ended',
+    message: 'Worker "finished" has already ended.',
+  });
+  for (const id of ['main', 'other-run-worker', 'invalid / id'])
+    await expect(h.loop.steerMember(caller, id, 'new target')).resolves.toMatchObject({
+      status: 'invalid_target',
+    });
+  await expect(
+    h.loop.steerMember({ ...caller, agentSessionId: activeWorker }, 'active', 'new target'),
+  ).resolves.toMatchObject({ status: 'forbidden' });
+  expect(deliveries).toEqual([
+    { target: activeWorker, content: '[Steering directive from main]\nUse the new target' },
+  ]);
+});
 
 describe('createRunLoop multi-turn continuation', () => {
   it('admits a durable continuation turn with idempotent key and completes on verified turn', async () => {

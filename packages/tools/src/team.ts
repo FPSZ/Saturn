@@ -3,11 +3,14 @@ import {
   RuntimeError,
   teamNotifyMessagePrefix,
   validateTeamConfig,
+  teamMemberIdPattern,
+  teamRootId,
 } from '@saturn-universe/core';
 import type {
   JsonValue,
   RunId,
   TeamConfig,
+  TeamMemberActionResult,
   ToolBinding,
   ToolContext,
   ToolObservation,
@@ -362,6 +365,76 @@ export function createTeamNotifyParentTool(options?: CreateTeamNotifyParentToolO
               messageId,
               ...(kind ? { notificationKind: kind } : {}),
             },
+          },
+        };
+      },
+    },
+  };
+}
+
+export const teamSteerMemberToolName = 'team_steer_member';
+
+export type TeamMemberAction = (
+  ctx: ToolContext,
+  memberId: string,
+  text: string,
+) => Promise<TeamMemberActionResult>;
+
+export function createTeamSteerMemberTool(steer: TeamMemberAction): ToolBinding {
+  return createTeamMemberTool(
+    teamSteerMemberToolName,
+    'Send a corrective instruction to one active team worker. Interrupts inference or waits for the current tool batch to finish.',
+    'message',
+    steer,
+  );
+}
+
+function createTeamMemberTool(
+  name: string,
+  description: string,
+  field: 'message',
+  action: TeamMemberAction,
+): ToolBinding {
+  return {
+    definition: {
+      name,
+      version: '1',
+      description,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          memberId: { type: 'string', minLength: 1, maxLength: 64 },
+          [field]: { type: 'string', minLength: 1, maxLength: 4000 },
+        },
+        required: ['memberId', field],
+        additionalProperties: false,
+      },
+      source: { kind: 'builtin' },
+      effects: 'read',
+      supportsIdempotencyKey: false,
+      supportsReconcile: false,
+      concurrency: 'parallel',
+      timeoutMs: 10000,
+    },
+    handler: {
+      async invoke(input, ctx): Promise<ToolObservation> {
+        const parsed = input as { memberId?: string; message?: string } | null;
+        const memberId = parsed?.memberId;
+        if (typeof memberId !== 'string' || !teamMemberIdPattern.test(memberId) || memberId === teamRootId)
+          return notifyError('INVALID_INPUT', 'memberId must identify a worker in the current Run');
+        const value = parsed?.[field];
+        const text = typeof value === 'string' ? value.trim() : '';
+        if (!text || text.length > 4000)
+          return notifyError('INVALID_INPUT', `${field} must be a non-empty string up to 4000 characters`);
+        const result = await action(ctx, memberId, text);
+        if (result.status === 'forbidden' || result.status === 'invalid_target')
+          return notifyError(result.status.toUpperCase(), result.message);
+        return {
+          effect: result.status === 'accepted' ? 'applied' : 'none',
+          outcome: {
+            status: 'success',
+            content: [{ type: 'text', text: result.message }],
+            data: { kind: name, memberId, ...result },
           },
         };
       },

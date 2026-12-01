@@ -108,7 +108,7 @@ export function modelRetryDelayMs(
   return Math.min(retry.maxDelayMs, Math.round(base * (0.85 + 0.3 * sample)));
 }
 
-type SteeringCommand = Extract<HostCommand, { type: 'run.steer' }>;
+type SteeringCommand = Extract<HostCommand, { type: 'run.steer' }> & { readonly source?: 'main' };
 interface TurnSteering {
   readonly input: AgentInput;
   readonly pending: Map<CommandId, SteeringCommand>;
@@ -146,6 +146,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
         [
           d.journal.event('message.user.added', route, {
             steering: true,
+            ...(command.source ? { steeringSource: command.source } : {}),
             message: {
               id: d.id() as MessageId,
               agentSessionId: route.agentSessionId,
@@ -1329,7 +1330,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
       if (!turn?.accepting || turn.input.runId !== command.runId)
         throw new RuntimeError('STEER_UNAVAILABLE', 'The target agent has no active turn accepting steering');
       const pending = turn.pending.get(commandId);
-      if (pending && pending.content !== command.content)
+      if (pending && (pending.content !== command.content || pending.source !== command.source))
         throw new RuntimeError('COMMAND_CONFLICT', 'Steering command ID is already in use');
       turn.pending.set(commandId, command);
       turn.attempt?.abort();

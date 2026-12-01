@@ -49,6 +49,7 @@ import type {
   ToolPermissionRequest,
 } from '@saturn-universe/core';
 import type { Registry } from './registry.js';
+import { teamSteerMemberToolName } from './team.js';
 import { outsideWorkspacePrefix, processTimeoutMs } from './workspace.js';
 
 export const maxPluginTimeoutMs = 7_200_000;
@@ -414,8 +415,12 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
       async () => {
         while (cursor < pending.length && !blocked) {
           const call = pending[cursor++]!;
-          const serialCall = call.definition!.concurrency === 'serial_per_run';
-          if (env.config.team) {
+          const definition = call.definition!;
+          const serialCall = definition.concurrency === 'serial_per_run';
+          // Steering must be deliverable even when a worker holds the team tool permits.
+          const coordinatorControl =
+            definition.source.kind === 'builtin' && definition.name === teamSteerMemberToolName;
+          if (env.config.team && !coordinatorControl) {
             let permits = teamPermits.get(permitKey);
             if (!permits) {
               permits = new ToolPermits(env.config.limits.maxParallelTools);

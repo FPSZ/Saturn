@@ -3,12 +3,37 @@ import type { ToolContext } from '@saturn-universe/core';
 import {
   createSpawnTeamTool,
   createTeamNotifyParentTool,
+  createTeamSteerMemberTool,
+  teamSteerMemberToolName,
   Registry,
   spawnTeamToolName,
   teamNotifyParentToolName,
 } from '../src/index.js';
 
 const dummyContext = {} as ToolContext;
+
+it('validates team_steer_member input and returns the runtime acceptance status', async () => {
+  const { definition, handler } = createTeamSteerMemberTool(async (ctx, memberId, message) => {
+    expect(ctx).toBe(dummyContext);
+    expect(memberId).toBe('worker');
+    expect(message).toBe('Use the new target');
+    return { status: 'accepted', message: 'Steering accepted.' };
+  });
+  const registry = new Registry('1');
+  registry.register(definition, handler);
+
+  const input = { memberId: 'worker', message: ' Use the new target ' };
+  expect(registry.validateInput(teamSteerMemberToolName, '1', input)).toBe(true);
+  expect(registry.validateInput(teamSteerMemberToolName, '1', { ...input, reason: 'extra' })).toBe(false);
+  await expect(handler.invoke(input, dummyContext)).resolves.toMatchObject({
+    effect: 'applied',
+    outcome: { data: { status: 'accepted', memberId: 'worker' } },
+  });
+  await expect(handler.invoke({ ...input, memberId: 'main' }, dummyContext)).resolves.toMatchObject({
+    effect: 'none',
+    outcome: { status: 'error', error: { code: 'INVALID_INPUT' } },
+  });
+});
 
 describe('spawn_team tool', () => {
   it('accepts v1 schema input without workSubpath for a CTF coordinator', async () => {

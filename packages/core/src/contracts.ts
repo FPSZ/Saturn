@@ -806,7 +806,11 @@ export interface EventDataMap {
   'step.completed': { readonly stepId: StepId };
   'step.failed': { readonly stepId: StepId; readonly error: RuntimeFailure };
   'step.interrupted': { readonly stepId: StepId; readonly reason: string };
-  'message.user.added': { readonly message: UserMessage; readonly steering?: true };
+  'message.user.added': {
+    readonly message: UserMessage;
+    readonly steering?: true;
+    readonly steeringSource?: 'main';
+  };
   'message.assistant.added': { readonly message: AssistantMessage; readonly requestId: RequestId };
   'model.requested': { readonly stepId: StepId; readonly request: PersistedModelRequest };
   'model.responded': {
