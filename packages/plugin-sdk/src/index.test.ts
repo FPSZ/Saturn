@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import manifest from '../package.json' with { type: 'json' };
 import {
   defineCordisPlugin,
   defineSaturnPlugin,
@@ -27,7 +28,7 @@ const cordis = defineCordisPlugin({
 
 it('defines the two versioned plugin descriptors', () => {
   expect(SATURN_PLUGIN_API_VERSION).toBe(1);
-  expect(SATURN_PLUGIN_SDK_VERSION).toBe('0.1.1');
+  expect(SATURN_PLUGIN_SDK_VERSION).toBe(manifest.version);
   expect(SUPPORTED_CORDIS_VERSION).toBe('4.1.0');
   expect(registrar).toMatchObject({
     kind: 'saturn-registrar',
@@ -55,14 +56,18 @@ describe('validatePluginCompatibility', () => {
     expect(validatePluginCompatibility(matchingCordis)).toEqual({ ok: true });
   });
 
-  it('accepts plugins built for SDK 0.1.0', () => {
-    expect(validatePluginCompatibility({ ...registrar, sdkVersion: '0.1.0' })).toEqual({ ok: true });
-    expect(validatePluginCompatibility({ ...matchingCordis, sdkVersion: '0.1.0' })).toEqual({ ok: true });
-  });
+  it.each(['0.1.0', '0.1.0-dev.2', '0.1.2-dev.1', '0.1.20'])(
+    'accepts plugins in the same SDK minor series (%s)',
+    (sdkVersion) => {
+      expect(validatePluginCompatibility({ ...registrar, sdkVersion })).toEqual({ ok: true });
+      expect(validatePluginCompatibility({ ...matchingCordis, sdkVersion })).toEqual({ ok: true });
+    },
+  );
 
   it.each([
     [{ ...registrar, apiVersion: 2 }, 'PLUGIN_API_INCOMPATIBLE'],
-    [{ ...registrar, sdkVersion: '0.2.0' }, 'PLUGIN_SDK_INCOMPATIBLE'],
+    [{ ...registrar, sdkVersion: '0.2.0-dev.1' }, 'PLUGIN_SDK_INCOMPATIBLE'],
+    [{ ...registrar, sdkVersion: 'invalid' }, 'PLUGIN_SDK_INCOMPATIBLE'],
     [{ ...matchingCordis, cordisVersion: '4.2.0' }, 'PLUGIN_CORDIS_INCOMPATIBLE'],
     [{ ...matchingCordis, cordisContextClass: OtherContext }, 'PLUGIN_CORDIS_INSTANCE_MISMATCH'],
     [
