@@ -1121,6 +1121,7 @@ export interface PersistedResponsesHistoryPlan {
   readonly initialSystemPrompt?: string;
   readonly initialBackground?: readonly BackgroundHistoryMessage[];
   readonly prunedToolResults?: boolean;
+  readonly projectedToolHistory?: true;
   readonly fullInputDigest: string;
   readonly configurationDigest: string;
   readonly backgroundDigest?: string;
@@ -1163,6 +1164,8 @@ export interface HistorySelection {
 }
 export interface HistoryBuildInput {
   readonly surface: SessionSurface;
+  readonly modeRef?: string;
+  readonly historicalRunModes?: Readonly<Record<string, string>>;
   readonly model: ModelRef;
   readonly binding: ProviderBinding;
   readonly capabilities: ModelCapabilities;
@@ -1774,6 +1777,7 @@ export interface ContextStateSnapshot {
   readonly surface: SessionSurface;
   readonly runState: RunState;
   readonly activeRequest?: PersistedModelRequest;
+  readonly historicalRunModes?: Readonly<Record<string, string>>;
   readonly teamReports?: readonly { readonly from: string; readonly text: string }[];
   readonly planSummary?: string;
 }

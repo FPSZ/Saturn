@@ -2534,7 +2534,7 @@ export default {
       concurrency: 'parallel', timeoutMs: 1000,
     }, { async invoke() {
       return { effect: 'none', outcome: { status: 'success',
-        content: [{ type: 'text', text: '${name} result: ' + '📚'.repeat(3000) + ' result-tail' }] } };
+        content: [{ type: 'text', text: '${name} result: ' + '📚'.repeat(3000) + ' ${name}-result-tail' }] } };
     } });
     api.registerContextProvider({
       id: '${name}-context', version: '1', phase: 'extensions', priority: 25, timeoutMs: 1000,
@@ -2738,6 +2738,75 @@ it('keeps another session on its original Mode while it is running', async () =>
     await f.waitFor(active, 'completed');
   } finally {
     release();
+    await f.close();
+  }
+}, 20000);
+
+it('projects removed Mode tools as bounded text and continues with native replay in the new Mode', async () => {
+  const f = await createModeHarness(
+    (_, index) => ({
+      response: nativeResponse(
+        index === 0
+          ? [
+              textItem('around the old tool', 'commentary'),
+              callItem(
+                'alpha_lookup',
+                JSON.stringify({
+                  query: 'old-value-' + '📚'.repeat(800) + '-argument-tail',
+                }),
+                'call_alpha',
+              ),
+            ]
+          : index === 2
+            ? [callItem('beta_lookup', '{}', 'call_beta')]
+            : [textItem('done', 'final_answer', 'msg_' + index)],
+      ),
+    }),
+    { mode: 'alpha@1' },
+  );
+  try {
+    await configureLiveModes(f);
+    await f.start();
+    const target = await f.createWorkspaceAndSession();
+    const { runId: first } = await submitModeTurn(f, target, 'Use the old lookup');
+    await f.waitFor(first, 'completed');
+    const { route } = await f.store.environmentReader.load(first);
+    const stream = { kind: 'agent_session', id: route.agentSessionId } as const;
+    const raw = await f.store.readStream(stream, 0, 100);
+    expect(JSON.stringify(raw)).toContain('argument-tail');
+    expect(JSON.stringify(raw)).toContain('alpha-result-tail');
+    expect(f.fixture.requests[1]?.body.input).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'function_call_output', call_id: 'call_alpha' }),
+      ]),
+    );
+
+    await f.send({ type: 'session.mode.select', sessionId: target.sessionId, modeRef: 'beta' });
+    const { runId: second } = await submitModeTurn(f, target, 'Use the new lookup');
+    await f.waitFor(second, 'completed');
+    const firstBetaRequest = f.fixture.requests[2]!.body.input as Record<string, unknown>[];
+    const secondBetaRequest = f.fixture.requests[3]!.body.input as Record<string, unknown>[];
+    for (const input of [firstBetaRequest, secondBetaRequest]) {
+      expect(input.some(({ call_id }) => call_id === 'call_alpha')).toBe(false);
+      const text = JSON.stringify(input);
+      expect(text).toContain('Historical tool unavailable in the current Mode: alpha_lookup');
+      expect(text).toContain('Arguments:');
+      expect(text).toContain('old-value-');
+      expect(text).toContain('Result (success): alpha result:');
+      expect(text).toContain('[truncated]');
+      expect(text).not.toContain('argument-tail');
+      expect(text).not.toContain('alpha-result-tail');
+      expect(text).not.toContain('call_alpha');
+    }
+    expect(firstBetaRequest.every(({ type }) => type === 'message')).toBe(true);
+    expect(secondBetaRequest).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'function_call', name: 'beta_lookup', call_id: 'call_beta' }),
+        expect.objectContaining({ type: 'function_call_output', call_id: 'call_beta' }),
+      ]),
+    );
+    expect((await f.store.readStream(stream, 0, 100)).slice(0, raw.length)).toEqual(raw);
+  } finally {
     await f.close();
   }
 }, 20000);

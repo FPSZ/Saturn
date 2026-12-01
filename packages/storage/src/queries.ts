@@ -307,6 +307,19 @@ export function createProjectionReaders(
         )?.request;
         const rawSurface = found(state.surfaces[id]);
         const currentSurface = surface(id);
+        const historicalRuns = new Set(
+          currentSurface.items.flatMap(({ active, message }) =>
+            active && message.role === 'assistant' && message.runId !== runId && message.toolCalls.length
+              ? [message.runId]
+              : [],
+          ),
+        );
+        const historicalRunModes = Object.fromEntries(
+          [...historicalRuns].flatMap((historicalRunId) => {
+            const mode = state.memberships[`${historicalRunId}:${id}`]?.config.modeRef;
+            return mode ? [[historicalRunId, mode]] : [];
+          }),
+        );
         const byEvent = new Map(
           Object.values(rawSurface.requests).map((entry) => [entry.responseEventId, entry]),
         );
@@ -325,6 +338,7 @@ export function createProjectionReaders(
           generation,
           throughPosition: state.through,
           ...(activeRequest ? { activeRequest } : {}),
+          ...(historicalRuns.size ? { historicalRunModes } : {}),
           ...(teamReports?.length ? { teamReports } : {}),
           ...(planSummary ? { planSummary } : {}),
         };
