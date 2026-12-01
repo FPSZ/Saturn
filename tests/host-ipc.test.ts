@@ -6,6 +6,46 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { CommandQueue, ReplyWriter } from '../apps/runtime-host/src/ipc.js';
 import { acquireOwnership } from '../apps/runtime-host/src/ownership.js';
+import { createCommandDispatch } from '../apps/runtime-host/src/command-dispatch.js';
+import { decodeCommand } from '@saturn-universe/protocol';
+
+it('skips disconnected satellite reads queued before the latest selection', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const executed: string[] = [];
+  const dispatch = createCommandDispatch({
+    async execute(request) {
+      executed.push(request.requestId);
+      if (request.requestId === 'busy') await gate;
+      return {};
+    },
+    status: vi.fn(),
+    shutdown: vi.fn(),
+  });
+  function read(id: string, connection = new AbortController()) {
+    const request = decodeCommand(
+      JSON.stringify({
+        protocolVersion: 1,
+        requestId: id,
+        commandId: id,
+        command: { type: 'session.query', sessionId: id },
+      }),
+    );
+    return dispatch.submit(request, connection.signal);
+  }
+  const busy = read('busy');
+  await Promise.resolve();
+  const a = new AbortController();
+  const b = new AbortController();
+  const results = Promise.allSettled([read('A', a), read('B', b), read('C')]);
+  a.abort();
+  b.abort();
+  release();
+  await busy;
+  expect((await results).map((result) => result.status)).toEqual(['rejected', 'rejected', 'fulfilled']);
+  expect(executed).toEqual(['busy', 'C']);
+  await dispatch.close();
+});
 
 it('serves a read lane while a mutation is blocked and bounds queued work', async () => {
   const mutations = new CommandQueue(2);

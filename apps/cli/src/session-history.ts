@@ -30,13 +30,15 @@ export function historyEntryKey(message: SessionHistoryMessage): string {
 }
 
 export function createSessionHistoryLoader(workdir: string, route: HistoryRoute, output: HistoryOutput) {
-  const controller = new AbortController();
-  const { signal } = controller;
+  let controller = new AbortController();
+  let closed = false;
+  let paused: Promise<void> | undefined;
+  let resume: (() => void) | undefined;
   // An undefined boundary starts at the snapshot head. A null boundary marks a completed history.
   let cursor: HistoryCursor | undefined;
   let pending: Promise<void> | undefined;
 
-  async function completeMessage(message: SessionHistoryMessage): Promise<string> {
+  async function completeMessage(message: SessionHistoryMessage, signal: AbortSignal): Promise<string> {
     let text = message.text;
     let offset = message.nextOffset;
     while (offset !== undefined) {
@@ -59,7 +61,7 @@ export function createSessionHistoryLoader(workdir: string, route: HistoryRoute,
     return text;
   }
 
-  async function readPage(): Promise<void> {
+  async function readPage(signal: AbortSignal): Promise<void> {
     try {
       const page = await sendHostCommand(
         workdir,
@@ -77,7 +79,7 @@ export function createSessionHistoryLoader(workdir: string, route: HistoryRoute,
       output.onPage(page.messages);
       for (const message of page.messages) {
         if (message.nextOffset === undefined) continue;
-        const text = await completeMessage(message);
+        const text = await completeMessage(message, signal);
         if (signal.aborted) return;
         output.onMessage(message, text);
       }
@@ -87,14 +89,44 @@ export function createSessionHistoryLoader(workdir: string, route: HistoryRoute,
     }
   }
 
+  // Retry only the interrupted page, at the same snapshot and pagination boundary.
+  async function loadPage() {
+    while (!closed) {
+      if (paused) {
+        await paused;
+        continue;
+      }
+      const { signal } = controller;
+      await readPage(signal);
+      if (!signal.aborted) return;
+    }
+  }
+
+  function resumeLoading() {
+    paused = undefined;
+    resume?.();
+    resume = undefined;
+  }
+
   return {
     load(): Promise<void> {
-      if (signal.aborted || cursor?.before === null) return Promise.resolve();
-      pending ??= readPage().finally(() => {
+      if (closed || cursor?.before === null) return Promise.resolve();
+      pending ??= loadPage().finally(() => {
         pending = undefined;
       });
       return pending;
     },
-    close: () => controller.abort(),
+    pause() {
+      if (closed || paused) return;
+      paused = new Promise<void>((resolve) => (resume = resolve));
+      controller.abort();
+      controller = new AbortController();
+    },
+    resume: resumeLoading,
+    close() {
+      closed = true;
+      controller.abort();
+      resumeLoading();
+    },
   };
 }

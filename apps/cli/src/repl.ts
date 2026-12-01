@@ -710,6 +710,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   let openingMember = false;
   let navigationSeq = 0;
   let navigationAbort: AbortController | undefined;
+  let navigationPausesHistory = false;
   let lastHostConnectedAt = 0;
   const liveMemberSessions = new Map<string, string>();
   let interruptingRun: string | undefined;
@@ -952,6 +953,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         tui.setEntry(formatHistoryEntry(message, member?.id, text), historyEntryKey(message)),
       onError: (error) => tui.appendEntry('error', `历史加载失败 · ${formatCliError(error)}`),
     });
+    if (navigationPausesHistory) loader.pause();
     history = { sessionId, agentSessionId, loader };
     return loader;
   }
@@ -1812,7 +1814,13 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     navigationAbort?.abort();
     const navAbort = new AbortController();
     navigationAbort = navAbort;
-    tui.updateTelemetry({ statusHint: label ? `正在切换到 ${label}...` : '正在切换会话...' });
+    navigationPausesHistory = Boolean(label) || /^\/session\s+\S|^\/team\s+.*--member(?:\s|=)/i.test(command);
+    if (navigationPausesHistory) history?.loader.pause();
+    else history?.loader.resume();
+    tui.updateTelemetry({
+      pendingSatellite: label,
+      statusHint: label ? `正在切换到 ${label}...` : '正在切换会话...',
+    });
     void handleSlashCommand(command, state, hooks)
       .catch((error) => {
         if (
@@ -1825,8 +1833,13 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
         }
       })
       .finally(() => {
-        if (navigationAbort === navAbort) navigationAbort = undefined;
-        if (!exiting && seq === navigationSeq) tui.updateTelemetry({ statusHint: undefined });
+        if (navigationAbort !== navAbort) return;
+        navigationAbort = undefined;
+        navigationPausesHistory = false;
+        if (!exiting) {
+          history?.loader.resume();
+          tui.updateTelemetry({ pendingSatellite: undefined, statusHint: undefined });
+        }
       });
   }
 
