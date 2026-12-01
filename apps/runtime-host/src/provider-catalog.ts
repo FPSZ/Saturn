@@ -19,20 +19,28 @@ import {
   providerModelRouteSchema,
 } from '@saturn-universe/protocol';
 import type {
+  HostSubmitInput,
+  ModeDefinition,
   ModelCapabilities,
   ModelPricing,
   ModelRef,
   ProviderProfile,
   ProviderProtocol,
   RunConfig,
-  RuntimeLimits,
 } from '@saturn-universe/core';
-import { maxPluginTimeoutMs, maxShellTimeoutMs } from '@saturn-universe/tools';
 import { capabilities, defaultCapabilities } from './configuration.js';
 import { mcpServersSchema } from './mcp-configuration.js';
 import { modeDefinitionsSchema, skillDefinitionsSchema } from './context-extensions.js';
 import { configurationTable } from './plugin-configuration.js';
-import { configuredRunBudgetShape, resolveRunBudget, type ModeBudgetLayers } from './run-budget.js';
+import {
+  configuredRunBudgetShape,
+  hardLimits,
+  resolveRunBudget,
+  type ModeBudgetLayers,
+} from './run-budget.js';
+import { resolveRetryPolicy } from './runtime-tuning.js';
+
+export { hardLimits } from './run-budget.js';
 
 const id = z.string().trim().min(1).max(200);
 const positive = z.number().int().positive().safe();
@@ -60,21 +68,6 @@ const profile = z
   })
   .refine((value) => value.codec_version !== 2 || value.revision !== '1');
 
-export const hardLimits: Required<RuntimeLimits> = {
-  maxModelAttempts: 10000,
-  maxToolCalls: 10000,
-  maxSteps: 20000,
-  maxTotalTokens: 10000000,
-  subagentMaxModelAttempts: 10000,
-  wallTimeMs: 86400000,
-  subagentWallTimeMs: 86400000,
-  modelTimeoutMs: 600000,
-  streamIdleTimeoutMs: 600000,
-  requestTotalTimeoutMs: 600000,
-  toolTimeoutMs: maxPluginTimeoutMs,
-  shellTimeoutMs: maxShellTimeoutMs,
-  maxParallelTools: 64,
-};
 const runDefaults = z.strictObject({
   mode_ref: id.optional(),
   permission_mode: z.enum(['strict', 'default', 'full']).optional(),
@@ -86,10 +79,8 @@ const runDefaults = z.strictObject({
   worker_reasoning_effort: id.optional(),
   reasoning_summary: z.enum(['auto', 'concise', 'detailed']).optional(),
   ...configuredRunBudgetShape(hardLimits),
-  model_timeout_ms: positive.max(hardLimits.modelTimeoutMs).optional(),
   model_idle_timeout_ms: positive.max(hardLimits.streamIdleTimeoutMs).optional(),
   model_total_timeout_ms: positive.max(hardLimits.requestTotalTimeoutMs).optional(),
-  max_parallel_tools: positive.max(hardLimits.maxParallelTools).optional(),
 });
 const teamPresetSchema = z.strictObject({
   concurrency: positive.max(16).optional(),
@@ -493,6 +484,8 @@ export interface ResolveRunDefaultsOptions {
   readonly capabilities?: ModelCapabilities;
   readonly profileReasoningEffort?: string;
   readonly modeBudget?: ModeBudgetLayers;
+  readonly modeRuntime?: Pick<ModeDefinition, 'retry' | 'compaction'>;
+  readonly overrides?: Pick<NonNullable<HostSubmitInput['config']>, 'limits' | 'retry' | 'compaction'>;
 }
 
 export function resolveRunDefaults(
@@ -501,7 +494,17 @@ export function resolveRunDefaults(
   options?: ResolveRunDefaultsOptions,
 ): RunConfig {
   const reasoning = resolveDefaultReasoning(defaults, options);
-  const { toolTimeoutMs, ...budget } = resolveRunBudget(defaults, options?.modeBudget);
+  const limits = resolveRunBudget(
+    defaults && {
+      ...defaults,
+      stream_idle_timeout_ms: defaults.stream_idle_timeout_ms ?? defaults.model_idle_timeout_ms,
+      request_total_timeout_ms: defaults.request_total_timeout_ms ?? defaults.model_total_timeout_ms,
+    },
+    options?.modeBudget,
+    options?.overrides?.limits,
+  );
+  const modeCompaction = options?.modeRuntime?.compaction;
+  const explicitCompaction = options?.overrides?.compaction;
   return {
     model,
     modeRef: defaults?.mode_ref ?? DEFAULT_MODE_REF,
@@ -513,50 +516,47 @@ export function resolveRunDefaults(
       storage: 'local_stateless',
       ...(reasoning ? { reasoning } : {}),
     },
-    retry: { modelMaxAttemptsPerCall: 3, toolMaxAttemptsPerCall: 1, baseDelayMs: 2000, maxDelayMs: 5000 },
-    limits: {
-      ...budget,
-      modelTimeoutMs: defaults?.model_timeout_ms ?? 300000,
-      ...(defaults?.model_idle_timeout_ms !== undefined
-        ? { streamIdleTimeoutMs: defaults.model_idle_timeout_ms }
-        : {}),
-      ...(defaults?.model_total_timeout_ms !== undefined
-        ? { requestTotalTimeoutMs: defaults.model_total_timeout_ms }
-        : {}),
-      toolTimeoutMs: toolTimeoutMs ?? 30000,
-      ...(toolTimeoutMs === undefined ? { shellTimeoutMs: maxShellTimeoutMs } : {}),
-      maxParallelTools: defaults?.max_parallel_tools ?? 4,
-    },
+    limits,
+    retry: resolveRetryPolicy(options?.modeRuntime?.retry, options?.overrides?.retry),
+    ...(modeCompaction || explicitCompaction
+      ? { compaction: { ...modeCompaction, ...explicitCompaction } }
+      : {}),
   };
 }
 
 export function resolveWorkerReasoning(config: RunConfig, capabilities?: ModelCapabilities): RunConfig {
-  const effort = config.workerReasoningEffort;
+  const defaults = config.workerReasoningDefaults;
+  const effort =
+    (defaults?.explicitEffort ? undefined : defaults?.modeEffort) ?? config.workerReasoningEffort;
+  if (!effort && !defaults) return config;
+  const { reasoning, ...restResponses } = config.responses;
+  const fallback = defaults ? defaults.reasoning : reasoning;
+  const baseResponses = { ...restResponses, ...(fallback ? { reasoning: fallback } : {}) };
   const responses = capabilities?.responses;
-  if (!effort) return config;
-  if (effort === 'off' || effort === 'none') {
-    const { reasoning: _removed, ...restResponses } = config.responses;
-    return { ...config, responses: restResponses };
-  }
+  if (effort === 'off' || effort === 'none') return { ...config, responses: restResponses };
   if (
+    !effort ||
     !responses?.reasoningModel ||
     (responses.reasoningEfforts.length > 0 && !responses.reasoningEfforts.includes(effort))
   )
-    return config;
+    return { ...config, responses: baseResponses };
   return {
     ...config,
-    responses: { ...config.responses, reasoning: { ...config.responses.reasoning, effort } },
+    responses: { ...baseResponses, reasoning: { ...fallback, effort } },
   };
 }
 
-function resolveDefaultReasoning(
+export function resolveDefaultReasoning(
   defaults?: ProviderCatalog['runDefaults'],
-  options?: ResolveRunDefaultsOptions,
+  options?: Pick<ResolveRunDefaultsOptions, 'capabilities' | 'profileReasoningEffort'> & {
+    readonly modeMainReasoningEffort?: string;
+  },
 ): RunConfig['responses']['reasoning'] | undefined {
   const caps = options?.capabilities?.responses;
   if (!caps?.reasoningModel) return undefined;
   const supportedEfforts = caps.reasoningEfforts;
-  const requestedEffort = defaults?.reasoning_effort ?? options?.profileReasoningEffort;
+  const requestedEffort =
+    options?.modeMainReasoningEffort ?? defaults?.reasoning_effort ?? options?.profileReasoningEffort;
   if (requestedEffort === 'off' || requestedEffort === 'none') return undefined;
   const effort =
     requestedEffort && (!supportedEfforts.length || supportedEfforts.includes(requestedEffort))

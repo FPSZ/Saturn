@@ -1600,7 +1600,7 @@ it('retries a failed startup for a command already waiting for Host', async () =
   expect(model.hostPhase).toBe('attached');
 });
 
-it('inherits runDefaults from host.status at startup unless overridden in-session', async () => {
+it('leaves inherited reasoning defaults for the Host to resolve at submission', async () => {
   mocks.ensureHost.mockResolvedValueOnce({
     owned: true,
     status: hostStatusFixture({
@@ -1630,14 +1630,41 @@ it('inherits runDefaults from host.status at startup unless overridden in-sessio
       permissionMode: 'strict',
       config: {
         streamText: true,
-        responses: { storage: 'local_stateless', reasoning: { effort: 'medium' } },
-        workerReasoningEffort: 'low',
       },
     },
   });
+  expect(submitCall?.[1].input.config).not.toHaveProperty('responses');
+  expect(submitCall?.[1].input.config).not.toHaveProperty('workerReasoningEffort');
 });
 
-it('uses the selected model default immediately after escaping the effort picker', async () => {
+it('sends reasoning explicitly selected in the session', async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'saturn-repl-effort-'));
+  vi.stubEnv('SATURN_HOME', home);
+  try {
+    const { handleSlashCommand } =
+      await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
+    mocks.slash.mockImplementationOnce(handleSlashCommand).mockImplementationOnce(handleSlashCommand);
+    mocks.ensureHost.mockResolvedValue({
+      owned: false,
+      status: hostStatusFixture({
+        defaultProfile: 'p1',
+        profiles: [{ name: 'p1', ready: true, reasoningModel: true, reasoningEfforts: ['low', 'medium'] }],
+      }),
+    });
+    mocks.attach.mockResolvedValueOnce({ cursor: '1', status: 'completed' });
+    submissions = ['/effort off', '/effort worker medium', 'use explicit reasoning', null];
+    await startRepl({ workdir: process.cwd() });
+    const submission = mocks.send.mock.calls.find(([, command]) => command.type === 'run.submit')?.[1];
+    expect(submission).toMatchObject({
+      input: { config: { responses: { storage: 'local_stateless' }, workerReasoningEffort: 'medium' } },
+    });
+    expect(submission).not.toHaveProperty('input.config.responses.reasoning');
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it('lets the Host resolve reasoning after escaping the model effort picker', async () => {
   const home = await mkdtemp(path.join(os.tmpdir(), 'saturn-repl-model-'));
   vi.stubEnv('SATURN_HOME', home);
   try {
@@ -1667,7 +1694,7 @@ it('uses the selected model default immediately after escaping the effort picker
     await startRepl({ workdir: process.cwd() });
     expect(promptChoice).toHaveBeenCalledTimes(2);
     expect(mocks.send.mock.calls.find(([, command]) => command.type === 'run.submit')?.[1]).toMatchObject({
-      input: { profile: 'p2', config: { responses: { reasoning: { effort: 'low' } } } },
+      input: { profile: 'p2', config: expect.not.objectContaining({ responses: expect.anything() }) },
     });
   } finally {
     await rm(home, { recursive: true, force: true });

@@ -124,7 +124,12 @@ it('rolls back v2 identity with events, heads, checkpoint and receipt and preser
       await probeHost.close();
     }
     if (!preparedConfig) throw new Error('Missing the resolved configuration for the legacy receipt');
-    const legacyCommand = { ...command, input: { ...command.input, config: preparedConfig } };
+    // Version-one Hosts stored complete caller limits and did not record per-field override intent.
+    const { runtimeOverrides: _overrides, ...legacyPreparedConfig } = preparedConfig;
+    const legacyCommand = {
+      ...command,
+      input: { ...command.input, config: { ...legacyPreparedConfig, limits: legacyConfig.limits } },
+    };
     const original = (await handler.handle(legacyId, legacyCommand)) as { runId: string; turnId: string };
     expect(
       (await store.receipt(legacyId))!.events.find((e) => e.type === 'run.created')!.payload

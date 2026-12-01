@@ -19,6 +19,7 @@ import {
 import type {
   AgentExecutionScope,
   AgentSessionId,
+  AutoCompactionOptions,
   CommandId,
   CommitReceipt,
   EventId,
@@ -54,18 +55,7 @@ const COMPACTION_SYSTEM_PROMPT = [
   'Rules: Be strictly concise and shorter than the source transcript. Omit verbose raw tool outputs and redundant prose. Output plain markdown only.',
 ].join('\n');
 
-export interface AutoCompactionOptions {
-  readonly enabled?: boolean;
-  readonly thresholdRatio?: number;
-  readonly maxHeadroomTokens?: number;
-  readonly headroomRatio?: number;
-  readonly minRecentSteps?: number;
-  readonly tailWindowRatio?: number;
-  readonly preflightWindowRatio?: number;
-  readonly maxHalvings?: number;
-  readonly minPrefixChars?: number;
-  readonly summaryTimeoutMs?: number;
-}
+export type { AutoCompactionOptions } from '@saturn-universe/core';
 
 export interface PreflightSummaryPlan {
   readonly units: readonly SurfaceUnit[];
@@ -596,6 +586,7 @@ export async function compactSurface(
             config,
             units: targetUnits,
             signal: controller.signal,
+            ...(config.compaction ? { options: config.compaction } : {}),
           },
         );
         if (!generated.ok) {

@@ -1,4 +1,4 @@
-import { readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { saturnHomeDir } from './provider-credentials.js';
@@ -26,6 +26,7 @@ export interface DiscoveredSkill extends DiscoveredSkillSummary {
 export interface ModeSkillDirectory {
   readonly dir: string;
   readonly source: string;
+  readonly packageRoot?: string;
   readonly indexedBySecurityPlugin?: boolean;
   readonly allowedSkills?: readonly string[];
 }
@@ -401,6 +402,7 @@ export async function discoverAgentSkills(
   options: {
     readonly env?: NodeJS.ProcessEnv;
     readonly modeSkillDirs?: readonly ModeSkillDirectory[];
+    readonly scopeModePackages?: boolean;
     readonly explicitSkills?: Readonly<Record<string, ExplicitSkillEntry>>;
   } = {},
 ): Promise<DiscoveredSkill[]> {
@@ -456,6 +458,13 @@ export async function discoverAgentSkills(
     await registerFromDir(dir, scope, source);
   }
   for (const dir of await userModeDirectories(env)) {
+    if (options.scopeModePackages) {
+      const unbundled = await lstat(path.join(dir, 'mode.toml')).then(
+        () => false,
+        (error: NodeJS.ErrnoException) => error.code === 'ENOENT',
+      );
+      if (!unbundled) continue;
+    }
     await registerFromDir(
       path.join(dir, 'skills'),
       'user',
@@ -472,6 +481,7 @@ export async function discoverAgentSkills(
       modeDir.source,
       modeDir.indexedBySecurityPlugin,
       modeDir.allowedSkills,
+      modeDir.packageRoot,
     );
   }
 

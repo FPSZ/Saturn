@@ -44,6 +44,30 @@ import {
 import { sandboxTargetToolNames } from './sandbox-target-tools-plugin.js';
 import { webToolNames } from './web-search-tools-plugin.js';
 
+function configForToolRole(config: RunConfig, role: ContributionTarget['role']): RunConfig {
+  const context = config.contextExtensions;
+  const mode = context?.mode;
+  const filter = role === 'main' || role === 'worker' ? mode?.toolRoles?.[role] : undefined;
+  if (!context || !mode || !filter) return config;
+  const { allowedTools: globalAllowed, deniedTools: globalDenied } = mode;
+  const { allowedTools: roleAllowed, deniedTools: roleDenied } = filter;
+  const allowedTools =
+    globalAllowed && roleAllowed
+      ? globalAllowed.filter((name) => roleAllowed.includes(name))
+      : (globalAllowed ?? roleAllowed);
+  return {
+    ...config,
+    contextExtensions: {
+      ...context,
+      mode: {
+        ...mode,
+        ...(allowedTools !== undefined ? { allowedTools } : {}),
+        deniedTools: [...(globalDenied ?? []), ...(roleDenied ?? [])],
+      },
+    },
+  };
+}
+
 export interface McpServerConfigurationMeta {
   readonly scope: 'user' | 'project' | 'workspace' | 'explicit';
   readonly source: string;
@@ -510,7 +534,8 @@ function createToolsService(
     ) {
       overrides.set(spawnTeamToolName, { name: spawnTeamToolName, version: '3', toolSets: [] });
     }
-    const snapshot = registry.snapshotForAdmission(runConfig, overrides, ({ name, version, scopeKey }) =>
+    const filtered = configForToolRole(runConfig, target.role);
+    const snapshot = registry.snapshotForAdmission(filtered, overrides, ({ name, version, scopeKey }) =>
       knownPluginTools.has(
         contributionIdentity({
           kind: 'tool',
@@ -529,8 +554,8 @@ function createToolsService(
         (allowMemberControl || !isTeamMemberControlTool(name)) &&
         (target.role !== 'worker' || config.workerAllowTargetServices || !sandboxTargetToolNames.has(name)),
     );
-    const allowed = runConfig.contextExtensions?.mode?.allowedTools;
-    const denied = runConfig.contextExtensions?.mode?.deniedTools;
+    const allowed = filtered.contextExtensions?.mode?.allowedTools;
+    const denied = filtered.contextExtensions?.mode?.deniedTools;
     if (allowed) {
       const selected = new Set(definitions.map(({ name }) => name));
       const inactive = [...knownPluginTools.values()].find(
@@ -641,10 +666,14 @@ function createToolsService(
       const allowSpawnTeam = agentDepth < teamMaxDepth;
       const allowNotifyParent = agentDepth === 1;
       const allowTargetServices = Boolean(config.workerAllowTargetServices);
-      const snapshot = await registry.snapshot(workerBase);
+      const filtered = configForToolRole(workerBase, 'worker');
+      const { allowedTools, deniedTools } = filtered.contextExtensions?.mode ?? {};
+      const snapshot = await registry.snapshot(filtered);
       const definitions = snapshot.definitions
         .filter(
           ({ name }) =>
+            (!allowedTools || allowedTools.includes(name)) &&
+            !deniedTools?.includes(name) &&
             name !== todoWriteToolName &&
             !isTeamMemberControlTool(name) &&
             (allowSpawnTeam || name !== spawnTeamToolName) &&

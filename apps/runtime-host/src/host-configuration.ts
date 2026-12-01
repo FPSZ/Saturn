@@ -108,6 +108,7 @@ export async function loadHostConfiguration(
   trustedMcp: boolean;
   trustedPlugins: boolean;
   modePluginSources?: Awaited<ReturnType<typeof loadModeConfiguration>>['modePluginSources'];
+  modePackageDirectories: ReadonlyMap<string, string>;
   webSearch?: ProviderCatalog['webSearch'];
   mcpServers?: ProviderCatalog['mcpServers'];
   mcpServerMeta?: Readonly<Record<string, McpServerMeta>>;
@@ -155,7 +156,7 @@ export async function loadHostConfiguration(
   }
 
   const userCatalog = configSource === 'user' ? resolvedCatalog : await readOptionalUserCatalog(env);
-  const { modes, modePluginSources } = await loadModeConfiguration(env, [
+  const { modes, modePluginSources, modePackageDirectories } = await loadModeConfiguration(env, [
     ...(configSource !== 'user' && userCatalog?.modes
       ? [
           {
@@ -229,6 +230,7 @@ export async function loadHostConfiguration(
     trustedMcp: trusted,
     trustedPlugins: trusted,
     modePluginSources,
+    modePackageDirectories,
     ...(webSearch ? { webSearch } : {}),
     ...(hasMergedMcp ? { mcpServers: mergedMcpServers, mcpServerMeta } : {}),
     ...(projectMcp.error ? { mcpJsonError: projectMcp.error } : {}),

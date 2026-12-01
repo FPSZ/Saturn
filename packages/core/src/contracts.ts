@@ -126,13 +126,22 @@ export interface ModePromptsConfig {
   }>;
 }
 
-export interface ModeToolsConfig {
+export interface ModeToolFilter {
+  readonly allowedTools?: readonly string[];
+  readonly deniedTools?: readonly string[];
+}
+
+export interface ModeToolsConfig extends ModeToolFilter {
   readonly workspaceTools?: boolean;
   readonly processManager?: boolean;
   readonly builtinAgentTools?: boolean;
-  readonly allowedTools?: readonly string[];
-  readonly deniedTools?: readonly string[];
+  readonly roles?: Readonly<Partial<Record<'main' | 'worker', ModeToolFilter>>>;
   readonly permissionMode?: PermissionMode;
+}
+
+export interface ModeReasoningConfig {
+  readonly mainEffort?: string;
+  readonly workerEffort?: string;
 }
 
 export interface ModePluginToolsGrant {
@@ -216,16 +225,7 @@ export interface ModeTeamConfig {
   readonly defaultPreset?: string;
 }
 
-export interface ModeLimitsConfig {
-  readonly maxModelAttempts?: number;
-  readonly maxToolCalls?: number;
-  readonly maxSteps?: number;
-  readonly maxTotalTokens?: number;
-  readonly subagentMaxModelAttempts?: number;
-  readonly wallTimeMs?: number;
-  readonly subagentWallTimeMs?: number;
-  readonly toolTimeoutMs?: number;
-}
+export type ModeLimitsConfig = Partial<RuntimeLimits>;
 
 export interface ModeDefinition {
   readonly ref: string;
@@ -234,10 +234,13 @@ export interface ModeDefinition {
   readonly builtin?: boolean;
   readonly prompts?: ModePromptsConfig;
   readonly tools?: ModeToolsConfig;
+  readonly reasoning?: ModeReasoningConfig;
   readonly plugins?: readonly ModePluginBinding[];
   readonly sandbox?: SandboxConfig;
   readonly team?: ModeTeamConfig;
   readonly limits?: ModeLimitsConfig;
+  readonly retry?: Partial<RetryPolicy>;
+  readonly compaction?: AutoCompactionOptions;
 }
 
 export interface ModeSummary {
@@ -260,11 +263,10 @@ export interface RunConfig {
   readonly teamHint?: TeamHintConfig;
   readonly planner?: PlannerConfig;
   readonly contextExtensions?: {
-    readonly mode?: {
+    readonly mode?: ModeToolFilter & {
       readonly ref: string;
       readonly instructions: string;
-      readonly allowedTools?: readonly string[];
-      readonly deniedTools?: readonly string[];
+      readonly toolRoles?: ModeToolsConfig['roles'];
     };
     readonly skills: readonly FrozenSkill[];
   };
@@ -276,9 +278,20 @@ export interface RunConfig {
   readonly toolSetVersion: string;
   readonly streamText?: boolean;
   readonly workerReasoningEffort?: string;
+  readonly workerReasoningDefaults?: {
+    readonly reasoning: NonNullable<ResponsesRequestOptions['reasoning']> | null;
+    readonly modeEffort?: string;
+    readonly explicitEffort?: true;
+  };
   readonly disabledSkills?: readonly string[];
   readonly limits: RuntimeLimits;
   readonly retry: RetryPolicy;
+  readonly compaction?: AutoCompactionOptions;
+  readonly runtimeOverrides?: {
+    readonly limits?: Partial<RuntimeTimingLimits>;
+    readonly retry?: Partial<RetryPolicy>;
+    readonly compaction?: AutoCompactionOptions;
+  };
   readonly responses: ResponsesRequestOptions;
   readonly continuation?: RunContinuationConfig;
   readonly search?: TreeSearchConfig;
@@ -486,6 +499,19 @@ export interface RetryPolicy {
   readonly baseDelayMs: number;
   readonly maxDelayMs: number;
 }
+export interface AutoCompactionOptions {
+  readonly enabled?: boolean;
+  readonly thresholdRatio?: number;
+  readonly maxHeadroomTokens?: number;
+  readonly headroomRatio?: number;
+  readonly minRecentSteps?: number;
+  readonly tailWindowRatio?: number;
+  readonly preflightWindowRatio?: number;
+  readonly maxHalvings?: number;
+  readonly minPrefixChars?: number;
+  readonly summaryTimeoutMs?: number;
+}
+
 export interface RuntimeLimits {
   readonly maxModelAttempts: number;
   readonly maxToolCalls: number;
@@ -498,10 +524,20 @@ export interface RuntimeLimits {
   readonly streamIdleTimeoutMs?: number;
   readonly requestTotalTimeoutMs?: number;
   readonly toolTimeoutMs: number;
-  /** Host limit for built-in shell when no tool timeout was configured. */
+  /** Built-in shell timeout. Falls back to the tool timeout if omitted. */
   readonly shellTimeoutMs?: number;
   readonly maxParallelTools: number;
 }
+export type RuntimeTimingLimits = Pick<
+  RuntimeLimits,
+  | 'modelTimeoutMs'
+  | 'streamIdleTimeoutMs'
+  | 'requestTotalTimeoutMs'
+  | 'toolTimeoutMs'
+  | 'shellTimeoutMs'
+  | 'maxParallelTools'
+>;
+
 export const turnStatuses = ['queued', 'running', 'paused', 'completed', 'failed', 'interrupted'] as const;
 export type TurnStatus = (typeof turnStatuses)[number];
 export interface Turn {
@@ -2021,9 +2057,20 @@ export type HostSubmitInput = Omit<SubmitTask, 'commandId' | 'config' | 'planner
   readonly config?: Partial<
     Omit<
       RunConfig,
-      'providerBinding' | 'contextExtensions' | 'toolSnapshot' | 'pluginBindings' | 'checkpoint'
+      | 'providerBinding'
+      | 'contextExtensions'
+      | 'toolSnapshot'
+      | 'pluginBindings'
+      | 'checkpoint'
+      | 'workerReasoningDefaults'
+      | 'limits'
+      | 'retry'
+      | 'runtimeOverrides'
     >
-  >;
+  > & {
+    readonly limits?: Partial<RuntimeLimits>;
+    readonly retry?: Partial<RetryPolicy>;
+  };
   readonly skillRefs?: readonly string[];
   readonly model?: ModelRef;
   readonly profile?: string;

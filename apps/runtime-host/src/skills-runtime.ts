@@ -57,22 +57,25 @@ function errorObservation(code: string, message: string): ToolObservation {
 }
 
 export function resolveModeSkillDirs(
-  _activeMode: ModeDefinition,
-  _catalog?: ProviderCatalog,
+  activeMode: ModeDefinition,
+  packageRoot?: string,
 ): readonly ModeSkillDirectory[] {
-  return [];
+  return packageRoot
+    ? [{ dir: path.join(packageRoot, 'skills'), source: `mode:${activeMode.ref}`, packageRoot }]
+    : [];
 }
 
 export async function createSkillRegistryService(
   workspaceRoot: string,
   activeMode: ModeDefinition,
   catalog?: ProviderCatalog,
-  env: NodeJS.ProcessEnv = process.env,
+  options: { readonly env?: NodeJS.ProcessEnv; readonly packageRoot?: string | undefined } = {},
 ): Promise<SkillRegistryService> {
-  const modeSkillDirs = resolveModeSkillDirs(activeMode, catalog);
+  const modeSkillDirs = resolveModeSkillDirs(activeMode, options.packageRoot);
   const skills = await discoverAgentSkills(workspaceRoot, {
-    env,
+    env: options.env ?? process.env,
     modeSkillDirs,
+    scopeModePackages: true,
     ...(catalog?.skills ? { explicitSkills: catalog.skills } : {}),
   });
   const byName = new Map(skills.map((skill) => [skill.name, skill]));

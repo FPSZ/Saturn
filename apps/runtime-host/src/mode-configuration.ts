@@ -18,6 +18,7 @@ type ModeLayer = {
 
 export async function loadModeConfiguration(env: NodeJS.ProcessEnv, configured: readonly ModeLayer[]) {
   const discovered = new Map<string, ModeLayer>();
+  const modePackageDirectories = new Map<string, string>();
   for (const directory of await userModeDirectories(env)) {
     const filename = path.join(directory, 'mode.toml');
     try {
@@ -27,6 +28,7 @@ export async function loadModeConfiguration(env: NodeJS.ProcessEnv, configured: 
       const modes = modeDefinitionsSchema.parse(parse(await readFile(filename, 'utf8')).modes);
       for (const [ref, mode] of Object.entries(modes)) {
         discovered.set(ref, { modes: { [ref]: mode }, pluginSource: { directory, bundled: true } });
+        modePackageDirectories.set(ref, directory);
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
@@ -59,6 +61,7 @@ export async function loadModeConfiguration(env: NodeJS.ProcessEnv, configured: 
   return {
     modes: modes.size ? Object.fromEntries(modes) : undefined,
     modePluginSources,
+    modePackageDirectories,
   };
 }
 

@@ -27,7 +27,7 @@ it('reads skill resource byte pages without loading the complete file', async ()
     await mkdir(path.join(skillDir, 'folder'));
     const { activeMode } = resolveActiveMode(undefined);
     const registry = await createSkillRegistryService(root, activeMode, undefined, {
-      SATURN_HOME: path.join(root, 'home'),
+      env: { SATURN_HOME: path.join(root, 'home') },
     });
     const { handler } = createNativeSkillTool(registry);
     const read = async (offset: number, maxBytes: number, file = 'note.txt') =>

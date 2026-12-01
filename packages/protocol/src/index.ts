@@ -169,6 +169,21 @@ const continuation = z.strictObject({
   enabled: z.boolean().optional(),
   maxTurns: z.number().int().nonnegative().safe().optional(),
 });
+const ratio = z.number().gt(0).lte(1);
+const emptyRatio = z.number().gte(0).lte(1);
+const compaction = z.strictObject({
+  enabled: z.boolean().optional(),
+  thresholdRatio: ratio.optional(),
+  maxHeadroomTokens: nonnegative.optional(),
+  headroomRatio: emptyRatio.optional(),
+  minRecentSteps: nonnegative.optional(),
+  tailWindowRatio: emptyRatio.optional(),
+  preflightWindowRatio: ratio.optional(),
+  maxHalvings: nonnegative.optional(),
+  minPrefixChars: nonnegative.optional(),
+  summaryTimeoutMs: positive.optional(),
+});
+
 const config = z.strictObject({
   modeRef: id,
   model: model.optional(),
@@ -177,27 +192,36 @@ const config = z.strictObject({
   streamText: z.boolean().optional(),
   workerReasoningEffort: id.optional(),
   disabledSkills: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
-  limits: z.strictObject({
-    maxModelAttempts: nonnegative,
-    maxToolCalls: nonnegative,
-    maxSteps: nonnegative,
-    maxTotalTokens: nonnegative,
-    subagentMaxModelAttempts: nonnegative.optional(),
-    wallTimeMs: positive.optional(),
-    subagentWallTimeMs: positive.optional(),
-    modelTimeoutMs: positive,
-    streamIdleTimeoutMs: positive.optional(),
-    requestTotalTimeoutMs: positive.optional(),
-    toolTimeoutMs: positive,
-    shellTimeoutMs: positive.optional(),
-    maxParallelTools: positive,
-  }),
-  retry: z.strictObject({
-    modelMaxAttemptsPerCall: positive,
-    toolMaxAttemptsPerCall: positive,
-    baseDelayMs: positive,
-    maxDelayMs: positive,
-  }),
+  limits: z
+    .strictObject({
+      maxModelAttempts: nonnegative,
+      maxToolCalls: nonnegative,
+      maxSteps: nonnegative,
+      maxTotalTokens: nonnegative,
+      subagentMaxModelAttempts: nonnegative.optional(),
+      wallTimeMs: positive.optional(),
+      subagentWallTimeMs: positive.optional(),
+      modelTimeoutMs: positive,
+      streamIdleTimeoutMs: positive.optional(),
+      requestTotalTimeoutMs: positive.optional(),
+      toolTimeoutMs: positive,
+      shellTimeoutMs: positive.optional(),
+      maxParallelTools: positive,
+    })
+    .partial(),
+  retry: z
+    .strictObject({
+      modelMaxAttemptsPerCall: positive,
+      toolMaxAttemptsPerCall: positive,
+      baseDelayMs: positive,
+      maxDelayMs: positive,
+    })
+    .partial()
+    .refine(
+      ({ baseDelayMs, maxDelayMs }) =>
+        baseDelayMs === undefined || maxDelayMs === undefined || baseDelayMs <= maxDelayMs,
+    ),
+  compaction: compaction.optional(),
   responses,
   team: team.optional(),
   teamMaxDepth: positive.optional(),

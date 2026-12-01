@@ -1428,7 +1428,24 @@ describe('Module A: Two-stage auto-compaction', () => {
     expect(committed).toHaveLength(4);
   });
 
-  it('triggers Stage 2 auto-compaction when lastReportedInput is 85% while local estimate is 65% and Stage 1 prunes 0 chars', async () => {
+  it.each([
+    { label: 'the runtime defaults', compaction: undefined, summaryTimeouts: [90_000] },
+    {
+      label: 'a Run threshold of 0.7',
+      compaction: { thresholdRatio: 0.7, summaryTimeoutMs: 12_000 },
+      summaryTimeouts: [12_000],
+    },
+    {
+      label: 'a Run threshold of 0.95',
+      compaction: { thresholdRatio: 0.95, headroomRatio: 0 },
+      summaryTimeouts: [],
+    },
+    {
+      label: 'automatic compaction disabled',
+      compaction: { enabled: false, thresholdRatio: 0.7 },
+      summaryTimeouts: [],
+    },
+  ])('checks reported pressure against $label', async ({ compaction, summaryTimeouts: expectedTimeouts }) => {
     const workspaceId = 'ws-s2-recheck' as WorkspaceId;
     const sessionId = 'sess-s2-recheck' as SessionId;
     const runId = 'run-s2-recheck' as RunId;
@@ -1445,6 +1462,7 @@ describe('Module A: Two-stage auto-compaction', () => {
         modelTimeoutMs: 120_000,
       },
       retry: { ...testConfig.retry, modelMaxAttemptsPerCall: 3 },
+      ...(compaction ? { compaction } : {}),
     };
 
     let position = 0n;
@@ -1916,10 +1934,10 @@ describe('Module A: Two-stage auto-compaction', () => {
       new AbortController().signal,
     );
     expect(result.status === 'completed' ? 'completed' : result).toBe('completed');
-    // Stage 2 auto-compaction MUST have fired before step 4 even though local estimate was 65% and Stage 1 pruned 0 chars.
-    expect(summaryTimeouts).toEqual([90_000]);
-    expect(allEvents.some((ev) => ev.type === 'surface.compacted')).toBe(true);
-    expect(seenDecisions.at(-1)).toBe('reset:compacted');
+    expect(summaryTimeouts).toEqual(expectedTimeouts);
+    const compacted = expectedTimeouts.length > 0;
+    expect(allEvents.some((event) => event.type === 'surface.compacted')).toBe(compacted);
+    expect(seenDecisions.includes('reset:compacted')).toBe(compacted);
     // Deterministic replay check.
     expect(projectBatch(initialProjection(), allEvents, hash).surfaces[agentSessionId]).toEqual(
       projection.surfaces[agentSessionId],

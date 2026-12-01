@@ -77,7 +77,8 @@ import type { WorkerModeMounts, WorkerModeRuntime } from './session-mode-runtime
 import { executionTarget, primaryRole } from './cordis/scoped-layers.js';
 import type { ContributionTarget } from './cordis/scoped-layers.js';
 import { resolveActiveMode, resolveModeToolLayers } from './modes.js';
-import { resolveRunDefaults, resolveWorkerReasoning, hardLimits } from './provider-catalog.js';
+import { resolveDefaultReasoning, resolveRunDefaults, resolveWorkerReasoning } from './provider-catalog.js';
+import { explicitTimingLimits, hardLimits } from './run-budget.js';
 import { resolveWebSearchKey } from './user-config.js';
 
 type RuntimeOptions = {
@@ -242,7 +243,9 @@ async function assembleRuntime(
   for (const secret of secrets) if (!shared.secrets.includes(secret)) shared.secrets.push(secret);
   const externalPlugins = plugins ?? (await loadModePlugins(activeMode, hostConfiguration, logger));
   const pluginStatuses = new Map<string, Readonly<Record<string, JsonValue>>>();
-  const skillService = await createSkillRegistryService(root, activeMode, catalog);
+  const skillService = await createSkillRegistryService(root, activeMode, catalog, {
+    packageRoot: hostConfiguration.modePackageDirectories.get(activeMode.ref),
+  });
   const { dependencies, journal, liveProgress } = shared;
   const { hash, now } = dependencies;
   const clock: RuntimeClock = {
@@ -599,9 +602,15 @@ async function assembleRuntime(
           pluginBindings,
           toolSnapshot: _snapshot,
           workerSoftCheckpointMs: _checkpoint,
+          compaction: _compaction,
           ...base
         } = parent;
-        const defaults = resolveRunDefaults(parent.model, catalog?.runDefaults, { modeBudget, capabilities });
+        const defaults = resolveRunDefaults(parent.model, catalog?.runDefaults, {
+          modeBudget,
+          capabilities,
+          modeRuntime: activeMode,
+          ...(parent.runtimeOverrides ? { overrides: parent.runtimeOverrides } : {}),
+        });
         const { wallTimeMs: modeWallTime, ...modeLimits } = defaults.limits;
         const limits = {
           ...modeLimits,
@@ -616,9 +625,16 @@ async function assembleRuntime(
           const limit = limits.subagentWallTimeMs;
           limits.subagentWallTimeMs = isLimited(limit) ? Math.min(limit, modeWallTime) : modeWallTime;
         }
+        const { modeEffort: _sourceModeEffort, ...workerReasoning } = parent.workerReasoningDefaults ?? {
+          reasoning: parent.responses.reasoning ?? null,
+        };
+        const modeEffort = activeMode.reasoning?.workerEffort;
         config = {
           ...base,
           modeRef: activeMode.ref,
+          ...(parent.workerReasoningDefaults || modeEffort
+            ? { workerReasoningDefaults: { ...workerReasoning, ...(modeEffort ? { modeEffort } : {}) } }
+            : {}),
           toolSetVersion: tools.defaultVersion(capabilities),
           teamMaxDepth: Math.min(parent.teamMaxDepth ?? 1, activeMode.team?.maxDepth ?? 1),
           ...(activeMode.team?.workerSoftCheckpointMs !== undefined
@@ -628,6 +644,8 @@ async function assembleRuntime(
             ? { policyVersion: interactiveToolPolicies[toolLayers.permissionMode] }
             : {}),
           limits,
+          retry: parent.runtimeOverrides || activeMode.retry ? defaults.retry : parent.retry,
+          ...(defaults.compaction ? { compaction: defaults.compaction } : {}),
           ...(await freezeContextExtensions(root, activeMode, catalog?.skills)),
         };
         const { bindings } = freezeContributions(config, { role: 'worker', agentSessionId });
@@ -1159,26 +1177,67 @@ async function assembleRuntime(
               'MODE_MISMATCH',
               `Session is using mode ${activeMode.ref}; cannot submit run for mode ${input.config.modeRef}`,
             );
-          const { planner: _ignoredPlanner, ...restInputConfig } = input.config ?? {};
+          const {
+            planner: _ignoredPlanner,
+            limits: suppliedLimits,
+            retry: suppliedRetry,
+            compaction: suppliedCompaction,
+            ...restInputConfig
+          } = input.config ?? {};
+          const timingOverrides = explicitTimingLimits(suppliedLimits);
           const effectivePermissionMode =
             input.permissionMode ?? toolLayers.permissionMode ?? defaults?.permission_mode;
+          const runDefaults =
+            defaultToolSet !== '1' ? { tool_set_version: defaultToolSet, ...defaults } : defaults;
+          const defaultOptions = {
+            capabilities: resolvedModel.capabilities,
+            ...(profileReasoningEffort ? { profileReasoningEffort } : {}),
+            modeBudget,
+            modeRuntime: activeMode,
+            overrides: {
+              ...(suppliedLimits ? { limits: suppliedLimits } : {}),
+              ...(suppliedRetry ? { retry: suppliedRetry } : {}),
+              ...(suppliedCompaction ? { compaction: suppliedCompaction } : {}),
+            },
+          };
+          const defaultConfig = resolveRunDefaults(model, runDefaults, defaultOptions);
+          const { mainEffort, workerEffort } = activeMode.reasoning ?? {};
+          const { reasoning: _globalReasoning, ...responseDefaults } = defaultConfig.responses;
+          const modeReasoning = mainEffort
+            ? resolveDefaultReasoning(runDefaults, { ...defaultOptions, modeMainReasoningEffort: mainEffort })
+            : undefined;
+          const mainResponses =
+            restInputConfig.responses ??
+            (mainEffort
+              ? { ...responseDefaults, ...(modeReasoning ? { reasoning: modeReasoning } : {}) }
+              : defaultConfig.responses);
+          const workerReasoning = (restInputConfig.responses ?? defaultConfig.responses).reasoning ?? null;
           const selectedConfig: RunConfig = {
-            ...resolveRunDefaults(
-              model,
-              defaultToolSet !== '1'
-                ? {
-                    tool_set_version: defaultToolSet,
-                    ...defaults,
-                  }
-                : defaults,
-              {
-                capabilities: resolvedModel.capabilities,
-                ...(profileReasoningEffort ? { profileReasoningEffort } : {}),
-                modeBudget,
-              },
-            ),
+            ...defaultConfig,
             ...restInputConfig,
+            responses: mainResponses,
             modeRef: activeMode.ref,
+            // Version-one receipts hashed the complete limits supplied by the caller.
+            ...(previous && suppliedLimits ? { limits: suppliedLimits as RunConfig['limits'] } : {}),
+            ...(!previous && (timingOverrides || suppliedRetry || suppliedCompaction || activeMode.retry)
+              ? {
+                  runtimeOverrides: {
+                    ...(timingOverrides ? { limits: timingOverrides } : {}),
+                    ...(suppliedRetry ? { retry: suppliedRetry } : {}),
+                    ...(suppliedCompaction ? { compaction: suppliedCompaction } : {}),
+                  },
+                }
+              : {}),
+            // Keep the baseline and explicit override intent for workers dispatched to another Mode.
+            ...(!previous && availableModes.some((mode) => mode.reasoning)
+              ? {
+                  workerReasoningDefaults: {
+                    reasoning: workerReasoning,
+                    ...(workerEffort ? { modeEffort: workerEffort } : {}),
+                    ...(restInputConfig.workerReasoningEffort !== undefined ? { explicitEffort: true } : {}),
+                  },
+                }
+              : {}),
             ...(activeMode.team?.maxDepth !== undefined ? { teamMaxDepth: activeMode.team.maxDepth } : {}),
             ...(activeMode.team?.asyncCoordinator !== undefined
               ? { teamAsyncCoordinator: activeMode.team.asyncCoordinator }
@@ -1339,7 +1398,9 @@ async function assembleRuntime(
                 role === 'worker'
                   ? resolveWorkerReasoning(
                       configForDerivedAgent(config, role, agentSessionId),
-                      config.workerReasoningEffort ? resolveFrozenModel(config).capabilities : undefined,
+                      config.workerReasoningEffort || config.workerReasoningDefaults
+                        ? resolveFrozenModel(config).capabilities
+                        : undefined,
                     )
                   : config,
             )) as Pick<HostCommandResults['run.submit'], 'runId'>;
