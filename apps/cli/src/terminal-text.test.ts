@@ -45,6 +45,16 @@ it('measures, truncates, and wraps a joined emoji as one display character', () 
   expect.soft([...softWraps]).toEqual([1]);
 });
 
+it.each([1, 2, 3, 4, 9])('wraps mixed-width plain and styled rows identically at width %i', (width) => {
+  const text = '中│a·文\n\n山x\n';
+  const plainSoft = new Set<number>();
+  const styledSoft = new Set<number>();
+  const plain = wrapTextByWidth(text, width, plainSoft);
+  const styled = wrapTextByWidth(text.replace(/[^\n]+/g, '\x1b[33m$&\x1b[0m'), width, styledSoft);
+  expect(plain).toEqual(styled.map(stripAnsi));
+  expect([...plainSoft]).toEqual([...styledSoft]);
+});
+
 it('selects a joined emoji using the same display columns as the renderer', () => {
   const text = 'a👩🏽‍💻b';
   const rows = [{ text, indent: 0, soft: false, columns: 4 }];

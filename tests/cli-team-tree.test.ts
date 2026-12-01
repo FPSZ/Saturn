@@ -609,3 +609,240 @@ it('rejects an invalid team file before creating a workspace, Session, or Run', 
     await f.close();
   }
 }, 60000);
+
+it.skipIf(!process.env.SATURN_TEAM_SWITCH_BENCH)(
+  'times repeated terminal switches while ten workers extend long histories',
+  async () => {
+    const { vi } = await import('vitest');
+    const { startRepl } = await import('../apps/cli/src/repl.js');
+    const client = await import('../apps/cli/src/client.js');
+    const tui = await import('../apps/cli/src/tui.js');
+    const ids = Array.from({ length: 10 }, (_, i) => 'w' + String(i).padStart(2, '0'));
+    const warmup = 12;
+    const passes = 6;
+    const counts = new Map<string, number>();
+    const gates = Array.from({ length: passes + 1 }, () => {
+      let release!: () => void;
+      const promise = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { promise, release };
+    });
+    let stopping = false;
+    const f = await setup(
+      async (body) => {
+        const id = /LOCAL_DOC_(w\d\d)/.exec(JSON.stringify(body.input))?.[1];
+        if (!id || stopping) return final('Complete', 'main');
+        const n = counts.get(id) ?? 0;
+        counts.set(id, n + 1);
+        if (n >= warmup) await gates[n - warmup]?.promise;
+        if (n === warmup + passes || stopping) return final('Finished ' + id, id);
+        const label = 'PAGE_' + id + '_' + n;
+        const paragraph = '混合文本检查 · Review the local document and record the relevant paragraph.';
+        const text = Array.from({ length: 28 }, (_, i) => label + ' ' + i + ' ' + paragraph).join('\n\n');
+        return {
+          response: nativeResponse([
+            textItem(text, 'commentary', 'msg_' + id + '_' + n),
+            callItem('read_file', JSON.stringify({ path: 'sample.txt' }), 'read_' + id + '_' + n),
+          ]),
+        };
+      },
+      { workspaceTools: true, modelLimit: 300 },
+    );
+    const saved = new Map<object, Map<string, PropertyDescriptor | undefined>>();
+    function setProp(obj: object, key: string, value: unknown) {
+      if (!saved.has(obj)) saved.set(obj, new Map());
+      saved.get(obj)!.set(key, Object.getOwnPropertyDescriptor(obj, key));
+      Object.defineProperty(obj, key, { configurable: true, value });
+    }
+    let repl: Promise<void> | undefined;
+    let leave: (() => void) | undefined;
+    let frame = '';
+    let current:
+      | {
+          id: string;
+          agent: string;
+          expected: string;
+          start: number;
+          request: number;
+          response: number;
+          applied: number;
+          first: number;
+          fresh: number;
+        }
+      | undefined;
+    const samples: {
+      pass: number;
+      id: string;
+      first: number;
+      fresh: number;
+      queue: number;
+      ipc: number;
+      paint: number;
+      markdownMs: number;
+      markdownCalls: number;
+    }[] = [];
+    let markdownMs = 0;
+    let markdownCalls = 0;
+    let caughtUp = false;
+    async function until(check: () => boolean, name: string, timeout = 60000) {
+      const deadline = performance.now() + timeout;
+      while (!check()) {
+        if (performance.now() > deadline)
+          throw new Error(
+            'Timeout ' +
+              name +
+              ' ' +
+              JSON.stringify([...counts]) +
+              ' ' +
+              JSON.stringify(current) +
+              ' ' +
+              frame.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').slice(-1400),
+          );
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+    }
+    try {
+      await writeFile(path.join(f.root, 'sample.txt'), 'LOCAL_FILE_OK');
+      const run = await f.submit(
+        { concurrency: 10, members: ids.map((id) => ({ id, parent: 'main', task: 'LOCAL_DOC_' + id })) },
+        'Review documents.',
+      );
+      await until(() => ids.every((id) => counts.get(id) === warmup + 1), 'initial worker histories', 180000);
+      const team = await f.ipc({ type: 'team.query', runId: run.runId });
+      expect(
+        team.members.filter((m: { status: string }) => m.status === 'running').length,
+      ).toBeGreaterThanOrEqual(10);
+      const routes = new Map<string, string>(
+        team.members.map((m: { id: string; agentSessionId: string }) => [m.id, m.agentSessionId]),
+      );
+      const markdown = await import('../apps/cli/src/markdown.js');
+      const renderMarkdown = markdown.renderMarkdown;
+      vi.spyOn(markdown, 'renderMarkdown').mockImplementation((...args) => {
+        if (!current) return renderMarkdown(...args);
+        const start = performance.now();
+        try {
+          return renderMarkdown(...args);
+        } finally {
+          markdownCalls++;
+          markdownMs += performance.now() - start;
+        }
+      });
+      const request = client.request;
+      vi.spyOn(client, 'request').mockImplementation(async (...args) => {
+        const command = args[1] as { type: string; agentSessionId?: string };
+        const sample = current;
+        const isTarget =
+          sample && command.type === 'session.history' && command.agentSessionId === sample.agent;
+        if (isTarget) sample.request = performance.now();
+        const reply = await request(...args);
+        if (isTarget) sample.response = performance.now();
+        if (command.type === 'run.progress' && reply.ok && !(reply.result as { hasMore?: boolean }).hasMore)
+          caughtUp = true;
+        return reply;
+      });
+      const create = tui.createOrbitalTui;
+      vi.spyOn(tui, 'createOrbitalTui').mockImplementation((options) => {
+        const view = create(options);
+        leave = () => view.leave();
+        return {
+          ...view,
+          prependHistory(entries) {
+            if (current) {
+              const marker = entries.flatMap((e) => e.text.match(/PAGE_w\d\d_\d+\b/)?.[0] ?? []).at(-1);
+              if (marker?.startsWith('PAGE_' + current.id + '_')) {
+                current.expected = marker + ' ';
+                current.applied = performance.now();
+              }
+            }
+            view.prependHistory(entries);
+          },
+        };
+      });
+      setProp(process.stdin, 'isTTY', true);
+      setProp(process.stdin, 'setRawMode', () => {});
+      setProp(process.stdout, 'isTTY', true);
+      setProp(process.stdout, 'columns', 150);
+      setProp(process.stdout, 'rows', 40);
+      vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+        const s = String(chunk);
+        if (!s.includes('\x1b[1;1H')) return true;
+        frame = s;
+        if (current && s.includes('PAGE_' + current.id + '_')) {
+          current.first ||= performance.now();
+          if (current.applied && s.includes(current.expected)) current.fresh ||= performance.now();
+        }
+        return true;
+      });
+      repl = startRepl({ workdir: f.root, sessionId: run.sessionId });
+      await until(() => caughtUp && frame.includes('w09'), 'attached view');
+      for (let pass = 0; pass < passes; pass++) {
+        gates[pass]!.release();
+        for (const id of ids) {
+          const row =
+            frame
+              .split(/\x1b\[\d+;1H/)
+              .slice(1)
+              .findIndex((line) =>
+                line
+                  .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
+                  .slice(-42)
+                  .includes(id),
+              ) + 1;
+          expect(row, 'sidebar row ' + id).toBeGreaterThan(0);
+          const s = {
+            id,
+            agent: routes.get(id)!,
+            expected: '',
+            start: performance.now(),
+            request: 0,
+            response: 0,
+            applied: 0,
+            first: 0,
+            fresh: 0,
+          };
+          markdownMs = 0;
+          markdownCalls = 0;
+          current = s;
+          process.stdin.emit('data', `\x1b[<0;120;${row}M\x1b[<0;120;${row}m`);
+          await until(() => s.fresh > 0, 'render ' + id, 10000);
+          expect(s.response).toBeGreaterThan(s.start);
+          samples.push({
+            pass,
+            id,
+            first: s.first - s.start,
+            fresh: s.fresh - s.start,
+            queue: s.request - s.start,
+            ipc: s.response - s.request,
+            paint: s.fresh - s.response,
+            markdownMs,
+            markdownCalls,
+          });
+          current = undefined;
+        }
+        await until(() => ids.every((id) => counts.get(id) === warmup + pass + 2), 'next concurrent wave');
+      }
+      leave?.();
+      await repl;
+      stopping = true;
+      gates.at(-1)!.release();
+      expect((await f.wait(run.runId)).frames.at(-1)?.result.status).toBe('completed');
+      expect(f.fixture.requests.length).toBe(191);
+    } finally {
+      stopping = true;
+      for (const gate of gates) gate.release();
+      leave?.();
+      await repl;
+      vi.restoreAllMocks();
+      for (const [obj, props] of saved)
+        for (const [key, desc] of props) {
+          if (desc) Object.defineProperty(obj, key, desc);
+          else Reflect.deleteProperty(obj, key);
+        }
+      await f.close();
+    }
+    expect(samples).toHaveLength(passes * ids.length);
+    console.info('TEAM_SWITCH_SAMPLES ' + JSON.stringify(samples));
+  },
+  300000,
+);

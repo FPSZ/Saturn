@@ -720,7 +720,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   let liveStatus: string | undefined;
   let liveAgents: CliResult['liveAgents'];
   // Keep only a small tail of the first history page for recently viewed sessions.
-  const recentPages = new Map<string, readonly OrbitalEntry[]>();
+  const recentPages = new Map<string, readonly (OrbitalEntry & { readonly key: string })[]>();
   let interruptingRun: string | undefined;
   let latestRunPausedOrCheckpoint = false;
 
@@ -968,10 +968,16 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       route,
       {
         onPage: (messages) => {
-          const entries = messages.map((message) => ({
-            ...formatHistoryEntry(message, member?.id),
-            key: historyEntryKey(message),
-          }));
+          const entries = messages.map((message) => {
+            const key = historyEntryKey(message);
+            const entry = formatHistoryEntry(message, member?.id);
+            // The TUI caches Markdown layouts by entry identity. Tools have additional mutable fields.
+            if (firstPage && message.role !== 'tool') {
+              const previous = cached?.find((item) => item.key === key);
+              if (previous && previous.kind === entry.kind && previous.text === entry.text) return previous;
+            }
+            return { ...entry, key };
+          });
           if (firstPage) {
             firstPage = false;
             recentPages.delete(targetId);
@@ -982,11 +988,9 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
                 entries
                   .slice(-8)
                   .map((entry) =>
-                    entry.text.length <= 2048 &&
-                    (entry.detail?.length ?? 0) <= 2048 &&
-                    (entry.header?.length ?? 0) <= 2048
+                    entry.text.length + (entry.detail?.length ?? 0) + (entry.header?.length ?? 0) <= 6144
                       ? entry
-                      : { kind: entry.kind, text: entry.text.slice(0, 2048) },
+                      : { kind: entry.kind, key: entry.key, text: entry.text.slice(0, 2048) },
                   ),
               );
             }

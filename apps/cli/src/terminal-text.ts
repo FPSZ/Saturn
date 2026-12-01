@@ -219,14 +219,28 @@ export function* wrapDisplayRanges(text: string, maxWidth: number) {
     let start = paragraphStart;
     let end = paragraphStart;
     let lineWidth = 0;
-    for (const { end: tokenEnd, width } of displayTokens(paragraph)) {
-      if (lineWidth > 0 && width > 0 && lineWidth + width > limit) {
-        yield { start, end, soft: start !== paragraphStart };
-        start = end;
-        lineWidth = 0;
+    if (simpleCells.test(paragraph)) {
+      // Each code unit is one complete grapheme here. Only the CJK range occupies two cells.
+      for (let i = 0; i < paragraph.length; i++) {
+        const width = paragraph.charCodeAt(i) >= 0x4e00 ? 2 : 1;
+        if (lineWidth > 0 && lineWidth + width > limit) {
+          yield { start, end, soft: start !== paragraphStart };
+          start = end;
+          lineWidth = 0;
+        }
+        end++;
+        lineWidth += width;
       }
-      end = paragraphStart + tokenEnd;
-      lineWidth += width;
+    } else {
+      for (const { end: tokenEnd, width } of displayTokens(paragraph)) {
+        if (lineWidth > 0 && width > 0 && lineWidth + width > limit) {
+          yield { start, end, soft: start !== paragraphStart };
+          start = end;
+          lineWidth = 0;
+        }
+        end = paragraphStart + tokenEnd;
+        lineWidth += width;
+      }
     }
     yield { start, end, soft: start !== paragraphStart };
     paragraphStart = end + 1;

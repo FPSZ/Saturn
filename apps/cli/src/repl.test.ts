@@ -2424,6 +2424,7 @@ it('opens a live member before history, restores its preview, and discards super
   const delayed = new Promise<void>((resolve) => (releaseHistory = resolve));
   let bSignal: AbortSignal | undefined;
   let visits = 0;
+  const stableText = '历史内容'.repeat(800);
   const pageCalls: { limit: number; through?: string; before?: string }[] = [];
   mocks.send.mockImplementation(async (_root, command, options) => {
     if (command.type === 'run.submit') return { runId: 'run-1' };
@@ -2448,6 +2449,20 @@ it('opens a live member before history, restores its preview, and discards super
           runId: 'run-1',
           position: '50',
           text: command.agentSessionId + '-visit-' + visits,
+        },
+        {
+          id: 'stable-' + command.agentSessionId,
+          role: 'assistant',
+          runId: 'run-1',
+          position: '51',
+          text: stableText,
+        },
+        {
+          id: 'large-' + command.agentSessionId,
+          role: 'assistant',
+          runId: 'run-1',
+          position: '52',
+          text: stableText.repeat(3),
         },
       ],
     };
@@ -2501,6 +2516,12 @@ it('opens a live member before history, restores its preview, and discards super
       prependHistory.mock.calls.flatMap(([page]) => page.map((entry: { text: string }) => entry.text)),
     ).not.toContain('as-b-visit-2');
     expect(prependHistory.mock.lastCall?.[0][0].text).toBe('as-a-visit-2');
+    const firstPage = prependHistory.mock.calls.find(([page]) => page[0]?.text === 'as-a-visit-1')?.[0];
+    expect(firstPage?.[1].text).toBe(stableText);
+    expect(showHistoryPreview.mock.lastCall?.[0][1]).toBe(firstPage?.[1]);
+    expect(prependHistory.mock.lastCall?.[0][1]).toBe(firstPage?.[1]);
+    expect(showHistoryPreview.mock.lastCall?.[0][2].text).toBe(stableText.slice(0, 2048));
+    expect(prependHistory.mock.lastCall?.[0][2].text).toBe(stableText.repeat(3));
   } finally {
     releaseHistory();
   }
