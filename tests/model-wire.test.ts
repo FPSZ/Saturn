@@ -1369,6 +1369,67 @@ describe('Native JSON and SSE item boundaries', () => {
 });
 
 describe('Responses codec compatibility', () => {
+  it.each([false, true])(
+    'uses terminal output despite missing or inconsistent items (SSE: %s)',
+    async (sse) => {
+      const message = { ...textItem('authoritative'), status: null };
+      const response = nativeResponse([
+        {
+          type: 'reasoning',
+          content: [{ type: 'reasoning_text', text: 'Content reasoning' }],
+          status: 'in_progress',
+        },
+        { type: 'reasoning', reasoning_text: 'Direct reasoning' },
+        { type: 'reasoning', summary: 'String summary' },
+        { type: 'reasoning' },
+        { type: 'gateway_extra', status: 'failed' },
+        message,
+      ]);
+      const f = await modelFixture(() =>
+        sse
+          ? {
+              sse: true,
+              text: [
+                frame({ type: 'response.output_item.added', output_index: 9, item: textItem('partial') }),
+                frame({ type: 'response.output_item.done', output_index: 12, item: textItem('different') }),
+                frame({ type: 'response.completed', response }),
+              ].join(''),
+            }
+          : { response },
+      );
+      try {
+        const model = { ...f.request.model, profileRef: 'fixture@tolerant' };
+        f.registry.register({
+          ...f.profile,
+          revision: 'tolerant',
+          codecVersion: 2,
+          models: {
+            [model.modelId]: {
+              ...streamingCapabilities,
+              responses: { ...streamingCapabilities.responses, encryptedReasoning: 'not_emitted' },
+            },
+          },
+        });
+        const { binding } = await f.gateway.describe(model);
+        const request = sealRequest({
+          ...f.request,
+          model,
+          binding,
+          responses: { ...f.request.responses, binding },
+        });
+        const result = sse ? (await stream({ ...f, request })).at(-1) : undefined;
+        if (sse) expect(result).toMatchObject({ type: 'finished' });
+        const accepted =
+          result?.type === 'finished' ? result.response : await f.gateway.execute(request, invocation());
+        expect(accepted.content).toEqual([{ type: 'text', text: 'authoritative' }]);
+        expect(accepted.continuation.outputItems.map((item) => item.value)).toEqual([message]);
+        expect(modelReasoningSummary(accepted)).toBe('Content reasoning\nDirect reasoning\nString summary');
+      } finally {
+        await f.close();
+      }
+    },
+  );
+
   async function selectV2(f: Awaited<ReturnType<typeof modelFixture>>): Promise<ModelRequest> {
     f.registry.register({ ...f.profile, revision: '2', codecVersion: 2 });
     const model = { ...f.request.model, profileRef: 'fixture@2' };

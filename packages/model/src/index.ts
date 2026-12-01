@@ -499,7 +499,9 @@ function validateCapabilities(
   if (
     (options.reasoning?.effort &&
       (!r.reasoningModel ||
-        (r.reasoningEfforts.length > 0 && !r.reasoningEfforts.includes(options.reasoning.effort)))) ||
+        (nativeResponses &&
+          r.reasoningEfforts.length > 0 &&
+          !r.reasoningEfforts.includes(options.reasoning.effort)))) ||
     (options.reasoning?.summary && (!nativeResponses || !r.reasoningSummary)) ||
     (options.reasoning?.context &&
       (!nativeResponses || !r.reasoningContexts.includes(options.reasoning.context))) ||
@@ -554,7 +556,8 @@ function accept(
   );
   const toolCalls = decodeToolCalls(request, outputItems);
   const nativeText = content.map((part) => part.text).join('');
-  validateSdkResponse(raw, sdk, toolCalls, nativeText);
+  if (capture.source !== 'wire_sse' || capabilities.responses.encryptedReasoning === 'required')
+    validateSdkResponse(raw, sdk, toolCalls, nativeText);
   const usage = raw.usage;
   if (sdk.usage.inputTokens !== usage.input_tokens || sdk.usage.outputTokens !== usage.output_tokens)
     throw new GatewayError('invalid_output');

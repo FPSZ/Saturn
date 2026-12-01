@@ -13,7 +13,13 @@ import type {
 } from '@saturn-universe/core';
 import { GatewayError } from './errors.js';
 import { providerFailure, transportFailure } from './provider-errors.js';
-import { hasEncryptedReasoning, normalizeReasoning, reasoningItemSchema, responsesCodecs } from './codec.js';
+import {
+  hasEncryptedReasoning,
+  isResponsesOutputItem,
+  normalizeReasoning,
+  reasoningSummaryParts,
+  responsesCodecs,
+} from './codec.js';
 
 const tokens = z.number().int().nonnegative().safe();
 const usageSchema = z.object({
@@ -210,6 +216,7 @@ export function createWireBridge(
     const sdkOutput = normalizeSdkOutput(capture.response.output);
     const sdkNeedsRewrite =
       request.binding.codecVersion !== 1 ||
+      capabilities.responses.encryptedReasoning !== 'required' ||
       sdkOutput.some((item, index) => item !== capture.response!.output[index]);
     return new Response(
       sdkNeedsRewrite ? JSON.stringify({ ...(value as Record<string, unknown>), output: sdkOutput }) : text,
@@ -347,34 +354,41 @@ function decodeResponse(
     (raw.usage.output_tokens_details?.reasoning_tokens ?? 0) > raw.usage.output_tokens
   )
     throw new GatewayError('invalid_output');
-  const replayable =
-    encryptedReasoning === 'required'
-      ? raw.output
-      : raw.output.filter((value) => value.type !== 'reasoning' || hasEncryptedReasoning(value));
-  const omittedReasoning = replayable.length !== raw.output.length;
+  const strict = encryptedReasoning === 'required';
+  const retained = raw.output
+    .map((value, index) => ({ value, index }))
+    .filter(
+      ({ value }) =>
+        strict ||
+        (isResponsesOutputItem(value) && (value.type !== 'reasoning' || hasEncryptedReasoning(value))),
+    );
+  const replayable = retained.map(({ value }) => value);
+  const omittedReasoning =
+    !strict && raw.output.some((value) => value.type === 'reasoning' && !hasEncryptedReasoning(value));
   const removedPaths: string[] = [];
   const outputItems = responsesCodecs
     .get(binding.codecId, binding.codecVersion)
     .decodeOutput(replayable, binding);
-  // SSE completeness and the SDK both use the full provider output.
-  const output =
-    binding.codecVersion === 2
-      ? raw.output.map((value, index) => {
-          const normalized = normalizeReasoning(value);
-          removedPaths.push(...normalized.removed.map((key) => `output[${index}].${key}`));
-          return normalized.value;
-        })
-      : raw.output;
-  if (raw.status === 'completed' && output.some((item) => 'status' in item && item.status !== 'completed'))
+  const output = retained.map(({ value, index }) => {
+    if (binding.codecVersion !== 2) return value;
+    const normalized = normalizeReasoning(value);
+    removedPaths.push(...normalized.removed.map((key) => `output[${index}].${key}`));
+    return normalized.value;
+  });
+  if (
+    raw.status === 'completed' &&
+    replayable.some(
+      (item) =>
+        (item.type === 'message' || item.type === 'function_call') &&
+        item.status !== null &&
+        item.status !== undefined &&
+        item.status !== 'completed',
+    )
+  )
     throw new GatewayError('native_capture_incomplete');
   const reasoningSummary = omittedReasoning
-    ? output
-        .flatMap((value) => {
-          if (value.type !== 'reasoning') return [];
-          const item = reasoningItemSchema.safeParse(value);
-          if (!item.success) throw new GatewayError('invalid_output');
-          return item.data.summary.map((part) => part.text);
-        })
+    ? raw.output
+        .flatMap((value) => (value.type === 'reasoning' ? reasoningSummaryParts(value) : []))
         .join('\n')
         .slice(0, maxModelReasoningSummaryLength)
     : undefined;
@@ -414,6 +428,7 @@ function captureSse(
   const added = new Map<number, string>();
   const reasoningIndices = new Set<number>();
   const binding = request.binding;
+  const strict = capabilities.responses.encryptedReasoning === 'required';
   const requestId = request.id;
   function activity(stage: string, text: string) {
     onProgress?.({ type: 'activity', requestId, stage, bytes: Buffer.byteLength(text) });
@@ -464,7 +479,7 @@ function captureSse(
       activity(event.type, data);
     if (event.type === 'response.reasoning_summary_text.delta' && event.delta !== undefined)
       onProgress?.({ type: 'reasoning_summary_delta', requestId, text: event.delta });
-    if (binding.codecVersion === 2) {
+    if (strict && binding.codecVersion === 2) {
       if (event.item?.type === 'reasoning' && typeof event.output_index === 'number')
         reasoningIndices.add(event.output_index);
       if (
@@ -481,12 +496,23 @@ function captureSse(
     }
     if (event.type === 'response.output_text.delta' || event.type === 'response.refusal.delta') {
       const index = event.output_index ?? [...added].find(([, id]) => id === event.item_id)?.[0];
-      if (index === undefined || event.delta === undefined) throw new GatewayError('protocol');
-      onProgress?.({ type: 'text_delta', requestId, index, text: event.delta });
+      if (index !== undefined && event.delta !== undefined)
+        onProgress?.({ type: 'text_delta', requestId, index, text: event.delta });
+      else if (strict) throw new GatewayError('protocol');
     }
     if (event.type === 'response.output_item.added' || event.type === 'response.output_item.done') {
       const index = event.output_index;
       const value = event.item;
+      if (!strict) {
+        if (
+          event.type.endsWith('.added') &&
+          index !== null &&
+          index !== undefined &&
+          typeof value?.id === 'string'
+        )
+          added.set(index, value.id);
+        return '';
+      }
       if (index === undefined || index === null || !value || typeof value.id !== 'string')
         throw new GatewayError('protocol');
       if (event.type.endsWith('.added')) {
@@ -510,16 +536,19 @@ function captureSse(
       const output = [...done.entries()].sort(([a], [b]) => a - b);
       if (
         response.status !== (event.type === 'response.completed' ? 'completed' : 'incomplete') ||
-        added.size !== done.size ||
-        output.some(([index], i) => index !== i) ||
-        canonicalJson(response.output) !== canonicalJson(output.map(([, value]) => value))
+        (strict &&
+          (added.size !== done.size ||
+            output.some(([index], i) => index !== i) ||
+            canonicalJson(response.output) !== canonicalJson(output.map(([, value]) => value))))
       )
         throw new GatewayError('native_capture_incomplete');
       capture.response = response;
       original.response = { ...(event.response as Record<string, unknown>), output: response.output };
       terminal = true;
     }
-    return `data: ${JSON.stringify(original)}\n\n`;
+    // In tolerant mode, Saturn publishes progress and reads output from the terminal response.
+    // The SDK only needs the terminal event to finish its stream.
+    return strict || terminal ? `data: ${JSON.stringify(original)}\n\n` : '';
   }
   return new TransformStream({
     transform(chunk, controller) {

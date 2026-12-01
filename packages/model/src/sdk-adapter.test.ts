@@ -189,7 +189,12 @@ async function mockServer(
   };
 }
 
-async function fixture(protocol: SdkProtocol, baseURL: string) {
+async function fixture(
+  protocol: SdkProtocol,
+  baseURL: string,
+  supportedEfforts: readonly string[] = ['low'],
+  requestedEffort = 'low',
+) {
   const model = { providerId: 'fixture', modelId: modelIds[protocol], profileRef: 'fixture@1' };
   const registry = new ProviderRegistry();
   const profile: ProviderProfile = {
@@ -218,7 +223,7 @@ async function fixture(protocol: SdkProtocol, baseURL: string) {
           encryptedContentInclude: 'not_needed',
           assistantPhase: 'not_emitted',
           reasoningModel: true,
-          reasoningEfforts: ['low'],
+          reasoningEfforts: supportedEfforts,
           reasoningSummary: false,
           reasoningContexts: [],
           instructionPlacement: 'instructions',
@@ -233,7 +238,7 @@ async function fixture(protocol: SdkProtocol, baseURL: string) {
   const gateway = createModelGateway(registry, { resolve: async () => apiKey });
   const { binding } = await gateway.describe(model);
   const instructions = 'Answer with local weather.';
-  const reasoning = { effort: 'low' };
+  const reasoning = { effort: requestedEffort };
   const makeRequest = (
     fullInput: readonly ResponsesInputItem[] = [user],
     output: ModelRequest['output'] = { kind: 'text' },
@@ -270,6 +275,64 @@ async function fixture(protocol: SdkProtocol, baseURL: string) {
   });
   return { gateway, makeRequest, options: { signal: new AbortController().signal, timeoutMs: 3000 } };
 }
+
+it('maps unsupported chat effort and preserves reasoning across successive tool calls', async () => {
+  await using server = await mockServer((_request, response, index) => {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(
+      JSON.stringify({
+        ...responses['openai-chat'].text,
+        choices: [
+          {
+            index: 0,
+            finish_reason: 'tool_calls',
+            message: {
+              role: 'assistant',
+              content: null,
+              ...(index === 0 ? { reasoning: 'First thought' } : { reasoning_content: 'Next thought' }),
+              tool_calls: [
+                {
+                  id: 'weather-' + index,
+                  type: 'function',
+                  function: { name: 'weather', arguments: JSON.stringify(args) },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    );
+  });
+  const { gateway, makeRequest, options } = await fixture(
+    'openai-chat',
+    server.baseURL,
+    ['max', 'high', 'low'],
+    'medium',
+  );
+  const fullInput: ResponsesInputItem[] = [user];
+  for (let i = 0; i < 3; i++) {
+    const response = await gateway.execute(makeRequest(fullInput), options);
+    const call = response.toolCalls[0]!;
+    fullInput.push(...response.continuation.outputItems.map((item) => item.value as ResponsesInputItem), {
+      type: 'function_call_output',
+      call_id: call.providerCallId,
+      output: JSON.stringify(toolResult),
+    });
+  }
+  expect(server.requests.map((request) => request.body)).toMatchObject(
+    Array.from({ length: 3 }, () => ({ reasoning_effort: 'low' })),
+  );
+  expect(server.requests[2]?.body).toMatchObject({
+    messages: [
+      { role: 'system' },
+      { role: 'user' },
+      { role: 'assistant', reasoning_content: 'First thought', tool_calls: [{ id: 'weather-0' }] },
+      { role: 'tool', tool_call_id: 'weather-0' },
+      { role: 'assistant', reasoning_content: 'Next thought', tool_calls: [{ id: 'weather-1' }] },
+      { role: 'tool', tool_call_id: 'weather-1' },
+    ],
+  });
+});
 
 describe.each(['openai-chat', 'anthropic', 'gemini'] as const)('%s adapter over HTTP', (protocol) => {
   it('classifies context overflow and tool rejection with safe diagnostics', async () => {

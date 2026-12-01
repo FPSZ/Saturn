@@ -109,6 +109,19 @@ function sdkFetch(
 }
 
 const reasoningEfforts = z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+function supportedReasoningEffort(effort: string | undefined, supported: readonly string[]) {
+  if (effort === undefined || !supported.length || supported.includes(effort)) return effort;
+  const rank = reasoningEfforts.options.findIndex((value) => value === effort);
+  const levels = supported.flatMap((level) => {
+    const index = reasoningEfforts.options.findIndex((value) => value === level);
+    return index < 0 ? [] : [{ level, index }];
+  });
+  if (rank < 0 || !levels.length) return supported[0];
+  // Prefer the lower effort when two supported levels are equally close.
+  return levels.sort((a, b) => Math.abs(a.index - rank) - Math.abs(b.index - rank) || a.index - b.index)[0]
+    ?.level;
+}
+
 const thinkingBudgets = { minimal: 1024, low: 1024, medium: 4096, high: 8192, xhigh: 16384, max: 32768 };
 
 export function createSdkSettings(
@@ -142,7 +155,10 @@ export function createSdkSettings(
       request.tools.length > 0,
     ),
   };
-  const effort = request.responsesOptions.reasoning?.effort;
+  const effort = supportedReasoningEffort(
+    request.responsesOptions.reasoning?.effort,
+    capabilities.responses.reasoningEfforts,
+  );
   const parallel = request.responsesOptions.parallelToolCalls;
   const mappedEffort = reasoningEfforts.safeParse(effort);
   if (effort !== undefined && protocol !== 'openai-chat' && !mappedEffort.success)
