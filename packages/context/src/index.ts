@@ -450,6 +450,8 @@ export function createContextComposer(
         .build(
           {
             surface,
+            ...(input.config.modeRef ? { modeRef: input.config.modeRef } : {}),
+            ...(state.historicalRunModes ? { historicalRunModes: state.historicalRunModes } : {}),
             model: input.config.model,
             binding,
             capabilities,

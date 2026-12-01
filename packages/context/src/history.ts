@@ -29,6 +29,7 @@ import type {
   ToolResult,
 } from '@saturn-universe/core';
 import { formatModelToolOutcome, modelToolOutcome } from './tool-output.js';
+import { projectRemovedToolHistory, type RemovedToolHistory } from './removed-tool-history.js';
 
 type BackgroundMessage = BackgroundHistoryMessage;
 
@@ -133,6 +134,12 @@ export function createHistoryBuilder(d: {
             return outcome;
           }
         : defaultOutcome;
+      // An existing chain must keep the projection that produced its original prefix.
+      const recordedPlan = input.frozenRequest?.responses ?? currentBlocks[0]?.requestPlan;
+      const removedHistory =
+        !recordedPlan || recordedPlan.projectedToolHistory
+          ? projectRemovedToolHistory(input, active)
+          : undefined;
       while (true) {
         const items = active.filter((item) => selected.has(item.message.turnId));
         const omitted = active.filter((item) => !selected.has(item.message.turnId));
@@ -158,6 +165,9 @@ export function createHistoryBuilder(d: {
           if (pruned) return pruned;
           return basePresent(result);
         };
+        const projected = items.some(({ message }) => removedHistory?.assistants.has(message.id))
+          ? removedHistory
+          : undefined;
         const responses = await plan(
           input,
           items,
@@ -168,6 +178,7 @@ export function createHistoryBuilder(d: {
           d,
           present,
           basePresent,
+          projected,
         );
         const replayed = new Map<string, string>();
         if (formatToolResult) {
@@ -181,15 +192,28 @@ export function createHistoryBuilder(d: {
               replayed.set(item.call_id, item.output);
           }
         }
-        const messages = historyMessages(items, input.systemPrompt, background, (result, providerCallId) => {
-          const pruned = prunedOutcomes.get(result);
-          if (pruned) return pruned;
-          const prior = replayed.get(providerCallId);
-          return (
-            presented.get(result) ??
-            (prior === undefined ? defaultOutcome(result) : (JSON.parse(prior) as ToolOutcome))
-          );
-        });
+        const history = projected
+          ? items.flatMap((item) => {
+              const message = projected.assistants.get(item.message.id) ?? item.message;
+              return message.role === 'tool' && projected.calls.has(message.result.toolCallId)
+                ? []
+                : [{ ...item, message }];
+            })
+          : items;
+        const messages = historyMessages(
+          history,
+          input.systemPrompt,
+          background,
+          (result, providerCallId) => {
+            const pruned = prunedOutcomes.get(result);
+            if (pruned) return pruned;
+            const prior = replayed.get(providerCallId);
+            return (
+              presented.get(result) ??
+              (prior === undefined ? defaultOutcome(result) : (JSON.parse(prior) as ToolOutcome))
+            );
+          },
+        );
         const opaqueReasoningBounds = new Map<number, number>();
         const blocks = new Map(surface.continuations.map((block) => [block.responseEventId, block]));
         for (const source of responses.replaySources) {
@@ -257,6 +281,7 @@ async function plan(
   d: Parameters<typeof createHistoryBuilder>[0],
   present: (result: ToolResult) => ToolOutcome | Promise<ToolOutcome>,
   basePresent: (result: ToolResult) => ToolOutcome | Promise<ToolOutcome>,
+  projected: RemovedToolHistory | undefined,
 ): Promise<ResponsesHistoryPlan> {
   const blocks = input.surface.continuations.filter(
     (block) => block.active && items.some((item) => item.message.id === block.assistantMessageId),
@@ -299,6 +324,7 @@ async function plan(
   else if (latest && latest.requestPlan.backgroundDigest !== backgroundDigest) reason = 'prefix_changed';
   else if (latest && !samePrefix) reason = 'prefix_changed';
   else if (prunedToolResults) reason = 'history_trimmed';
+  else if (projected && !latest?.requestPlan.projectedToolHistory) reason = 'prefix_changed';
   const prunerReset = prunedToolResults && reason === 'history_trimmed';
   if (chain && reason && !prunerReset)
     throw new RuntimeError('CONTINUATION_PREFIX_CHANGED', 'cannot reset inside active native chain');
@@ -316,7 +342,15 @@ async function plan(
   let decision: ResponsesHistoryPlan['decision'] = { kind: 'new' };
   let epochId: string;
   if (latest && !reason) {
-    const priorFullInput = await reconstructPriorFullInput(input, items, blocks, latest, background, encode);
+    const priorFullInput = await reconstructPriorFullInput(
+      input,
+      items,
+      blocks,
+      latest,
+      background,
+      encode,
+      projected,
+    );
     const replay = latest.state.outputItems.map((item) => codec.replayItem(item));
     fullInput = [...priorFullInput, ...replay.map((item) => item.input)];
     replaySources = [
@@ -354,7 +388,8 @@ async function plan(
     if (reason) {
       decision = { kind: 'reset', atTurnId: input.selection.requiredTurnId, reason };
       const older = items.filter((item) => item.message.turnId !== input.selection.requiredTurnId);
-      if (older.length) await appendEndedHistory(fullInput, older, input.surface.continuations, present);
+      if (older.length)
+        await appendEndedHistory(fullInput, older, input.surface.continuations, present, projected);
       await appendItems(
         fullInput,
         items.filter((item) => item.message.turnId === input.selection.requiredTurnId),
@@ -394,6 +429,7 @@ async function plan(
       ? { instructions: input.systemPrompt }
       : {}),
     ...(prunedToolResults && decision.kind === 'reset' ? { prunedToolResults: true } : {}),
+    ...(projected ? { projectedToolHistory: true } : {}),
     fullInput,
     fullInputDigest: d.hash(fullInput),
     configurationDigest,
@@ -408,9 +444,14 @@ async function appendEndedHistory(
   older: readonly SurfaceItem[],
   continuations: readonly ResponsesContinuationBlock[],
   present: (result: ToolResult) => ToolOutcome | Promise<ToolOutcome>,
+  projected?: RemovedToolHistory,
 ): Promise<void> {
   const ended = [];
-  for (const { message } of older) {
+  for (const item of older) {
+    const { id } = item.message;
+    const replacement = projected?.assistants.get(id);
+    const message = replacement ?? item.message;
+    if (message.role === 'tool' && projected?.calls.has(message.result.toolCallId)) continue;
     const outcome = message.role === 'tool' ? await present(message.result) : undefined;
     ended.push({
       sourceMessageId: message.id,
@@ -418,7 +459,7 @@ async function appendEndedHistory(
         message.role === 'tool' && outcome !== message.result.outcome
           ? { ...message, result: { ...message.result, outcome } }
           : message,
-      nativePhases: continuations
+      nativePhases: (replacement ? [] : continuations)
         .filter((block) => block.assistantMessageId === message.id)
         .flatMap((block) =>
           block.state.outputItems.flatMap((outputItem) =>
@@ -452,6 +493,7 @@ async function reconstructPriorFullInput(
     present: (result: ToolResult) => ToolOutcome | Promise<ToolOutcome>;
     basePresent: (result: ToolResult) => ToolOutcome | Promise<ToolOutcome>;
   },
+  projected: RemovedToolHistory | undefined,
 ): Promise<ResponsesInputItem[]> {
   const epochBlocks = blocks.filter((block) => block.state.epochId === latest.state.epochId);
   const first = epochBlocks[0];
@@ -486,7 +528,13 @@ async function reconstructPriorFullInput(
     const resetReason = first.requestPlan.decision.reason;
     const older = firstItems.filter((item) => item.message.turnId !== resetTurnId);
     if (older.length)
-      await appendEndedHistory(reconstructed, older, input.surface.continuations, presentFirst);
+      await appendEndedHistory(
+        reconstructed,
+        older,
+        input.surface.continuations,
+        presentFirst,
+        first.requestPlan.projectedToolHistory ? projected : undefined,
+      );
     await appendItems(
       reconstructed,
       firstItems.filter((item) => item.message.turnId === resetTurnId),

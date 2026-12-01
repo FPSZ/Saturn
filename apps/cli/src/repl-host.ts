@@ -8,11 +8,24 @@ export interface ReplHostState {
   host?: ManagedHost | undefined;
   activeMode?: ModeSummary | undefined;
   modeRef?: string | undefined;
+  sessionModeRef?: string | undefined;
 }
 
 export function applyReplMode(state: ReplHostState, activeMode: ModeSummary | undefined, modeRef?: string) {
   state.activeMode = activeMode;
   state.modeRef = activeMode?.ref ?? modeRef;
+}
+
+export function applyReplSessionMode(state: ReplHostState, modeRef: string | undefined) {
+  state.sessionModeRef = modeRef;
+  const status = state.host?.status;
+  if (modeRef)
+    applyReplMode(
+      state,
+      status?.availableModes.find(({ ref }) => ref === modeRef),
+      modeRef,
+    );
+  else applyReplMode(state, status?.activeMode);
 }
 
 export function createReplHostConnection(state: ReplHostState, initialOptions: HostLaunchOptions) {
@@ -21,7 +34,7 @@ export function createReplHostConnection(state: ReplHostState, initialOptions: H
 
   function accept(host: ManagedHost): ManagedHost {
     state.host = host;
-    applyReplMode(state, host.status.activeMode);
+    applyReplSessionMode(state, state.sessionModeRef);
     return host;
   }
 

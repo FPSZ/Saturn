@@ -23,6 +23,7 @@ import type {
   RunId,
   RuntimeCommand,
   RuntimeEvent,
+  SessionId,
   StreamRef,
   TurnId,
 } from '@saturn-universe/core';
@@ -30,6 +31,7 @@ import {
   initialProjection,
   projectBatch,
   projectBatchWithChanges,
+  sessionHasActiveRun,
   type ProjectionState,
 } from '@saturn-universe/projections';
 import { Sqlite, type Row, type Database } from './driver.js';
@@ -147,7 +149,18 @@ const commands = {
   snapshot: () => ({ generation, state }),
   sessionHistory: (command: Parameters<typeof readSessionHistory>[3]) =>
     readSessionHistory(db, state, generation, command),
-  sessionList: (command: Parameters<typeof readSessionList>[2]) => readSessionList(db, generation, command),
+  sessionList: (command: Parameters<typeof readSessionList>[3]) =>
+    readSessionList(db, state, generation, command),
+  sessionModeState(sessionId: SessionId) {
+    const session = state.sessions[sessionId];
+    if (!session) throw new RuntimeError('NOT_FOUND', 'Session not found');
+    const stream = { kind: 'session', id: sessionId } as const;
+    return {
+      session,
+      busy: sessionHasActiveRun(state, sessionId),
+      lastSeq: state.streams[streamKey(stream)] ?? 0,
+    };
+  },
   sessionExport: (command: Parameters<typeof readSessionExport>[3]) =>
     readSessionExport(db, state, generation, command),
   workspaceRoots: () => Object.values(state.workspaces).map((workspace) => workspace.rootUri),

@@ -4,13 +4,15 @@ This guide explains how to design, configure, extend, and test custom **Modes** 
 
 ---
 
-## 1. Single-Host, Single-Mode Architecture
+## 1. Mode Lifecycle
 
-In Saturn, one Runtime Host instance owns one workspace and binds to **one active `ModeDefinition`** for its lifetime (`apps/runtime-host/src/modes.ts`):
+One Runtime Host owns the workspace, SQLite journal, and artifact store. It opens them once for all sessions. The startup Mode is the default for sessions without a selection.
 
 1. The Host starts with built-in Modes, scans `$SATURN_HOME/modes/*/mode.toml` (default `~/.saturn/modes/*/mode.toml`), then applies `[modes."<ref>"]` overrides from `config.toml`. The scan sorts directories by name and uses the last definition when packages share a ref. Config overrides preserve fields they omit.
 2. The Host and CLI use the same selector. A versioned reference selects that exact mode. A short name such as `ctf` selects the highest matching version. Two digit-only versions compare numerically. Other pairs compare using locale order. The legacy name `m4-c` selects `default@1`.
-3. Every `run.submit` command is validated against the active Mode (`MODE_MISMATCH` if they differ). Switching Modes in the TUI via `/mode` restarts the Host into the target Mode.
+3. In an open session, use `/mode <name|name@version>` or send `session.mode.select` with `sessionId` and `modeRef`. The Host returns `SESSION_BUSY` while a Run is created, running, paused, or cancelling. Every accepted Run freezes its Mode and contributions for its lifetime. An explicit Mode on `run.submit` must match the session's selection or default.
+4. The Host mounts each in-use Mode in an isolated Cordis scope. When the last session leaves a scope, the Host disposes its plugins, hooks, and tools before activating the next scope. Other sessions can continue using their scopes. The Host appends `session.mode.selected` after activation succeeds. Failed activation restores the previous scope and selection. `session.query` reports the persisted Mode after recovery. `host.status` reports the startup default.
+5. When building a model request, Saturn represents calls from older Modes to tools absent from the current tool list as historical text. It includes the tool name, up to 512 UTF-8 bytes of arguments, and up to 1,024 UTF-8 bytes of result text. It removes those calls and results from the request's tool blocks and rebuilds the provider replay prefix without their private state. The journal retains the original messages. Active Turn calls and persisted replay prefixes keep their original semantics.
 
 A `ModeDefinition` controls five orthogonal layers:
 
@@ -106,7 +108,7 @@ ttl_hours = 24
 
 - **Do not duplicate top-level & nested prompt/tool keys**: `instructions`, `allowed_tools`, and `denied_tools` can be specified either directly under `[modes."..."]` or under `[modes."...".prompts]` / `[modes."...".tools]`, not both simultaneously.
 - **Plugin tool subset rule**: `read_only_tools` and `auto_approve_tools` must both be subsets of `allowed_tools`.
-- **Mode ownership**: A Plugin entry, configuration, and tool grant live in the Mode binding. The Plugin is loaded only when that Mode is active.
+- **Mode ownership**: A Plugin entry, configuration, and tool grant live in the Mode binding. The Plugin is loaded when a session uses that Mode.
 - **Trusted config required for plugins**. Use a Mode package under `$SATURN_HOME/modes/`, the user `config.toml`, or an explicit `--config FILE`. Package entries resolve relative to `mode.toml`. A missing entry that starts with `./modes/` also resolves relative to `$SATURN_HOME` for compatibility. Workspace `.saturn/config.toml` cannot enable or reconfigure executable plugins.
 - **Read-only mount prefix**: Every `sandbox.readonly_mounts[].container_path` must normalize under `/readonly/`.
 
@@ -248,10 +250,10 @@ Modes can combine three complementary Skill mechanisms:
 ### Automated Testing
 
 - **Plugin unit tests**: Test `setup(api, rawConfig)` with a lightweight mock `SaturnPluginRegistrarV1` object (see `tests/ctf-plugin.test.ts` for board, ledger, platform, and scope isolation assertions).
-- **Host Mode integration tests**: Follow `tests/single-host-mode.test.ts` using `composeRuntime(store, root, undefined, { configFile, mode: 'code-audit@1' })` with `modelFixture` from `tests/fixtures/responses-fixtures.ts` to verify prompt injection, tool allowlists, `MODE_MISMATCH` enforcement, and sandbox config resolution.
+- **Host Mode integration tests**: Follow `tests/single-host-mode.test.ts` using `composeRuntime(store, root, undefined, { configFile, mode: 'code-audit@1' })` with `modelFixture` from `tests/fixtures/responses-fixtures.ts` to verify prompt injection, tool allowlists, sandbox configuration, live switching, rollback, and historical tool projection.
 
 Run the existing Mode and Plugin test suites to verify your environment:
 
 ```bash
-pnpm exec vitest run tests/single-host-mode.test.ts tests/ctf-plugin.test.ts tests/external-plugins.test.ts
+pnpm exec vitest run tests/single-host-mode.test.ts tests/external-plugins.test.ts packages/context/src/removed-tool-history.test.ts
 ```

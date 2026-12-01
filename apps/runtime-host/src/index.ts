@@ -141,7 +141,7 @@ function failure(requestId: string, error: unknown): ProtocolReply {
       message: `Command failed [diagnosticId: ${randomUUID()}]`,
       retryable:
         error instanceof RuntimeError &&
-        ['VERSION_CONFLICT', 'STORAGE_BUSY', 'HOST_BUSY'].includes(error.code),
+        ['VERSION_CONFLICT', 'STORAGE_BUSY', 'HOST_BUSY', 'SESSION_BUSY'].includes(error.code),
     },
   };
 }

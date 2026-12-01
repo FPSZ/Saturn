@@ -27,6 +27,7 @@ const commandLanes = {
   'run.steer': 'mutations',
   'run.submit': 'mutations',
   'session.create': 'mutations',
+  'session.mode.select': 'mutations',
   'surface.compact': 'mutations',
   'tool.approval.resolve': 'mutations',
   'tool.reconcile': 'mutations',

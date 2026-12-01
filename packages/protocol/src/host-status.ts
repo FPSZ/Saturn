@@ -42,7 +42,7 @@ export interface HostMcpServerSummary {
   readonly error?: string;
 }
 
-interface HostStatusFields extends HostModelDisplay {
+export interface HostStatusFields extends HostModelDisplay {
   readonly epoch: number;
   readonly cursor: string;
   readonly configSource?: string;
@@ -77,7 +77,7 @@ const modelDisplay = {
   reasoningEfforts: strings.optional(),
   contextWindow: z.number().optional(),
 };
-const modeSummary = z.object({
+export const modeSummary = z.object({
   ref: z.string().regex(contextExtensionRefPattern),
   displayName: z.string(),
   description: z.string(),

@@ -1867,3 +1867,69 @@ fallback_policy = "fail_closed"
     }
   });
 });
+
+it('activates a second sandbox Mode without reaping the first Mode’s active container', async () => {
+  const mock = createMockRunner();
+  const list = vi.spyOn(mock.runner, 'listManagedContainers');
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const f = await createSandboxHarness(
+    async (_, index) => {
+      if (index === 0) await gate;
+      return { response: nativeResponse() };
+    },
+    { mode: 'default@1', runner: mock.runner },
+  );
+  try {
+    const config = await readFile(f.configFile, 'utf8');
+    await writeFile(
+      f.configFile,
+      config +
+        `
+[modes."default@1".sandbox]
+backend = "docker"
+scope = "per_run_and_worker"
+image = "fixture-alpha:1"
+[modes."review@1".sandbox]
+backend = "docker"
+scope = "per_run_and_worker"
+image = "fixture-beta:1"
+`,
+    );
+    await f.start();
+    const current = await f.createWorkspaceAndSession();
+    const other = (await f.send({
+      type: 'session.create',
+      workspaceId: current.workspaceId,
+      title: 'Other sandbox',
+    })) as { sessionId: SessionId };
+    const submit = (sessionId: SessionId) =>
+      f.send({
+        type: 'run.submit',
+        input: {
+          workspaceId: current.workspaceId,
+          sessionId,
+          content: [{ type: 'text', text: 'Read only' }],
+        },
+      }) as Promise<{ runId: RunId }>;
+    const { runId: first } = await submit(current.sessionId);
+    await expect.poll(() => f.fixture.requests.length).toBe(1);
+    expect(mock.started[0]?.spec.image).toBe('fixture-alpha:1');
+    const firstContainer = mock.started[0]!.containerId;
+    list.mockResolvedValue([{ id: firstContainer, name: 'fixture', labels: {} }]);
+
+    await f.send({ type: 'session.mode.select', sessionId: other.sessionId, modeRef: 'review' });
+    const { runId: second } = await submit(other.sessionId);
+    await f.waitFor(second, 'completed');
+    expect(mock.started[1]?.spec.image).toBe('fixture-beta:1');
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(mock.removed).not.toContain(firstContainer);
+    release();
+    await f.waitFor(first, 'completed');
+  } finally {
+    release();
+    await f.close();
+  }
+});

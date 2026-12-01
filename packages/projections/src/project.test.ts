@@ -2559,3 +2559,33 @@ it('uses teamMaxConcurrency ceiling in projectTeamTurn under asyncCoordinator wh
     ),
   ).toThrow('team concurrency exceeded');
 });
+
+it('replays a session mode selection and rejects a selection with an active Run', () => {
+  const workspaceId = 'workspace' as WorkspaceId;
+  const sessionId = 'session' as SessionId;
+  const runId = 'run' as RunId;
+  const status = 'open' as const;
+  const createdAt = '2026-01-01T00:00:00Z';
+  const state = initialProjection();
+  state.workspaces[workspaceId] = { id: workspaceId, rootUri: 'file:///fixture', status, createdAt };
+  state.sessions[sessionId] = { id: sessionId, workspaceId, title: 'Fixture', status, createdAt };
+  const selection = fact('session.mode.selected', { modeRef: 'beta@1' }, 1, {
+    scope: { kind: 'session', workspaceId, sessionId },
+    stream: { kind: 'session', id: sessionId },
+  });
+  expect(projectBatch(state, [selection], canonicalJson).sessions[sessionId]?.modeRef).toBe('beta@1');
+  expect(state.sessions[sessionId]?.modeRef).toBeUndefined();
+
+  state.runs[runId] = {
+    id: runId,
+    workspaceId,
+    sessionId,
+    createdAt,
+    status: 'created',
+    inputMessageId: 'message' as MessageId,
+    workingDirectoryUri: 'file:///fixture',
+  };
+  state.indexes.runIdsBySession[sessionId] = [runId];
+  expect(() => projectBatch(state, [selection], canonicalJson)).toThrow('session has active work');
+  expect(state.sessions[sessionId]?.modeRef).toBeUndefined();
+});

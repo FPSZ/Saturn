@@ -20,7 +20,7 @@ import { formatDuration } from './duration.js';
 import { CliError, formatDiagnosticReference } from './cli-diagnostics.js';
 import { approvalCommand, sendHostCommand } from './host-command.js';
 import type { HostLaunchOptions, ManagedHost } from './host-launcher.js';
-import { createReplHostConnection } from './repl-host.js';
+import { applyReplSessionMode, createReplHostConnection } from './repl-host.js';
 import { createReplRunObserver } from './repl-run-observer.js';
 import {
   renderApprovalPrompt,
@@ -62,11 +62,10 @@ type RunSubmissionInput = Extract<HostCommandInput, { type: 'run.submit' }>['inp
 function replSubmission(
   state: ReplState,
   runOptions: SubmitRunOptions,
-  target: { workspaceId: string; sessionId: string; modeRef: string | undefined; streamText?: true },
+  target: { workspaceId: string; sessionId: string; streamText?: true },
 ): RunSubmissionInput {
   const config: NonNullable<RunSubmissionInput['config']> = {};
   if (target.streamText) config.streamText = target.streamText;
-  if (target.modeRef) config.modeRef = target.modeRef;
   if (runOptions.team) config.team = { ...runOptions.team, members: [...runOptions.team.members] };
   const reasoningEffort = state.reasoningEffort ?? state.profileDefaultReasoningEffort;
   if (reasoningEffort !== undefined) {
@@ -122,6 +121,8 @@ function formatCliError(error: unknown): string {
     if (error.code === 'CREDENTIAL_UNAVAILABLE') {
       return `Error: ${error.code} (diagnosticId=${error.diagnosticId}). Configure credentials in ~/.saturn/credentials.toml or run \`/config check\`.`;
     }
+    if (error.code === 'SESSION_BUSY')
+      return '当前会话有正在执行的任务，请等待完成或先 /cancel 后再切换 Mode';
     if (error.code === 'MODE_MISMATCH') {
       return `Error: MODE_MISMATCH (diagnosticId=${error.diagnosticId}). 当前工作区 Host 运行在其他 Mode 下；请使用 \`/mode <target>\` 切换或重启 Host。`;
     }
@@ -251,7 +252,7 @@ export function showTeamEvent(event: RenderProgressEvent, member: ReplState['mem
 }
 
 function activeModeRef(state: ReplState, status?: HostStatusSnapshot): string | undefined {
-  return status?.activeMode?.ref ?? state.activeMode?.ref ?? state.modeRef;
+  return state.sessionModeRef ?? status?.activeMode?.ref ?? state.activeMode?.ref ?? state.modeRef;
 }
 
 function hydrateDefaultsFromStatus(state: ReplState, status?: HostStatusSnapshot): void {
@@ -411,6 +412,7 @@ async function runPipedRepl(options: ReplOptions, hostOptions: HostLaunchOptions
         sessionId: state.sessionId,
       });
       state.member = session.member;
+      applyReplSessionMode(state, session.modeRef);
       if (session.member) state.lastRunId = session.latestRun?.id;
       await printMemberHistory();
     } catch (error) {
@@ -630,7 +632,6 @@ async function runPipedRepl(options: ReplOptions, hostOptions: HostLaunchOptions
     const input = replSubmission(state, runOptions, {
       workspaceId,
       sessionId,
-      modeRef: state.activeMode?.ref ?? state.modeRef,
     });
 
     const result = await sendHostCommand(state.workdir, {
@@ -748,7 +749,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       usage: retainedContextTelemetry,
       permissionMode: state.permissionMode,
       ...(activeModeRef(state, status) ? { modeRef: activeModeRef(state, status) } : { modeRef: undefined }),
-      activeMode: status?.activeMode ?? state.activeMode,
+      activeMode: state.activeMode ?? status?.activeMode,
       sandbox: status?.sandbox,
       skillRefs: [...state.skillRefs],
       ...(state.disabledSkills?.length ? { disabledSkills: [...state.disabledSkills] } : {}),
@@ -861,6 +862,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     )
       return;
     if (info.member) state.member = info.member;
+    applyReplSessionMode(state, info.modeRef);
     if (history) bindHistory(targetId);
     if ((info.runCount ?? 0) > 0 || info.latestRun?.id) state.hasRunHistory = true;
     sessionSummary = { ...info, id: targetId };
@@ -1717,7 +1719,6 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     const input = replSubmission(state, runOptions, {
       workspaceId,
       sessionId,
-      modeRef: activeModeRef(state, state.host?.status),
       streamText: true,
     });
 

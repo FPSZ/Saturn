@@ -1,6 +1,7 @@
 import {
   acceptsModelResponse,
   canonicalJson,
+  contextExtensionRefPattern,
   earlierDeadline,
   isLimited,
   isTerminalRunEventType,
@@ -392,6 +393,7 @@ function applyEvent(s: ProjectionState, e: RuntimeEvent, hash: Hash): void {
     case 'agent.created':
     case 'session.created':
     case 'session.agent.bound':
+    case 'session.mode.selected':
     case 'session.archived':
     case 'agent_session.created':
     case 'agent_session.archived':
@@ -517,6 +519,10 @@ function reduceWorkspaceEvent(
   return r;
 }
 
+export function sessionHasActiveRun(s: ProjectionState, sessionId: string): boolean {
+  return someRuns(s, s.indexes.runIdsBySession[sessionId], (run) => !isTerminalRunStatus(run.status));
+}
+
 function reduceSessionEvent(
   s: ProjectionState,
   e: Extract<
@@ -526,6 +532,7 @@ function reduceSessionEvent(
         | 'agent.created'
         | 'session.created'
         | 'session.agent.bound'
+        | 'session.mode.selected'
         | 'session.archived'
         | 'agent_session.created'
         | 'agent_session.archived';
@@ -548,6 +555,15 @@ function reduceSessionEvent(
       if (b.role === 'main' && s.indexes.mainBindingBySession[b.sessionId] !== undefined)
         invalid('duplicate main binding');
       add(s.bindings, `${b.sessionId}:${b.agentSessionId}`, b);
+      break;
+    }
+    case 'session.mode.selected': {
+      const { sessionId } = e.scope;
+      const session = s.sessions[sessionId]!;
+      if (session.status !== 'open' || !contextExtensionRefPattern.test(e.payload.modeRef))
+        invalid('invalid session mode selection');
+      if (sessionHasActiveRun(s, sessionId)) invalid('session has active work');
+      s.sessions[sessionId] = { ...session, modeRef: e.payload.modeRef };
       break;
     }
     case 'session.archived': {
@@ -637,6 +653,9 @@ function reduceRunEvent(
         invalid('stream has unresolved calls');
       if (m.role === 'main' && s.indexes.mainMembershipByRun[m.runId] !== undefined)
         invalid('duplicate run main');
+      const selectedModeRef = s.sessions[e.scope.sessionId]?.modeRef;
+      if (m.role === 'main' && selectedModeRef && m.config.modeRef !== selectedModeRef)
+        invalid('Run Mode does not match the session selection');
       if (m.config.checkpoint) {
         const { sourceRunId, originalInputId } = m.config.checkpoint;
         const source = s.memberships[`${sourceRunId}:${m.agentSessionId}`];

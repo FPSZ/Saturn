@@ -13,6 +13,7 @@ declare module '@deepseek-ai/cordis' {
 export interface SandboxPluginOptions {
   readonly allowUnsafeFallback?: boolean;
   readonly runner?: ContainerRunner;
+  readonly cleanupOrphans?: (cleanup: () => Promise<void>) => Promise<void>;
 }
 
 export function createSandboxPlugin(
@@ -30,6 +31,7 @@ export function createSandboxPlugin(
         logger: ctx.saturnPluginHost.logger,
         ...(options.allowUnsafeFallback ? { allowUnsafeFallback: true } : {}),
         ...(options.runner ? { runner: options.runner } : {}),
+        ...(options.cleanupOrphans ? { cleanupOrphans: options.cleanupOrphans } : {}),
       });
       await manager.activate(startupSignal);
       ctx.effect(() => async () => {

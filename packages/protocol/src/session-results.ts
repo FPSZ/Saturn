@@ -27,7 +27,10 @@ export type SessionSummary = {
   readonly workspaceId?: string;
   readonly mainTurn?: { readonly ordinal: number; readonly status: string };
 } & Partial<
-  Pick<SessionDetails, 'member' | 'runCount' | 'turnCount' | 'stepCount' | 'cursor' | 'latestRun' | 'todos'>
+  Pick<
+    SessionDetails,
+    'member' | 'runCount' | 'turnCount' | 'stepCount' | 'cursor' | 'latestRun' | 'todos' | 'modeRef'
+  >
 >;
 
 export interface SessionUsageReport extends SessionUsageSummary {
@@ -79,6 +82,7 @@ export function parseSessionUsageResult(value: unknown): SessionUsageResult | un
 const sessionSummary = z.object({
   id,
   workspaceId: id.optional(),
+  modeRef: id.optional(),
   member: z.object({ id, agentSessionId: id, parentSessionId: id }).optional(),
   runCount: count.optional(),
   turnCount: count.optional(),

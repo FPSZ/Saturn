@@ -30,7 +30,7 @@ import {
 import { stopHost } from './host-launcher.js';
 import type { ManagedHost } from './host-launcher.js';
 import { reconciliationCommand, reconciliationOptions } from './reconcile-command.js';
-import { applyReplMode } from './repl-host.js';
+import { applyReplMode, applyReplSessionMode } from './repl-host.js';
 import type { ReplHostState } from './repl-host.js';
 import {
   renderConfigCheck,
@@ -465,6 +465,7 @@ export async function ensureWorkspaceId(state: ReplState): Promise<string> {
 function selectSession(state: ReplState, hooks: ReplHooks, sessionId: string, summary: SessionSummary): void {
   state.sessionId = sessionId;
   state.member = summary.member;
+  applyReplSessionMode(state, summary.modeRef);
   state.lastRunId = summary.latestRun?.id;
   state.hasRunHistory = (summary.runCount ?? 0) > 0 || state.lastRunId !== undefined;
   hooks.onSessionChanged?.({ ...summary, id: sessionId });
@@ -1331,6 +1332,18 @@ export async function handleSlashCommand(
       }
       if (hooks.isRunActive?.()) {
         throw new Error('当前有正在执行的任务，请等待完成或先 /cancel 后再切换 Mode');
+      }
+      if (state.sessionId) {
+        await hooks.ensureConnected();
+        const { mode } = await sendHostCommand(state.workdir, {
+          type: 'session.mode.select',
+          sessionId: state.member?.parentSessionId ?? state.sessionId,
+          modeRef: normalizedInput,
+        });
+        state.sessionModeRef = mode.ref;
+        applyReplMode(state, mode);
+        hooks.writeLine('已切换当前会话的 Mode 为 ' + mode.displayName + ' (' + mode.ref + ')');
+        return 'continue';
       }
       if (state.lastRunId) {
         try {

@@ -1,5 +1,6 @@
 import type { RunId, ToolBinding } from '@saturn-universe/core';
 import type {
+  ProcessManager,
   ProcessManagerOptions,
   TeamMemberAction,
   TeamNotifyParentDelivery,
@@ -19,6 +20,7 @@ export interface HostToolOptions {
   hash: (value: unknown) => string;
   resultReader?: ToolBinding;
   processManager?: Omit<ProcessManagerOptions, 'directory'>;
+  sharedProcessManager?: ProcessManager;
   previousDataReview?: (runId: RunId) => Promise<boolean>;
   suppressedGuidanceRoles?: ReadonlySet<'main' | 'worker'>;
   skillService?: SkillRegistryService;
@@ -39,6 +41,7 @@ export function createToolPlugins(
     hash,
     resultReader,
     processManager,
+    sharedProcessManager,
     previousDataReview,
     suppressedGuidanceRoles,
     skillService,
@@ -58,7 +61,7 @@ export function createToolPlugins(
     ...(effectiveProcessManager
       ? [
           guidanceOwner({
-            ...createProcessManagerPlugin(root, processManager ?? {}),
+            ...createProcessManagerPlugin(root, processManager ?? {}, sharedProcessManager),
             inject: [...startupDependencies, 'saturnTools'],
           }),
         ]

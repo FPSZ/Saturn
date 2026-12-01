@@ -1,6 +1,7 @@
 import { realpath, stat } from 'node:fs/promises';
 import { randomUUID, createHash } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import path from 'node:path';
 import {
   RuntimeError,
   canonicalJson,
@@ -37,8 +38,13 @@ import type {
   TeamQueryResult,
 } from '@saturn-universe/protocol';
 import type { SqliteStore } from '@saturn-universe/storage';
-import { createToolExecutor, dataReviewToolSet, isContainedPath } from '@saturn-universe/tools';
-import type { ContainerRunner } from '@saturn-universe/tools';
+import {
+  createProcessManager,
+  createToolExecutor,
+  dataReviewToolSet,
+  isContainedPath,
+} from '@saturn-universe/tools';
+import type { ContainerRunner, ProcessManager } from '@saturn-universe/tools';
 import {
   createCommandHandler,
   createContinuationCompletionPolicy,
@@ -61,6 +67,8 @@ import { resolvePluginSessionPaths } from './session-paths.js';
 import { answerSideQuestion } from './side-question.js';
 import { startHostContext } from './cordis/host-context.js';
 import { loadModePlugins } from './cordis/plugin-loader.js';
+import type { LoadedHostPlugin } from './cordis/plugin-loader.js';
+import { createSessionModeRuntime } from './session-mode-runtime.js';
 import { executionTarget, primaryRole } from './cordis/scoped-layers.js';
 import type { ContributionTarget } from './cordis/scoped-layers.js';
 import { resolveActiveMode, resolveModeToolLayers } from './modes.js';
@@ -88,9 +96,60 @@ export async function composeRuntime(
   options: RuntimeOptions = {},
   diagnosticDestination?: Parameters<typeof createHostLogger>[1],
 ) {
+  const hostConfiguration = await loadHostConfiguration(root, options.configFile);
+  const { activeMode, availableModes } = resolveActiveMode(hostConfiguration.catalog, options.mode);
+  const secrets: string[] = [];
+  const logger = createHostLogger(secrets, diagnosticDestination);
+  const processManager = createProcessManager({
+    directory: path.join(root, '.saturn', 'processes'),
+    async getRunDeadline(runId) {
+      const state = await store.stateReader.run(runId as RunId);
+      return state.deadlineAt ? Date.parse(state.deadlineAt) : undefined;
+    },
+    onRecordError: (processId) =>
+      logger.error(
+        { code: 'PROCESS_RECORD_INVALID', processId },
+        'Skipped an invalid process journal; the reservation will not be restarted',
+      ),
+  });
+  // Container ownership labels belong to the workspace. A later Mode mount must
+  // not run startup orphan cleanup against other scopes' live containers.
+  let sandboxCleanup: Promise<void> | undefined;
+  const shared: SharedHostServices = {
+    hostConfiguration,
+    processManager,
+    secrets,
+    cleanupSandboxOrphans: (cleanup) => (sandboxCleanup ??= cleanup()),
+  };
+  return createSessionModeRuntime({
+    store,
+    activeMode,
+    availableModes,
+    processManager,
+    logger,
+    mount: (mode, plugins) =>
+      composeModeRuntime(store, root, { ...options, mode }, diagnosticDestination, shared, plugins),
+  });
+}
+
+type SharedHostServices = {
+  hostConfiguration: Awaited<ReturnType<typeof loadHostConfiguration>>;
+  processManager: ProcessManager;
+  secrets: string[];
+  cleanupSandboxOrphans(cleanup: () => Promise<void>): Promise<void>;
+};
+
+async function composeModeRuntime(
+  store: SqliteStore,
+  root: string,
+  options: RuntimeOptions,
+  diagnosticDestination: Parameters<typeof createHostLogger>[1],
+  shared: SharedHostServices,
+  plugins?: readonly LoadedHostPlugin[],
+) {
   const resources: RuntimeResources = {};
   try {
-    return await assembleRuntime(resources, store, root, options, diagnosticDestination);
+    return await assembleRuntime(resources, store, root, options, diagnosticDestination, shared, plugins);
   } catch (error) {
     try {
       await resources.hostContext?.dispose();
@@ -105,10 +164,12 @@ async function assembleRuntime(
   store: SqliteStore,
   root: string,
   options: RuntimeOptions,
-  diagnosticDestination?: Parameters<typeof createHostLogger>[1],
+  diagnosticDestination: Parameters<typeof createHostLogger>[1],
+  shared: SharedHostServices,
+  plugins: readonly LoadedHostPlugin[] | undefined,
 ) {
   const readConfiguration = () => loadHostConfiguration(root, options.configFile);
-  const hostConfiguration = await readConfiguration();
+  const hostConfiguration = shared.hostConfiguration;
   const { catalog, configSource, trustedMcp, mcpServers, mcpServerMeta, mcpJsonError } = hostConfiguration;
   const credentialMap = await resolveCredentialMap(root);
   const entryProfile = options.profile ?? process.env.SATURN_PROVIDER_PROFILE;
@@ -146,7 +207,8 @@ async function assembleRuntime(
       activeMode.prompts?.roles?.[role]?.some((section) => section.mode === 'replace'),
     ),
   );
-  const externalPlugins = await loadModePlugins(activeMode, hostConfiguration, logger);
+  for (const secret of secrets) if (!shared.secrets.includes(secret)) shared.secrets.push(secret);
+  const externalPlugins = plugins ?? (await loadModePlugins(activeMode, hostConfiguration, logger));
   const pluginStatuses = new Map<string, Readonly<Record<string, JsonValue>>>();
   const skillService = await createSkillRegistryService(root, activeMode, catalog);
   const hash = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex');
@@ -207,6 +269,7 @@ async function assembleRuntime(
     ...(options.hostPluginTimeoutMs !== undefined ? { timeoutMs: options.hostPluginTimeoutMs } : {}),
     activeMode,
     sandbox: {
+      cleanupOrphans: shared.cleanupSandboxOrphans,
       ...(options.allowUnsafeSandboxFallback ? { allowUnsafeFallback: true } : {}),
       ...(options.sandboxRunner ? { runner: options.sandboxRunner } : {}),
     },
@@ -217,6 +280,7 @@ async function assembleRuntime(
     pluginHostServices: {
       registerSecret(value) {
         if (value.trim() && !secrets.includes(value)) secrets.push(value);
+        if (value.trim() && !shared.secrets.includes(value)) shared.secrets.push(value);
       },
       redactValue(value) {
         return redactExportValue(value, secrets) as JsonValue;
@@ -293,17 +357,7 @@ async function assembleRuntime(
       hash,
       resultReader: createToolResultReader(store.toolReader),
       suppressedGuidanceRoles,
-      processManager: {
-        async getRunDeadline(runId) {
-          const state = await store.stateReader.run(runId as RunId);
-          return state.deadlineAt ? Date.parse(state.deadlineAt) : undefined;
-        },
-        onRecordError: (processId) =>
-          logger.error(
-            { code: 'PROCESS_RECORD_INVALID', processId },
-            'Skipped an invalid process journal; the reservation will not be restarted',
-          ),
-      },
+      sharedProcessManager: shared.processManager,
       previousDataReview: (runId) => store.hasNumericReview(runId),
       stopMember: (ctx, memberId, reason) => {
         if (!stopMemberImpl) throw new RuntimeError('INVALID_RUN_STATE', 'Team stopping is not initialized');
@@ -842,24 +896,8 @@ async function assembleRuntime(
           : {}),
       };
     },
-    async recover() {
-      const processes = await processManager?.recover();
-      for (const runId of new Set((processes ?? []).map(({ scope }) => scope.runId))) {
-        try {
-          const state = await store.stateReader.run(runId as RunId);
-          if (isTerminalRunStatus(state.status)) await cleanupRunProcesses(runId);
-        } catch (error) {
-          if (!(error instanceof RuntimeError) || error.code !== 'NOT_FOUND') throw error;
-          // A database restore does not roll back process side effects or their journals.
-          await cleanupRunProcesses(runId);
-          logger.info(
-            { code: 'ORPHAN_PROCESS_RUN', runId },
-            'Cleaned up a process scope absent from the restored database',
-          );
-        }
-      }
-      return recoverRuns();
-    },
+    recoverRuns,
+    activePlugins: () => lifecycle.activePlugins(),
     handle(request: HostProtocolRequest, requestSignal?: AbortSignal): Promise<JsonValue> {
       if (closing) return Promise.reject(new RuntimeError('HOST_CLOSING', 'Host is shutting down'));
       const task = handle(request, requestSignal).finally(() => requests.delete(task));
@@ -878,6 +916,8 @@ async function assembleRuntime(
   async function handle(request: HostProtocolRequest, requestSignal?: AbortSignal): Promise<JsonValue> {
     const { command, commandId } = request;
     switch (command.type) {
+      case 'session.mode.select':
+        throw new RuntimeError('UNSUPPORTED', 'Session Mode selection belongs to the Host');
       case 'run.submit': {
         return lifecycle.withAdmission<HostCommandResults['run.submit']>(async () => {
           const identity = { version: 2 as const, hash: hash({ version: 2, command }) };
@@ -950,7 +990,7 @@ async function assembleRuntime(
           )
             throw new RuntimeError(
               'MODE_MISMATCH',
-              `Host is running in mode ${activeMode.ref}; cannot submit run for mode ${input.config.modeRef}`,
+              `Session is using mode ${activeMode.ref}; cannot submit run for mode ${input.config.modeRef}`,
             );
           const { planner: _ignoredPlanner, ...restInputConfig } = input.config ?? {};
           const effectivePermissionMode =
@@ -1097,7 +1137,7 @@ async function assembleRuntime(
             if (original.modeRef && !matchesModeSelector(original.modeRef, activeMode.ref, availableModes))
               throw new RuntimeError(
                 'MODE_MISMATCH',
-                `Host is running in mode ${activeMode.ref}; checkpoint run belongs to mode ${original.modeRef}`,
+                `Session is using mode ${activeMode.ref}; checkpoint run belongs to mode ${original.modeRef}`,
               );
             const terminal = (await store.receipt(`run:${runId}:terminal`))?.events.find(
               (event) => event.type === 'run.failed',
@@ -1228,7 +1268,7 @@ async function assembleRuntime(
         return (await store.sessionList(command)) as unknown as JsonValue;
       case 'session.export': {
         const { platformCredentials, ...page } = await store.sessionExport(command);
-        const exportSecrets = [...secrets, ...platformCredentials];
+        const exportSecrets = [...shared.secrets, ...platformCredentials];
         return {
           ...page,
           records: page.records.map((record) => ({

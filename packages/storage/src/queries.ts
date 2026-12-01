@@ -307,6 +307,19 @@ export function createProjectionReaders(
         )?.request;
         const rawSurface = found(state.surfaces[id]);
         const currentSurface = surface(id);
+        const historicalRuns = new Set(
+          currentSurface.items.flatMap(({ active, message }) =>
+            active && message.role === 'assistant' && message.runId !== runId && message.toolCalls.length
+              ? [message.runId]
+              : [],
+          ),
+        );
+        const historicalRunModes = Object.fromEntries(
+          [...historicalRuns].flatMap((historicalRunId) => {
+            const mode = state.memberships[`${historicalRunId}:${id}`]?.config.modeRef;
+            return mode ? [[historicalRunId, mode]] : [];
+          }),
+        );
         const byEvent = new Map(
           Object.values(rawSurface.requests).map((entry) => [entry.responseEventId, entry]),
         );
@@ -325,6 +338,7 @@ export function createProjectionReaders(
           generation,
           throughPosition: state.through,
           ...(activeRequest ? { activeRequest } : {}),
+          ...(historicalRuns.size ? { historicalRunModes } : {}),
           ...(teamReports?.length ? { teamReports } : {}),
           ...(planSummary ? { planSummary } : {}),
         };
@@ -834,6 +848,7 @@ function extractFirstMessageText(payloadJson: string): string | undefined {
 
 export function readSessionList(
   db: Database,
+  state: ProjectionState,
   generation: number,
   command: Extract<HostCommand, { type: 'session.list' }>,
 ): readonly SessionListItem[] {
@@ -891,18 +906,16 @@ export function readSessionList(
     const latestRun = latestRunStmt.get(generation, id) as { run_id?: string; status?: string } | undefined;
     const latestRunId = typeof latestRun?.run_id === 'string' ? latestRun.run_id : undefined;
     const latestRunStatus = typeof latestRun?.status === 'string' ? latestRun.status : undefined;
-    const runMode = latestRunId
-      ? (runModeStmt.get(generation, latestRunId) as { mode_ref?: string } | undefined)
-      : undefined;
-    const bindMode = !runMode?.mode_ref
-      ? (bindingModeStmt.get(generation, id) as { mode_ref?: string } | undefined)
-      : undefined;
-    const modeRef =
-      typeof runMode?.mode_ref === 'string' && runMode.mode_ref
-        ? runMode.mode_ref
-        : typeof bindMode?.mode_ref === 'string' && bindMode.mode_ref
-          ? bindMode.mode_ref
-          : undefined;
+    const selectedModeRef = state.sessions[id]?.modeRef;
+    const runMode =
+      !selectedModeRef && latestRunId
+        ? (runModeStmt.get(generation, latestRunId) as { mode_ref?: string } | undefined)
+        : undefined;
+    const bindMode =
+      !selectedModeRef && !runMode?.mode_ref
+        ? (bindingModeStmt.get(generation, id) as { mode_ref?: string } | undefined)
+        : undefined;
+    const modeRef = selectedModeRef ?? runMode?.mode_ref ?? bindMode?.mode_ref;
     const firstUserRow = firstUserStmt.get(generation, id) as { payload_json?: string } | undefined;
     const firstUserMessage =
       typeof firstUserRow?.payload_json === 'string'

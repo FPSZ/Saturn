@@ -56,6 +56,7 @@ export interface SqliteStore extends RuntimeCommit, EventReader, JournalReader {
   runDetails(runId: RunId): Promise<RunDetails>;
   pendingApprovals(runId: RunId): Promise<readonly import('@saturn-universe/core').ToolExecution[]>;
   sessionDetails(sessionId: SessionId): Promise<SessionDetails>;
+  sessionModeState(sessionId: SessionId): Promise<WorkerResult<'sessionModeState'>>;
   sessionUsage(sessionId: SessionId): Promise<SessionUsageSummary>;
   sessionHistory(
     command: Extract<HostCommand, { type: 'session.history' | 'session.history.message' }>,
@@ -228,6 +229,7 @@ export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promis
     runDetails: (id) => call('runDetails', id),
     pendingApprovals: (id) => call('pendingApprovals', id),
     sessionDetails: (id) => call('sessionDetails', id),
+    sessionModeState: (id) => call('sessionModeState', id),
     sessionUsage: (id) => call('sessionUsage', id),
     sessionHistory: (command) => call('sessionHistory', command),
     sessionList: (command) => call('sessionList', command),
