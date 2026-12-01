@@ -1,6 +1,5 @@
 import {
   BACKGROUND_CONTEXT_PREFIX,
-  isAsyncCoordinatorConfig,
   isTerminalRunStatus,
   maxRunTeamWorkers,
   RuntimeError,
@@ -8,6 +7,8 @@ import {
   teamRootId,
   validateStartedRun,
   validateTeamConfig,
+  maxTeamDepth,
+  isAsyncCoordinatorConfig,
 } from '@saturn-universe/core';
 import type {
   HostCommand,
@@ -541,23 +542,12 @@ export function createRunLoop(
               }
             }
           }
-          const asyncCoordinator = isAsyncCoordinatorConfig(env.config);
-          const rawConcurrency =
-            spawnReq.team.concurrency ??
-            (teamState ? teamState.concurrency : env.config.teamHint?.concurrency);
-          const mergedConcurrency =
-            asyncCoordinator && teamState && rawConcurrency !== undefined
-              ? Math.max(teamState.concurrency, rawConcurrency)
-              : rawConcurrency;
-          const clampedConcurrency =
-            mergedConcurrency !== undefined && env.config.teamMaxConcurrency !== undefined
-              ? Math.min(mergedConcurrency, env.config.teamMaxConcurrency)
-              : mergedConcurrency;
+          const concurrency = spawnReq.team.concurrency ?? env.config.teamHint?.concurrency;
           const candidate: TeamConfig = {
             members: normalizedMembers,
-            ...(clampedConcurrency !== undefined ? { concurrency: clampedConcurrency } : {}),
+            ...(concurrency !== undefined ? { concurrency } : {}),
           };
-          validateTeamConfig(candidate);
+          validateTeamConfig(candidate, { maxDepth: env.config.teamMaxDepth ?? maxTeamDepth });
           const historicalIds = new Set(teamState?.tasks.map(({ memberId }) => memberId));
           const duplicate = candidate.members.find(({ id }) => historicalIds.has(id));
           if (duplicate)

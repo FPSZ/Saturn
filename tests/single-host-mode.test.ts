@@ -2581,6 +2581,113 @@ read_only_tools = ["${name}_lookup"]
   return () => readFile(lifecycle, 'utf8').then((value) => value.trim().split('\n'));
 }
 
+it.each([
+  { requested: undefined, expected: 2 },
+  { requested: 1, expected: 1 },
+  { requested: 8, expected: 3 },
+])('uses concurrency $expected for a Mode team request of $requested', async ({ requested, expected }) => {
+  const workers = ['one', 'two', 'three'].map((id) => ({ id, parent: 'main', task: 'worker-' + id }));
+  let dispatched = false;
+  const f = await createModeHarness(
+    async (body) => {
+      const first = JSON.stringify((body.input as unknown[])[0]);
+      if (first.includes('worker-')) return { response: nativeResponse() };
+      if (dispatched) return { response: nativeResponse() };
+      dispatched = true;
+      return {
+        response: nativeResponse([
+          callItem(
+            'spawn_team',
+            JSON.stringify({
+              reason: 'Verify scheduler settings',
+              members: workers,
+              ...(requested === undefined ? {} : { concurrency: requested }),
+            }),
+          ),
+        ]),
+      };
+    },
+    { mode: 'bounded' },
+  );
+  try {
+    await writeFile(
+      f.configFile!,
+      (await readFile(f.configFile!, 'utf8')) +
+        `
+[modes."bounded@1".team]
+async_coordinator = true
+max_depth = 1
+default_concurrency = 2
+max_concurrency = 3
+max_active_depth1 = 3
+worker_soft_checkpoint_ms = 13500
+`,
+    );
+    await f.start();
+    const target = await f.createWorkspaceAndSession();
+    const { runId } = await submitModeTurn(f, target, 'Run worker checks');
+    await f.waitFor(runId, 'completed');
+    const team = await f.store.stateReader.team!(runId);
+    expect(team?.concurrency).toBe(expected);
+    expect(team?.tasks).toHaveLength(3);
+    for (const worker of team!.members.filter(({ parent }) => parent !== null)) {
+      expect((await f.store.environmentReader.load(runId, worker.agentSessionId)).config).toMatchObject({
+        workerSoftCheckpointMs: 13500,
+        teamMaxActiveDepth1: 3,
+      });
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+it('rejects depth two in both submitted teams and spawn_team when Mode max_depth is one', async () => {
+  const members = [
+    { id: 'one', parent: 'main', task: 'First level' },
+    { id: 'two', parent: 'one', task: 'Second level' },
+  ];
+  const f = await createModeHarness(
+    async (_, index) => ({
+      response:
+        index === 0
+          ? nativeResponse([callItem('spawn_team', JSON.stringify({ reason: 'Try two levels', members }))])
+          : nativeResponse(),
+    }),
+    { mode: 'shallow' },
+  );
+  try {
+    await writeFile(
+      f.configFile!,
+      (await readFile(f.configFile!, 'utf8')) +
+        `
+[modes."shallow@1".team]
+max_depth = 1
+`,
+    );
+    await f.start();
+    const target = await f.createWorkspaceAndSession();
+    await expect(
+      f.send({
+        type: 'run.submit',
+        input: { ...target, content: [{ type: 'text', text: 'Prebuilt' }], config: { team: { members } } },
+      }),
+    ).rejects.toMatchObject({
+      code: 'INVALID_TEAM_CONFIG',
+      message: expect.stringContaining('exceeds depth 1'),
+    });
+    const { runId } = await submitModeTurn(f, target, 'Dynamic dispatch');
+    await f.waitFor(runId, 'completed');
+    const { tools } = await f.store.runDetails(runId);
+    expect(tools[0]?.result?.outcome).toMatchObject({
+      status: 'error',
+      error: { code: 'INVALID_TEAM_CONFIG', message: expect.stringContaining('exceeds depth 1') },
+    });
+    expect((await f.store.stateReader.team!(runId))?.members.length ?? 1).toBe(1);
+  } finally {
+    await f.close();
+  }
+});
+
 function submitModeTurn(
   f: Awaited<ReturnType<typeof createModeHarness>>,
   target: { workspaceId: WorkspaceId; sessionId: SessionId },

@@ -1466,7 +1466,7 @@ describe('createRunLoop multi-turn continuation', () => {
     expect(wakeText).toContain('SANDBOX_CONTAINER_LIMIT_EXCEEDED');
   });
 
-  it('uses teamMaxConcurrency floor in asyncCoordinator mode even if team.concurrency was persisted as 1', async () => {
+  it('respects a concurrency of 1 below teamMaxConcurrency in async coordinator mode', async () => {
     let seq = 0;
     const baseCfg = makeConfig();
     const config: RunConfig = {
@@ -1510,7 +1510,6 @@ describe('createRunLoop multi-turn continuation', () => {
     };
     let teamState: import('@saturn-universe/core').TeamState = {
       runId,
-      // Simulate historical run downgraded to concurrency: 1 by an earlier single-worker wave
       concurrency: 1,
       members: [
         { id: 'main', parent: null, agentSessionId, status: 'completed', turnId: 't-1' as TurnId },
@@ -1576,10 +1575,6 @@ describe('createRunLoop multi-turn continuation', () => {
     const modelAttemptsByTurn = new Map<TurnId, import('@saturn-universe/core').ModelAttemptState[]>();
     let w1Entered = false;
     let bothConcurrent = false;
-    let resolveGate!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      resolveGate = resolve;
-    });
 
     const loop = createRunLoop({
       commit: {
@@ -1665,10 +1660,10 @@ describe('createRunLoop multi-turn continuation', () => {
         async resume(input: AgentInput): Promise<AgentResult> {
           if (input.agentSessionId === w1Id) {
             w1Entered = true;
-            await gate;
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            w1Entered = false;
           } else if (input.agentSessionId === w2Id && w1Entered) {
             bothConcurrent = true;
-            resolveGate();
           }
           const finalId = `m-final-${input.turnId}` as MessageId;
           const memberLabel =
@@ -1778,7 +1773,7 @@ describe('createRunLoop multi-turn continuation', () => {
     });
 
     await loop.drive(runId, new AbortController().signal);
-    expect(bothConcurrent).toBe(true);
+    expect(bothConcurrent).toBe(false);
     expect(runState.status).toBe('completed');
   });
 
@@ -2346,7 +2341,7 @@ describe('createRunLoop multi-turn continuation', () => {
     );
   });
 
-  it('preserves high-water team concurrency when asyncCoordinator spawns incremental backfill with smaller concurrency', async () => {
+  it('records smaller explicit concurrency on async coordinator backfill', async () => {
     let seq = 0;
     const baseCfg = makeConfig();
     const config: RunConfig = {
@@ -2668,10 +2663,7 @@ describe('createRunLoop multi-turn continuation', () => {
             if (event.type === 'run.completed') {
               runState = { ...runState, status: 'completed' };
             } else if (event.type === 'run.team.planned' && event.payload.team) {
-              const nextConcurrency = Math.max(
-                teamState.concurrency,
-                event.payload.team.concurrency ?? teamState.concurrency,
-              );
+              const nextConcurrency = event.payload.team.concurrency ?? teamState.concurrency;
               teamState = {
                 ...teamState,
                 concurrency: nextConcurrency,
@@ -2767,9 +2759,9 @@ describe('createRunLoop multi-turn continuation', () => {
       .find((e) => e.type === 'run.team.planned' && e.payload.team?.members.some((m) => m.id === 'w3'));
     expect(plannedBackfill?.type).toBe('run.team.planned');
     if (plannedBackfill?.type === 'run.team.planned') {
-      expect(plannedBackfill.payload.team?.concurrency).toBe(5);
+      expect(plannedBackfill.payload.team?.concurrency).toBe(2);
     }
-    expect(teamState.concurrency).toBe(5);
+    expect(teamState.concurrency).toBe(2);
     expect(teamState.members.map((m) => `${m.id}:${m.status}`)).toEqual([
       'main:completed',
       'w1:completed',

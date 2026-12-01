@@ -205,6 +205,7 @@ const config = z.strictObject({
   coordinatorPollIntervalMs: nonnegative.optional(),
   workerSoftCheckpointMs: nonnegative.optional(),
   teamMaxActiveDepth1: positive.optional(),
+  teamDefaultConcurrency: positive.optional(),
   teamMaxConcurrency: positive.optional(),
   teamHint: teamHint.optional(),
   planner: planner.optional(),

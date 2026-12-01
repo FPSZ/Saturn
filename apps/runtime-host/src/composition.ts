@@ -11,6 +11,7 @@ import {
   matchesModeSelector,
   normalizeFileUriForPlatform,
   reportDiagnostic,
+  defaultTeamConcurrency,
   validateTeamConfig,
   validateTeamHintConfig,
 } from '@saturn-universe/core';
@@ -970,7 +971,10 @@ async function assembleRuntime(
           if (team && teamHint)
             throw new RuntimeError('INVALID_CONFIG', 'team and teamHint are mutually exclusive');
           if (team) {
-            validateTeamConfig(team);
+            validateTeamConfig(
+              team,
+              activeMode.team?.maxDepth !== undefined ? { maxDepth: activeMode.team.maxDepth } : undefined,
+            );
             if (activeMode.ref === 'ctf@1' || activeMode.ref.startsWith('ctf@')) {
               for (const member of team.members) {
                 if (member.parent !== 'main') continue;
@@ -1025,6 +1029,7 @@ async function assembleRuntime(
             ...(activeMode.team?.maxActiveDepth1 !== undefined
               ? { teamMaxActiveDepth1: activeMode.team.maxActiveDepth1 }
               : {}),
+            teamDefaultConcurrency: activeMode.team?.defaultConcurrency ?? defaultTeamConcurrency,
             ...(activeMode.team?.maxConcurrency !== undefined
               ? { teamMaxConcurrency: activeMode.team.maxConcurrency }
               : {}),

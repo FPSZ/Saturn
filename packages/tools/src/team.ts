@@ -1,6 +1,6 @@
 import {
-  maxTeamMembers,
   RuntimeError,
+  resolveEffectiveTeamConcurrency,
   teamNotifyMessagePrefix,
   validateTeamConfig,
   teamMemberIdPattern,
@@ -179,30 +179,28 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
           const activeDepth1 = caller.activeDepth1Count ?? 0;
           const availableSlots = Math.max(0, caller.maxActiveDepth1 - activeDepth1);
           if (requestedDepth1 > availableSlots) {
+            const limit = isCtfModeRef(caller.modeRef) ? 'max_active_challenges' : 'max_active_depth1';
             return invalidTeam(
-              `Cannot spawn ${requestedDepth1} Depth-1 worker(s): max_active_challenges is ${caller.maxActiveDepth1}, currently ${activeDepth1} active Depth-1 worker(s) (${availableSlots} slot(s) available). Spawn at most ${availableSlots} Depth-1 worker(s) now and backfill incrementally as active workers complete.`,
+              `Cannot spawn ${requestedDepth1} Depth-1 worker(s): ${limit} is ${caller.maxActiveDepth1}, currently ${activeDepth1} active Depth-1 worker(s) (${availableSlots} slot(s) available). Spawn at most ${availableSlots} Depth-1 worker(s) now and backfill incrementally as active workers complete.`,
             );
           }
         }
-        const concurrencyCap = caller.maxConcurrentWorkers ?? maxTeamMembers;
-        const effectiveConcurrency =
-          parsed.concurrency !== undefined
-            ? Math.min(parsed.concurrency, concurrencyCap)
-            : caller.depth === 0 && caller.maxActiveDepth1 !== undefined
-              ? Math.max(1, Math.min(caller.maxActiveDepth1, concurrencyCap))
-              : undefined;
+        const concurrency =
+          parsed.concurrency === undefined || caller.maxConcurrentWorkers === undefined
+            ? parsed.concurrency
+            : resolveEffectiveTeamConcurrency(parsed.concurrency, {
+                teamMaxConcurrency: caller.maxConcurrentWorkers,
+              });
         const team: TeamConfig = {
           members,
-          ...(effectiveConcurrency !== undefined ? { concurrency: effectiveConcurrency } : {}),
+          ...(concurrency !== undefined ? { concurrency } : {}),
           ...(caller.memberId !== 'main' ? { rootId: caller.memberId } : {}),
         };
         try {
-          validateTeamConfig(
-            team,
-            caller.memberId === 'main'
-              ? undefined
-              : { rootId: caller.memberId, maxDepth: Math.max(1, caller.maxDepth - caller.depth) },
-          );
+          validateTeamConfig(team, {
+            rootId: caller.memberId,
+            maxDepth: caller.maxDepth - caller.depth,
+          });
         } catch (err) {
           if (err instanceof RuntimeError) {
             return {
@@ -217,7 +215,7 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
         }
         const teamData: { [key: string]: JsonValue } = {
           members: members.map((member) => ({ ...member })),
-          ...(effectiveConcurrency !== undefined ? { concurrency: effectiveConcurrency } : {}),
+          ...(concurrency !== undefined ? { concurrency } : {}),
           ...(caller.memberId !== 'main' ? { rootId: caller.memberId } : {}),
         };
         return {

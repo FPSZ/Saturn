@@ -547,7 +547,7 @@ describe('spawn_team tool', () => {
     });
   });
 
-  it('keeps default backfill concurrency at min(maxActiveDepth1, maxConcurrentWorkers) when spawning 1 worker', async () => {
+  it('leaves omitted concurrency for the scheduler to resolve', async () => {
     const backfillTool = createSpawnTeamTool({
       includeWorkSubpath: true,
       resolveCaller: async () => ({
@@ -563,16 +563,16 @@ describe('spawn_team tool', () => {
 
     const res = await backfillTool.handler.invoke(
       {
-        reason: 'Single-slot backfill preserves team concurrency',
+        reason: 'Backfill one slot',
         members: [{ id: 'w2-re-maze', task: 'Solve maze', workSubpath: 'ctfplus-20' }],
       },
       { ...dummyContext, agentSessionId: 'as_main' as ToolContext['agentSessionId'] },
     );
+    expect(res.outcome).not.toHaveProperty('data.team.concurrency');
     expect(res.outcome).toMatchObject({
       status: 'success',
       data: {
         team: {
-          concurrency: 5,
           members: [{ id: 'w2-re-maze', parent: 'main', workSubpath: 'ctfplus-20' }],
         },
       },

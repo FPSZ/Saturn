@@ -6,6 +6,7 @@ import {
   isTeamNotifyMessageId,
   isTerminalRunStatus,
   maxRunTeamWorkers,
+  maxTeamDepth,
   resolveEffectiveTeamConcurrency,
   RuntimeError,
   teamRootId,
@@ -334,11 +335,7 @@ export async function driveTeam(
             (id) => !asyncCoordinator || id !== teamRootId,
           ),
         );
-        const effectiveConcurrency = resolveEffectiveTeamConcurrency(
-          team.concurrency,
-          mainEnv.config,
-          asyncCoordinator,
-        );
+        const effectiveConcurrency = resolveEffectiveTeamConcurrency(team.concurrency, mainEnv.config);
         let slots = Math.max(0, effectiveConcurrency - occupied.size);
         const resumeEvents: EventIntent[] = [];
         for (const member of blocked) {
@@ -436,19 +433,13 @@ export async function driveTeam(
                   }
                 }
               }
-              const rawConcurrency = spawnReq.team.concurrency ?? team.concurrency;
-              const mergedConcurrency = asyncCoordinator
-                ? Math.max(team.concurrency, rawConcurrency)
-                : rawConcurrency;
-              const clampedConcurrency =
-                mainEnv.config.teamMaxConcurrency !== undefined
-                  ? Math.min(mergedConcurrency, mainEnv.config.teamMaxConcurrency)
-                  : mergedConcurrency;
               const candidate: TeamConfig = {
                 members: normalizedMembers,
-                concurrency: clampedConcurrency,
+                ...(spawnReq.team.concurrency !== undefined
+                  ? { concurrency: spawnReq.team.concurrency }
+                  : {}),
               };
-              validateTeamConfig(candidate);
+              validateTeamConfig(candidate, { maxDepth: mainEnv.config.teamMaxDepth ?? maxTeamDepth });
               const duplicate = candidate.members.find(({ id }) => historicalIds.has(id));
               if (duplicate) {
                 throw new RuntimeError(
@@ -857,6 +848,7 @@ export async function driveTeam(
         const readyWorkers = latestTeam.members.filter(
           (member) =>
             (!asyncCoordinator || member.id !== teamRootId) &&
+            !inFlight.has(member.id) &&
             ['queued', 'waiting'].includes(member.status) &&
             latestTeam.members
               .filter((child) => child.parent === member.id)

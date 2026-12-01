@@ -33,14 +33,11 @@ export function isAsyncCoordinatorConfig(
 
 /** Resolve the total concurrent non-root worker limit consistently across scheduler and projection. */
 export function resolveEffectiveTeamConcurrency(
-  teamConcurrencyValue: number,
-  config: Pick<RunConfig, 'teamMaxConcurrency'> | undefined,
-  asyncCoordinator: boolean,
+  requested: number | undefined,
+  config?: Pick<RunConfig, 'teamDefaultConcurrency' | 'teamMaxConcurrency'>,
 ): number {
-  if (asyncCoordinator && config?.teamMaxConcurrency !== undefined) {
-    return Math.max(1, config.teamMaxConcurrency);
-  }
-  return Math.max(1, Math.min(teamConcurrencyValue, config?.teamMaxConcurrency ?? teamConcurrencyValue));
+  const concurrency = requested ?? config?.teamDefaultConcurrency ?? defaultTeamConcurrency;
+  return Math.max(1, Math.min(concurrency, config?.teamMaxConcurrency ?? concurrency));
 }
 
 export function maxRunTeamWorkers(

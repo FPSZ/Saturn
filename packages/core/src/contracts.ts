@@ -211,6 +211,7 @@ export interface ModeTeamConfig {
   readonly coordinatorPollIntervalMs?: number;
   readonly workerSoftCheckpointMs?: number;
   readonly maxActiveDepth1?: number;
+  readonly defaultConcurrency?: number;
   readonly maxConcurrency?: number;
 }
 
@@ -253,6 +254,7 @@ export interface RunConfig {
   readonly coordinatorPollIntervalMs?: number;
   readonly workerSoftCheckpointMs?: number;
   readonly teamMaxActiveDepth1?: number;
+  readonly teamDefaultConcurrency?: number;
   readonly teamMaxConcurrency?: number;
   readonly teamHint?: TeamHintConfig;
   readonly planner?: PlannerConfig;

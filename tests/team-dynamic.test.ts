@@ -1767,7 +1767,7 @@ it('ends main turn immediately upon spawn_team settlement and merges multi-call 
   }
 }, 20000);
 
-it('allows depth-2 helper turns up to teamMaxConcurrency when depth-1 waves persisted lower team.concurrency', async () => {
+it('keeps depth-2 helpers within the explicitly requested team concurrency', async () => {
   const deferred = () => {
     let resolve!: () => void;
     const promise = new Promise<void>((r) => {
@@ -1777,7 +1777,7 @@ it('allows depth-2 helper turns up to teamMaxConcurrency when depth-1 waves pers
   };
   const w1Gate = deferred();
   const w2Gate = deferred();
-  const helpersBothActive = deferred();
+  const helperStarted = deferred();
   let activeHelpers = 0;
   let maxConcurrentHelpers = 0;
 
@@ -1813,11 +1813,7 @@ it('allows depth-2 helper turns up to teamMaxConcurrency when depth-1 waves pers
     if (first.includes('DEPTH2_HELPER_1') || first.includes('DEPTH2_HELPER_2')) {
       activeHelpers += 1;
       maxConcurrentHelpers = Math.max(maxConcurrentHelpers, activeHelpers);
-      if (activeHelpers === 2) {
-        helpersBothActive.resolve();
-      } else {
-        await Promise.race([helpersBothActive.promise, new Promise((r) => setTimeout(r, 4000))]);
-      }
+      helperStarted.resolve();
       await new Promise((r) => setTimeout(r, 20));
       activeHelpers -= 1;
       return final(first.includes('DEPTH2_HELPER_1') ? 'HELPER_1_OK' : 'HELPER_2_OK', `h_${Math.random()}`);
@@ -1864,8 +1860,15 @@ it('allows depth-2 helper turns up to teamMaxConcurrency when depth-1 waves pers
       },
     })) as { runId: RunId };
 
-    // Wait until both helpers have started concurrently while w1 & w2 remain running (4 non-main running > team.concurrency=3).
-    await helpersBothActive.promise;
+    await helperStarted.promise;
+    await expect
+      .poll(
+        async () =>
+          (await f.store.stateReader.team?.(submitted.runId))?.members.filter(
+            (member) => member.parent === 'w3' && member.status === 'completed',
+          ).length,
+      )
+      .toBe(2);
     w1Gate.resolve();
     w2Gate.resolve();
 
@@ -1873,7 +1876,7 @@ it('allows depth-2 helper turns up to teamMaxConcurrency when depth-1 waves pers
       .poll(async () => (await f.store.stateReader.run(submitted.runId)).status, { timeout: 20000 })
       .toBe('completed');
 
-    expect(maxConcurrentHelpers).toBe(2);
+    expect(maxConcurrentHelpers).toBe(1);
     const team = await f.store.stateReader.team?.(submitted.runId);
     expect(team?.tasks.map((t) => `${t.memberId}:${t.status}`)).toEqual(
       expect.arrayContaining([
@@ -1887,7 +1890,7 @@ it('allows depth-2 helper turns up to teamMaxConcurrency when depth-1 waves pers
   } finally {
     w1Gate.resolve();
     w2Gate.resolve();
-    helpersBothActive.resolve();
+    helperStarted.resolve();
     await f.close();
   }
 }, 25000);
