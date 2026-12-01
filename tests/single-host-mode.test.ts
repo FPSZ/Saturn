@@ -2507,3 +2507,237 @@ subagent_max_model_attempts = 0
     }
   }, 30000);
 });
+
+async function configureLiveModes(f: Awaited<ReturnType<typeof createModeHarness>>) {
+  const lifecycle = path.join(f.root, 'mode-lifecycle.log');
+  const config = await readFile(f.configFile!, 'utf8');
+  const modes = [
+    { name: 'alpha', steps: 14, tools: ['read_file'], denies: ['list_dir'] },
+    { name: 'beta', steps: 7, tools: ['list_dir'], denies: ['read_file'] },
+    { name: 'broken', steps: 9, tools: [], denies: [] },
+  ];
+  for (const { name } of modes) {
+    await writeFile(
+      path.join(f.home, name + '.mjs'),
+      `import { appendFile } from 'node:fs/promises';
+export default {
+  id: 'mode-${name}', version: '1.0.0', apiVersion: 1, kind: 'saturn-registrar',
+  async setup(api) {
+    const record = (text) => appendFile(${JSON.stringify(lifecycle)}, text + '\\n');
+    await record('${name}:start');
+    api.onDispose(() => record('${name}:stop'));
+    api.registerTool({
+      name: '${name}_lookup', version: '1', description: 'Read a fixture value',
+      source: { kind: 'plugin', sourceId: 'mode-${name}' },
+      inputSchema: { type: 'object', properties: { query: { type: 'string' } } },
+      effects: 'read', supportsIdempotencyKey: true, supportsReconcile: false,
+      concurrency: 'parallel', timeoutMs: 1000,
+    }, { async invoke() {
+      return { effect: 'none', outcome: { status: 'success',
+        content: [{ type: 'text', text: '${name} result: ' + '📚'.repeat(3000) + ' result-tail' }] } };
+    } });
+    api.registerContextProvider({
+      id: '${name}-context', version: '1', phase: 'extensions', priority: 25, timeoutMs: 1000,
+      required: true,
+      async collect() {
+        return {
+          providerId: '${name}-context', version: '1', background: [], tools: [], relevantTurnIds: [],
+          prompt: [{ id: '${name}-context', source: 'fixture', priority: 25,
+            authority: 'configured_instruction', required: true, text: 'PLUGIN_${name.toUpperCase()}' }],
+        };
+      },
+    });
+    ${name === 'broken' ? "throw new Error('fixture startup failure');" : ''}
+  },
+};`,
+    );
+  }
+  await writeFile(
+    f.configFile!,
+    config +
+      modes
+        .map(
+          ({ name, steps, tools, denies }) => `
+[modes."${name}@1"]
+display_name = "${name}"
+instructions = "PROMPT_${name.toUpperCase()}"
+[modes."${name}@1".tools]
+workspace_tools = true
+process_manager = false
+builtin_agent_tools = false
+permission_mode = "full"
+allowed_tools = ${JSON.stringify([...tools, name + '_lookup'])}
+denied_tools = ${JSON.stringify(denies)}
+[modes."${name}@1".limits]
+max_steps = ${steps}
+[modes."${name}@1".plugins.mode-${name}]
+entry = "./${name}.mjs"
+allowed_tools = ["${name}_lookup"]
+read_only_tools = ["${name}_lookup"]
+`,
+        )
+        .join('\n'),
+  );
+  return () => readFile(lifecycle, 'utf8').then((value) => value.trim().split('\n'));
+}
+
+function submitModeTurn(
+  f: Awaited<ReturnType<typeof createModeHarness>>,
+  target: { workspaceId: WorkspaceId; sessionId: SessionId },
+  text: string,
+) {
+  return f.send({
+    type: 'run.submit',
+    input: { ...target, content: [{ type: 'text', text }] },
+  }) as Promise<{ runId: RunId }>;
+}
+
+it('switches a session at an idle boundary and restores its Mode from SQLite on a new Host', async () => {
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const f = await createModeHarness(
+    async (_, index) => {
+      if (index === 0) await wait;
+      return { response: nativeResponse() };
+    },
+    { mode: 'alpha@1' },
+  );
+  try {
+    const lifecycle = await configureLiveModes(f);
+    await f.start();
+    const store = f.store;
+    const host = f.host;
+    const target = await f.createWorkspaceAndSession();
+    const select = { type: 'session.mode.select', sessionId: target.sessionId, modeRef: 'beta' } as const;
+    const commandId = randomUUID() as CommandId;
+    const { runId: first } = await submitModeTurn(f, target, 'First turn');
+    await expect.poll(() => f.fixture.requests.length).toBe(1);
+    await expect(f.send(select, commandId)).rejects.toMatchObject({ code: 'SESSION_BUSY' });
+    expect(await store.receipt(commandId)).toBeNull();
+    release();
+    await f.waitFor(first, 'completed');
+
+    const receipt = await f.send(select, commandId);
+    expect(validHostCommandResult(select, receipt)).toBe(true);
+    expect(receipt).toMatchObject({ mode: { ref: 'beta@1' } });
+    expect(await f.send(select, commandId)).toEqual(receipt);
+    expect(await f.send({ type: 'session.query', sessionId: target.sessionId })).toMatchObject({
+      modeRef: 'beta@1',
+    });
+    expect(await store.readStream({ kind: 'session', id: target.sessionId }, 0, 100)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'session.mode.selected',
+          payload: { modeRef: 'beta@1' },
+        }),
+      ]),
+    );
+    expect(await lifecycle()).toEqual(['alpha:start', 'alpha:stop', 'beta:start']);
+
+    const { runId: second } = await submitModeTurn(f, target, 'Second turn');
+    await f.waitFor(second, 'completed');
+    expect(f.host).toBe(host);
+    expect(f.store).toBe(store);
+    const firstConfig = (await store.environmentReader.load(first)).config;
+    const secondConfig = (await store.environmentReader.load(second)).config;
+    expect(firstConfig).toMatchObject({ modeRef: 'alpha@1', limits: { maxSteps: 14 } });
+    expect(secondConfig).toMatchObject({ modeRef: 'beta@1', limits: { maxSteps: 7 } });
+    expect(firstConfig.toolSnapshot?.definitions.map(({ name }) => name)).toEqual(
+      expect.arrayContaining(['alpha_lookup', 'read_file']),
+    );
+    expect(secondConfig.toolSnapshot?.definitions.map(({ name }) => name).sort()).toEqual([
+      'beta_lookup',
+      'list_dir',
+    ]);
+    expect(f.fixture.requests[0]?.body.instructions).toContain('PROMPT_ALPHA');
+    expect(f.fixture.requests[0]?.body.instructions).toContain('PLUGIN_ALPHA');
+    expect(f.fixture.requests[1]?.body.instructions).toContain('PROMPT_BETA');
+    expect(f.fixture.requests[1]?.body.instructions).toContain('PLUGIN_BETA');
+    expect(f.fixture.requests[1]?.body.instructions).not.toContain('PLUGIN_ALPHA');
+
+    await f.stop();
+    await f.start();
+    expect(await f.store.sessionList({ type: 'session.list' })).toMatchObject([{ modeRef: 'beta@1' }]);
+    const { runId: third } = await submitModeTurn(f, target, 'After reopening the same database');
+    await f.waitFor(third, 'completed');
+    expect((await f.store.environmentReader.load(third)).config.modeRef).toBe('beta@1');
+  } finally {
+    release();
+    await f.close();
+  }
+}, 20000);
+
+it('restores the previous Cordis mount after failed Mode setup and preserves the session', async () => {
+  const f = await createModeHarness(() => ({ response: nativeResponse() }), { mode: 'alpha@1' });
+  try {
+    const lifecycle = await configureLiveModes(f);
+    await f.start();
+    const target = await f.createWorkspaceAndSession();
+    const select = (modeRef: string) =>
+      f.send({ type: 'session.mode.select', sessionId: target.sessionId, modeRef });
+    await select('alpha');
+    const before = await f.store.head();
+    await expect(select('unknown')).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
+    expect(await lifecycle()).toEqual(['alpha:start']);
+    await expect(select('broken')).rejects.toMatchObject({ code: 'MODE_ACTIVATION_FAILED' });
+    expect(await f.store.head()).toBe(before);
+    expect(await lifecycle()).toEqual([
+      'alpha:start',
+      'alpha:stop',
+      'broken:start',
+      'broken:stop',
+      'alpha:start',
+    ]);
+    expect(f.host.pluginGenerations()).toMatchObject([{ id: 'mode-alpha', status: 'active' }]);
+    expect(await f.send({ type: 'session.query', sessionId: target.sessionId })).toMatchObject({
+      modeRef: 'alpha@1',
+    });
+    const { runId } = await submitModeTurn(f, target, 'After rollback');
+    await f.waitFor(runId, 'completed');
+    const { config } = await f.store.environmentReader.load(runId);
+    expect(config).toMatchObject({ modeRef: 'alpha@1', limits: { maxSteps: 14 } });
+    expect(config.toolSnapshot?.definitions.map(({ name }) => name)).toContain('alpha_lookup');
+    expect(f.fixture.requests[0]?.body.instructions).toContain('PLUGIN_ALPHA');
+  } finally {
+    await f.close();
+  }
+}, 20000);
+
+it('keeps another session on its original Mode while it is running', async () => {
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const f = await createModeHarness(
+    async (_, index) => {
+      if (index === 0) await wait;
+      return { response: nativeResponse() };
+    },
+    { mode: 'alpha@1' },
+  );
+  try {
+    const lifecycle = await configureLiveModes(f);
+    await f.start();
+    const first = await f.createWorkspaceAndSession();
+    const { sessionId } = (await f.send({
+      type: 'session.create',
+      workspaceId: first.workspaceId,
+      title: 'Other',
+    })) as { sessionId: SessionId };
+    const { runId: active } = await submitModeTurn(f, first, 'Keep running');
+    await expect.poll(() => f.fixture.requests.length).toBe(1);
+    await f.send({ type: 'session.mode.select', sessionId, modeRef: 'beta' });
+    const { runId } = await submitModeTurn(f, { workspaceId: first.workspaceId, sessionId }, 'Run on Beta');
+    await f.waitFor(runId, 'completed');
+    expect(f.fixture.requests[0]?.body.instructions).toContain('PLUGIN_ALPHA');
+    expect(f.fixture.requests[1]?.body.instructions).toContain('PLUGIN_BETA');
+    expect(await lifecycle()).toEqual(['alpha:start', 'beta:start']);
+    release();
+    await f.waitFor(active, 'completed');
+  } finally {
+    release();
+    await f.close();
+  }
+}, 20000);

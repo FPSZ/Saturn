@@ -73,6 +73,10 @@ export class PluginLifecycle {
     ].sort((a, b) => a.id.localeCompare(b.id));
   }
 
+  activePlugins() {
+    return [...this.active.values()].map(({ plugin }) => plugin);
+  }
+
   withAdmission<T>(work: () => Promise<T>) {
     return this.enqueue(work);
   }

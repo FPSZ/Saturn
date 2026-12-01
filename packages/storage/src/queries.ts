@@ -834,6 +834,7 @@ function extractFirstMessageText(payloadJson: string): string | undefined {
 
 export function readSessionList(
   db: Database,
+  state: ProjectionState,
   generation: number,
   command: Extract<HostCommand, { type: 'session.list' }>,
 ): readonly SessionListItem[] {
@@ -891,18 +892,16 @@ export function readSessionList(
     const latestRun = latestRunStmt.get(generation, id) as { run_id?: string; status?: string } | undefined;
     const latestRunId = typeof latestRun?.run_id === 'string' ? latestRun.run_id : undefined;
     const latestRunStatus = typeof latestRun?.status === 'string' ? latestRun.status : undefined;
-    const runMode = latestRunId
-      ? (runModeStmt.get(generation, latestRunId) as { mode_ref?: string } | undefined)
-      : undefined;
-    const bindMode = !runMode?.mode_ref
-      ? (bindingModeStmt.get(generation, id) as { mode_ref?: string } | undefined)
-      : undefined;
-    const modeRef =
-      typeof runMode?.mode_ref === 'string' && runMode.mode_ref
-        ? runMode.mode_ref
-        : typeof bindMode?.mode_ref === 'string' && bindMode.mode_ref
-          ? bindMode.mode_ref
-          : undefined;
+    const selectedModeRef = state.sessions[id]?.modeRef;
+    const runMode =
+      !selectedModeRef && latestRunId
+        ? (runModeStmt.get(generation, latestRunId) as { mode_ref?: string } | undefined)
+        : undefined;
+    const bindMode =
+      !selectedModeRef && !runMode?.mode_ref
+        ? (bindingModeStmt.get(generation, id) as { mode_ref?: string } | undefined)
+        : undefined;
+    const modeRef = selectedModeRef ?? runMode?.mode_ref ?? bindMode?.mode_ref;
     const firstUserRow = firstUserStmt.get(generation, id) as { payload_json?: string } | undefined;
     const firstUserMessage =
       typeof firstUserRow?.payload_json === 'string'

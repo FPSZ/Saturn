@@ -1,0 +1,323 @@
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  canonicalJson,
+  isTerminalRunStatus,
+  reportDiagnostic,
+  resolveModeSelector,
+  RuntimeError,
+} from '@saturn-universe/core';
+import type {
+  EventId,
+  HostCommand,
+  HostProtocolRequest,
+  JsonValue,
+  LoggerPort,
+  ModeDefinition,
+  RunId,
+  SessionId,
+} from '@saturn-universe/core';
+import type { HostCommandResults, HostStatusFields } from '@saturn-universe/protocol';
+import type { SqliteStore } from '@saturn-universe/storage';
+import type { ProcessManager } from '@saturn-universe/tools';
+import type { PluginLifecycle } from './cordis/plugin-lifecycle.js';
+import type { LoadedHostPlugin } from './cordis/plugin-loader.js';
+
+type PluginStatus = ReturnType<PluginLifecycle['status']>;
+interface ModeRuntime {
+  readonly status: Omit<HostStatusFields, 'epoch' | 'cursor'> & {
+    readonly configuredProfiles: number;
+    readonly plugins: PluginStatus;
+    readonly driverFailures: readonly { runId: string; code: string; diagnosticId: string }[];
+  };
+  handle(request: HostProtocolRequest, signal?: AbortSignal): Promise<JsonValue>;
+  recoverRuns(runIds: readonly RunId[]): Promise<void>;
+  activePlugins(): readonly LoadedHostPlugin[];
+  reloadPlugins(): Promise<PluginStatus>;
+  reloadPlugin(id: string): Promise<PluginStatus>;
+  deactivatePlugin(id: string): Promise<PluginStatus>;
+  pluginGenerations(): PluginStatus;
+  drainPlugins(): Promise<PluginStatus>;
+  close(): Promise<void>;
+}
+type ModeSelection = HostCommandResults['session.mode.select'];
+type Mount = {
+  runtime: ModeRuntime;
+  sessions: Set<SessionId>;
+};
+
+export async function createSessionModeRuntime({
+  store,
+  activeMode,
+  availableModes,
+  processManager,
+  logger,
+  mount,
+}: {
+  store: SqliteStore;
+  activeMode: ModeDefinition;
+  availableModes: readonly ModeDefinition[];
+  processManager: ProcessManager;
+  logger: LoggerPort;
+  mount: (modeRef: string, plugins?: readonly LoadedHostPlugin[]) => Promise<ModeRuntime>;
+}) {
+  const defaultRef = activeMode.ref;
+  const mounts = new Map<string, Mount>();
+  let queue = Promise.resolve();
+  let closing = false;
+  let closeTask: Promise<void> | undefined;
+
+  function resolve(selector: string) {
+    const mode = resolveModeSelector(selector, availableModes);
+    if (!mode) throw new RuntimeError('INVALID_CONFIG', `Unknown mode: ${selector}`);
+    return mode;
+  }
+
+  async function open(modeRef: string, plugins?: readonly LoadedHostPlugin[]) {
+    const existing = mounts.get(modeRef);
+    if (existing) return existing;
+    const opened = { runtime: await mount(modeRef, plugins), sessions: new Set<SessionId>() };
+    mounts.set(modeRef, opened);
+    return opened;
+  }
+
+  async function retire(modeRef: string, mounted: Mount) {
+    mounts.delete(modeRef);
+    await mounted.runtime.close();
+  }
+
+  const initial = await open(defaultRef);
+  const initialStatus = initial.runtime.status;
+
+  function serialize<T>(work: () => Promise<T>): Promise<T> {
+    if (closing) return Promise.reject(new RuntimeError('HOST_CLOSING', 'Host is shutting down'));
+    const pending = queue.then(work);
+    queue = pending.then(
+      () => undefined,
+      () => undefined,
+    );
+    return pending;
+  }
+
+  function currentRuntime(): ModeRuntime {
+    const runtime = (mounts.get(defaultRef) ?? mounts.values().next().value)?.runtime;
+    if (!runtime) throw new RuntimeError('MODE_UNAVAILABLE', 'No Mode is mounted');
+    return runtime;
+  }
+
+  async function restore(modeRef: string, plugins: readonly LoadedHostPlugin[]) {
+    try {
+      return await open(modeRef, plugins);
+    } catch (error) {
+      reportDiagnostic(logger, error, randomUUID(), 'MODE_ROLLBACK_FAILED', { modeRef });
+      throw new RuntimeError('MODE_ROLLBACK_FAILED', 'Could not restore Mode ' + modeRef);
+    }
+  }
+
+  async function useMount(ref: string, sessionId: SessionId) {
+    const unusedDefault = mounts.get(defaultRef);
+    if (ref !== defaultRef && !mounts.has(ref) && unusedDefault?.sessions.size === 0) {
+      // Cold recovery may start with a default scope that has no session users yet.
+      const plugins = unusedDefault.runtime.activePlugins();
+      try {
+        await retire(defaultRef, unusedDefault);
+        await open(ref);
+      } catch (error) {
+        await restore(defaultRef, plugins);
+        throw error;
+      }
+    }
+    const mounted = await open(ref);
+    mounted.sessions.add(sessionId);
+    return mounted.runtime;
+  }
+
+  async function sessionRuntime(sessionId: SessionId) {
+    const { session } = await store.sessionModeState(sessionId);
+    return useMount(session.modeRef ?? defaultRef, sessionId);
+  }
+
+  async function runRuntime(runId: RunId, resume = false) {
+    const { route, config } = await store.environmentReader.load(runId);
+    const canonical = config.modeRef && resolveModeSelector(config.modeRef, availableModes)?.ref;
+    if (isTerminalRunStatus((await store.stateReader.run(runId)).status)) {
+      return resume
+        ? sessionRuntime(route.sessionId)
+        : (mounts.get(canonical || defaultRef)?.runtime ?? currentRuntime());
+    }
+    // Pre-Mode logs used a legacy non-versioned name. A removed versioned Mode cannot
+    // safely execute its Run's frozen tools or sandbox settings on a different mount.
+    const ref = canonical || (config.modeRef?.includes('@') ? config.modeRef : defaultRef);
+    return useMount(ref, route.sessionId);
+  }
+
+  async function select(
+    commandId: HostProtocolRequest['commandId'],
+    command: Extract<HostCommand, { type: 'session.mode.select' }>,
+  ): Promise<ModeSelection> {
+    const { sessionId } = command;
+    const commandHash = createHash('sha256').update(canonicalJson(command)).digest('hex');
+    const previous = await store.receipt(commandId, commandHash);
+    if (previous) {
+      const selection = previous.events.find((event) => event.type === 'session.mode.selected');
+      if (!selection)
+        throw new RuntimeError('IDEMPOTENCY_CONFLICT', 'Command ID belongs to a different command');
+      const { ref, displayName, description } = resolve(selection.payload.modeRef);
+      return { sessionId, mode: { ref, displayName, description }, cursor: previous.lastPosition };
+    }
+
+    const { session, busy, lastSeq } = await store.sessionModeState(sessionId);
+    if (session.status !== 'open') throw new RuntimeError('INVALID_TRANSITION', 'Session is archived');
+    if (busy) throw new RuntimeError('SESSION_BUSY', 'A Run is active in the session');
+    const { ref, displayName, description } = resolve(command.modeRef);
+    const previousRef = session.modeRef ?? defaultRef;
+    const priorMount = mounts.get(previousRef);
+    const targetWasMounted = mounts.has(ref);
+    const shouldRetire =
+      priorMount &&
+      previousRef !== ref &&
+      priorMount.sessions.size === Number(priorMount.sessions.has(sessionId));
+
+    const priorPlugins = shouldRetire ? priorMount.runtime.activePlugins() : undefined;
+    let target: Mount | undefined;
+    try {
+      // Retire the last user's scope before activating the next one, including plugins that
+      // bind the same host resource. Other sessions keep an independent reference to their Mode.
+      if (shouldRetire) await retire(previousRef, priorMount);
+      target = await open(ref);
+      const receipt = await store.commit({
+        commandId,
+        commandHash,
+        correlationId: commandId,
+        actor: { kind: 'user', id: 'local' },
+        expected: [{ stream: { kind: 'session', id: sessionId }, lastSeq }],
+        events: [
+          {
+            id: randomUUID() as EventId,
+            type: 'session.mode.selected',
+            eventVersion: 1,
+            scope: { kind: 'session', workspaceId: session.workspaceId, sessionId },
+            occurredAt: new Date().toISOString(),
+            causationId: null,
+            payload: { modeRef: ref },
+          },
+        ],
+        hostEpoch: store.epoch,
+      });
+      priorMount?.sessions.delete(sessionId);
+      target.sessions.add(sessionId);
+      return { sessionId, mode: { ref, displayName, description }, cursor: receipt.lastPosition };
+    } catch (error) {
+      if (target && !targetWasMounted) {
+        mounts.delete(ref);
+        await target.runtime.close().catch((cleanupError) => {
+          reportDiagnostic(logger, cleanupError, randomUUID(), 'MODE_CLEANUP_FAILED', { modeRef: ref });
+        });
+      }
+      if (priorPlugins) {
+        const restored = await restore(previousRef, priorPlugins);
+        if (priorMount?.sessions.has(sessionId)) restored.sessions.add(sessionId);
+      }
+      if (error instanceof RuntimeError) throw error;
+      reportDiagnostic(logger, error, randomUUID(), 'MODE_ACTIVATION_FAILED', { modeRef: ref });
+      throw new RuntimeError('MODE_ACTIVATION_FAILED', `Could not activate Mode ${ref}`);
+    }
+  }
+
+  function handle(request: HostProtocolRequest, signal?: AbortSignal) {
+    const { command, commandId } = request;
+    switch (command.type) {
+      case 'session.mode.select':
+        return serialize(() => select(commandId, command));
+      case 'run.submit':
+        return serialize(async () => {
+          const runtime = await sessionRuntime(command.input.sessionId);
+          return runtime.handle(request, signal);
+        });
+      case 'run.resume':
+      case 'run.steer':
+      case 'run.cancel':
+      case 'surface.compact':
+        return serialize(async () => {
+          const runtime = await runRuntime(command.runId, command.type === 'run.resume');
+          return runtime.handle(request, signal);
+        });
+      case 'tool.approval.resolve':
+      case 'tool.reconcile':
+        return serialize(async () => {
+          const call = await store.toolReader.read(
+            command.type === 'tool.reconcile' ? command.toolCallId : command.decision.toolCallId,
+          );
+          const runtime = await runRuntime(call.runId);
+          return runtime.handle(request, signal);
+        });
+      case 'session.btw':
+        return serialize(async () => {
+          signal?.throwIfAborted();
+          return { pending: (await sessionRuntime(command.sessionId)).handle(request, signal) };
+        }).then(({ pending }) => pending);
+      case 'run.progress':
+        return serialize(async () => (await runRuntime(command.runId)).handle(request, signal));
+      case 'session.create':
+      case 'workspace.create':
+        return serialize(() => currentRuntime().handle(request, signal));
+      default:
+        return queue.then(() => {
+          if (closing) throw new RuntimeError('HOST_CLOSING', 'Host is shutting down');
+          signal?.throwIfAborted();
+          return currentRuntime().handle(request, signal);
+        });
+    }
+  }
+
+  return {
+    get status(): ModeRuntime['status'] {
+      const defaultStatus = mounts.get(defaultRef)?.runtime.status;
+      const driverFailures = [...mounts.values()].flatMap(({ runtime }) => runtime.status.driverFailures);
+      if (defaultStatus) return { ...defaultStatus, driverFailures };
+      const { sandbox: _sandbox, boardUrl: _board, ...status } = initialStatus;
+      return { ...status, plugins: [], driverFailures };
+    },
+    recover: () =>
+      serialize(async () => {
+        const processes = await processManager.recover();
+        for (const runId of new Set(processes.map(({ scope }) => scope.runId))) {
+          try {
+            if (!isTerminalRunStatus((await store.stateReader.run(runId as RunId)).status)) continue;
+          } catch (error) {
+            if (!(error instanceof RuntimeError) || error.code !== 'NOT_FOUND') throw error;
+            logger.info(
+              { code: 'ORPHAN_PROCESS_RUN', runId },
+              'Cleaning up a process scope absent from the database',
+            );
+          }
+          await processManager.stopRun(runId);
+        }
+        for (const runId of await store.recoverableRuns()) {
+          const runtime = await runRuntime(runId);
+          await runtime.recoverRuns([runId]);
+        }
+      }),
+    handle,
+    reloadPlugins: () => serialize(async () => (await open(defaultRef)).runtime.reloadPlugins()),
+    reloadPlugin: (id: string) => serialize(async () => (await open(defaultRef)).runtime.reloadPlugin(id)),
+    deactivatePlugin: (id: string) =>
+      serialize(async () => (await open(defaultRef)).runtime.deactivatePlugin(id)),
+    pluginGenerations: () => mounts.get(defaultRef)?.runtime.pluginGenerations() ?? [],
+    drainPlugins: () => serialize(async () => (await open(defaultRef)).runtime.drainPlugins()),
+    close() {
+      closing = true;
+      return (closeTask ??= (async () => {
+        await queue;
+        try {
+          const results = await Promise.allSettled(
+            [...mounts.values()].map(({ runtime }) => runtime.close()),
+          );
+          const failed = results.find((result) => result.status === 'rejected');
+          if (failed) throw failed.reason;
+        } finally {
+          await processManager.close();
+        }
+      })());
+    },
+  };
+}

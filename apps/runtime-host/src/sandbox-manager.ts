@@ -52,6 +52,7 @@ export interface SandboxMetaRecord {
   readonly version: 1;
   readonly workspaceRoot: string;
   readonly workspaceHash: string;
+  readonly modeRef?: string;
   readonly sessionId?: string;
   readonly runId: string;
   readonly role: 'main' | 'worker' | 'target';
@@ -94,6 +95,7 @@ export interface SandboxManagerOptions {
   readonly allowUnsafeFallback?: boolean;
   readonly runner?: ContainerRunner;
   readonly checkKvmAvailable?: () => boolean;
+  readonly cleanupOrphans?: (cleanup: () => Promise<void>) => Promise<void>;
 }
 
 export interface SandboxTargetStartInput {
@@ -816,6 +818,10 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       for (const metaPath of metas) {
         try {
           const parsed = JSON.parse(await readFile(metaPath, 'utf8')) as Partial<SandboxMetaRecord>;
+          if (parsed.modeRef ? parsed.modeRef !== mode.ref : !parsed.expiresAt) {
+            anyRunning = true;
+            break;
+          }
           hasMeta = true;
           if (
             parsed.status === 'running' ||
@@ -974,6 +980,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           version: 1,
           workspaceRoot: root,
           workspaceHash,
+          modeRef: mode.ref,
           ...(effectiveSessionId !== undefined ? { sessionId: effectiveSessionId } : {}),
           runId: params.runId,
           role: params.role,
@@ -1369,18 +1376,18 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       }
       signal?.throwIfAborted();
 
-      const orphans = await runner
-        .listManagedContainers({ 'saturn.managed': 'true', 'saturn.workspace': workspaceHash })
-        .catch(() => []);
-      for (const orphan of orphans) {
-        await runner.removeContainer(orphan.id).catch(() => {});
-      }
-      const orphanNetworks = await runner
-        .listManagedNetworks?.({ 'saturn.managed': 'true', 'saturn.workspace': workspaceHash })
-        .catch(() => []);
-      for (const orphanNet of orphanNetworks ?? []) {
-        await runner.removeNetwork?.(orphanNet.name).catch(() => {});
-      }
+      const cleanup = async () => {
+        const labels = { 'saturn.managed': 'true', 'saturn.workspace': workspaceHash };
+        const orphans = await runner.listManagedContainers(labels).catch(() => []);
+        for (const orphan of orphans) {
+          await runner.removeContainer(orphan.id).catch(() => {});
+        }
+        const orphanNetworks = await runner.listManagedNetworks?.(labels).catch(() => []);
+        for (const orphanNet of orphanNetworks ?? []) {
+          await runner.removeNetwork?.(orphanNet.name).catch(() => {});
+        }
+      };
+      await (options.cleanupOrphans ? options.cleanupOrphans(cleanup) : cleanup());
       signal?.throwIfAborted();
 
       if (!resolvedImage || !(await runner.hasImage(resolvedImage))) {
@@ -1750,6 +1757,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           version: 1,
           workspaceRoot: root,
           workspaceHash,
+          modeRef: mode.ref,
           runId: input.runId,
           role: 'target',
           memberId: `target:${targetName}`,

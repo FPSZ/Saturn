@@ -1328,7 +1328,7 @@ it('keeps usage telemetry with its own member across navigation and partial prog
   expect(footers[3]).toBe(footers[2]);
 });
 
-it('starts Host with requested modeRef and restarts Host via /mode while refreshing TUI telemetry', async () => {
+it('starts Host with the requested default and switches an existing session live via /mode', async () => {
   const defaultMode = {
     ref: 'default@1',
     displayName: '通用开发模式',
@@ -1351,15 +1351,10 @@ it('starts Host with requested modeRef and restarts Host via /mode while refresh
     }),
     stop: vi.fn(),
   });
-  mocks.restartHost.mockResolvedValueOnce({
-    owned: true,
-    status: hostStatusFixture({
-      epoch: 2,
-      workspaceTools: true,
-      activeMode: securityMode,
-      availableModes,
-    }),
-    stop: vi.fn(),
+  mocks.send.mockImplementation(async (_workdir, command) => {
+    if (command.type === 'session.mode.select')
+      return { sessionId: 'sess-preserved', mode: securityMode, cursor: '1' };
+    return undefined;
   });
 
   const { mkdtemp, rm } = await import('node:fs/promises');
@@ -1378,8 +1373,11 @@ it('starts Host with requested modeRef and restarts Host via /mode while refresh
     await startRepl({ workdir: process.cwd(), modeRef: 'default' });
 
     expect(mocks.ensureHost).toHaveBeenCalledWith(process.cwd(), { mode: 'default' });
-    expect(mocks.restartHost).toHaveBeenCalledWith(process.cwd(), expect.objectContaining({ owned: true }), {
-      mode: 'security@1',
+    expect(mocks.restartHost).not.toHaveBeenCalled();
+    expect(mocks.send).toHaveBeenCalledWith(process.cwd(), {
+      type: 'session.mode.select',
+      sessionId: 'sess-preserved',
+      modeRef: 'security',
     });
     expect(model.activeMode).toEqual(securityMode);
     expect(model.modeRef).toBe('security@1');

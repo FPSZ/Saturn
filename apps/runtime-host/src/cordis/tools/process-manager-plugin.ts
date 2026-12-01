@@ -30,17 +30,21 @@ function processGuidance(visible: ReadonlySet<string>): string {
   ].join('\n');
 }
 
-export function createProcessManagerPlugin(root: string, options: Omit<ProcessManagerOptions, 'directory'>) {
+export function createProcessManagerPlugin(
+  root: string,
+  options: Omit<ProcessManagerOptions, 'directory'>,
+  shared?: ProcessManager,
+) {
   return {
     name: 'process-manager',
     apply(ctx: Context) {
-      const manager = createProcessManager({
-        ...options,
-        directory: path.join(root, '.saturn', 'processes'),
-      });
-      ctx.effect(() => async () => {
-        await manager.close();
-      });
+      const manager =
+        shared ??
+        createProcessManager({
+          ...options,
+          directory: path.join(root, '.saturn', 'processes'),
+        });
+      if (!shared) ctx.effect(() => () => manager.close());
       ctx.provide('saturnProcessManager', manager);
       registerToolGuidance(ctx, 'process-tool-guidance', -20, processGuidance);
     },

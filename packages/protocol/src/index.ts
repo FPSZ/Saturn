@@ -32,7 +32,12 @@ export type { RunQueryResult } from './run-query-result.js';
 export { parseHostStatusResult } from './host-status.js';
 export { validHostCommandResult, type HostCommandResults } from './host-results.js';
 export type { TeamInboxResult, TeamQueryResult } from './team-results.js';
-export type { HostMcpServerSummary, HostProfileSummary, HostStatusSnapshot } from './host-status.js';
+export type {
+  HostMcpServerSummary,
+  HostProfileSummary,
+  HostStatusFields,
+  HostStatusSnapshot,
+} from './host-status.js';
 export type { ModelDisplay } from './wire-shapes.js';
 export * from './endpoint.js';
 export type {
@@ -281,6 +286,11 @@ const commandSchema = z.discriminatedUnion('type', [
   }),
   z.strictObject({ type: z.literal('workspace.query') }),
   z.strictObject({ type: z.literal('session.query'), sessionId: brandedId<'session'>() }),
+  z.strictObject({
+    type: z.literal('session.mode.select'),
+    sessionId: brandedId<'session'>(),
+    modeRef: z.string().trim().min(1).max(129),
+  }),
   z.strictObject({
     type: z.literal('session.btw'),
     sessionId: brandedId<'session'>(),

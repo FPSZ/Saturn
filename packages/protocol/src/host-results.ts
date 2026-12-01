@@ -19,7 +19,7 @@ import type {
 import { z } from 'zod';
 import { validContextQueryResult, validSurfaceQueryResult } from './diagnostic-results.js';
 import type { ContextQueryResult, SurfaceQueryResult } from './diagnostic-results.js';
-import { parseHostStatusResult, type HostStatusSnapshot } from './host-status.js';
+import { modeSummary, parseHostStatusResult, type HostStatusSnapshot } from './host-status.js';
 import { parseRunProgressResult, validRunTimelineResult } from './run-event-results.js';
 import { validRunQueryResult, type RunQueryResult } from './run-query-result.js';
 import {
@@ -54,6 +54,7 @@ export interface HostCommandResults {
   readonly 'team.query': TeamQueryResult;
   readonly 'team.inbox': TeamInboxResult;
   readonly 'session.query': SessionSummary;
+  readonly 'session.mode.select': Readonly<z.output<typeof sessionModeSelection>>;
   readonly 'session.btw': Readonly<z.output<typeof sideQuestion>>;
   readonly 'session.usage': SessionUsageResult;
   readonly 'session.history': SessionHistoryPage;
@@ -77,6 +78,7 @@ const workspaceList = z.array(z.object({ id: workspaceId }));
 const cursor = eventPosition.optional();
 const workspaceCreation = z.object({ workspaceId, cursor });
 const sessionCreation = z.object({ sessionId: z.custom<Session['id']>(hasIdentifier), cursor });
+const sessionModeSelection = sessionCreation.extend({ mode: modeSummary, cursor: eventPosition });
 const runId = z.custom<RunId>(hasIdentifier);
 const runSubmission = z.object({ runId, turnId: z.custom<TurnId>(hasIdentifier), cursor });
 const runResume = z.object({ runId, cursor: eventPosition });
@@ -131,6 +133,10 @@ export function validHostCommandResult(command: HostCommand, result: unknown): b
       return validTeamInboxResult(command, result);
     case 'session.query':
       return parseSessionSummaryResult(result, command.sessionId) !== undefined;
+    case 'session.mode.select': {
+      const receipt = sessionModeSelection.safeParse(result);
+      return receipt.success && receipt.data.sessionId === command.sessionId;
+    }
     case 'session.btw':
       return sideQuestion.safeParse(result).success;
     case 'session.usage':

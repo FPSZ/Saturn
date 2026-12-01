@@ -1,4 +1,9 @@
-export { projectBatch, projectBatchWithChanges, createCoreProjections } from './project.js';
+export {
+  projectBatch,
+  projectBatchWithChanges,
+  createCoreProjections,
+  sessionHasActiveRun,
+} from './project.js';
 export type { ProjectionChanges } from './project.js';
 export { coreProjectionName, coreProjectionVersion, initialProjection } from './state.js';
 export type {

@@ -44,6 +44,7 @@ export interface Session {
   readonly title: string;
   readonly status: 'open' | 'archived';
   readonly createdAt: ISODateTime;
+  readonly modeRef?: string;
 }
 export type AgentSessionScope = 'run' | 'session' | 'project';
 export type AgentSessionOwner =
@@ -643,7 +644,11 @@ export interface StreamRef {
   readonly id: string;
 }
 export type WorkspaceEventType = 'workspace.created' | 'workspace.archived' | 'agent.created';
-export type SessionEventType = 'session.created' | 'session.archived' | 'session.agent.bound';
+export type SessionEventType =
+  | 'session.created'
+  | 'session.archived'
+  | 'session.agent.bound'
+  | 'session.mode.selected';
 export const terminalRunEventTypes = Object.freeze(
   terminalRunStatuses.map((status) => `run.${status}` as const) satisfies readonly EventType[],
 );
@@ -716,6 +721,7 @@ export interface EventDataMap {
   'session.created': { readonly session: Session };
   'session.agent.bound': { readonly binding: SessionAgentBinding };
   'session.archived': { readonly reason: string };
+  'session.mode.selected': { readonly modeRef: string };
   'agent_session.created': { readonly agentSession: AgentSession };
   'agent_session.archived': { readonly reason: 'run_ended' | 'session_archived' | 'explicit' };
   'run.created': {
@@ -2021,6 +2027,7 @@ export type HostSubmitInput = Omit<SubmitTask, 'commandId' | 'config' | 'planner
 };
 export type HostCommand =
   | Exclude<RuntimeCommand, { readonly type: 'run.submit' | 'tool.approval.resolve' }>
+  | { readonly type: 'session.mode.select'; readonly sessionId: SessionId; readonly modeRef: string }
   | {
       readonly type: 'run.steer';
       readonly runId: RunId;
