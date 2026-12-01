@@ -68,6 +68,16 @@ permission_mode = "default"       # "strict" | "default" | "full"
 # allowed_tools = ["read_file", "list_dir", "glob", "grep", "todo_write"]
 # denied_tools = ["write_file", "edit_file", "apply_patch"]
 
+[modes."code-audit@1".tools.roles.main]
+denied_tools = ["write_file", "shell", "audit_record_finding"]
+
+[modes."code-audit@1".tools.roles.worker]
+# allowed_tools = ["read_file", "audit_record_finding"]
+
+[modes."code-audit@1".reasoning]
+main_effort = "low"
+worker_effort = "medium"
+
 # Bind the Plugin inside this Mode. The Plugin is loaded only when this Mode is active.
 [modes."code-audit@1".plugins.audit_helper]
 enabled = true
@@ -104,6 +114,46 @@ disk_soft_limit_mb = 2048
 mode = "ttl"                      # "always" | "on_success" | "ttl"
 ttl_hours = 24
 ```
+
+### Role tool access and reasoning
+
+The Mode-wide and role-specific allowlists are intersected. An omitted allowlist places no further restriction, while an empty allowlist permits zero tools. Either denylist can remove a tool. Plugin tools still require their existing Mode grants and invocation policies. At admission, Saturn pins each agent's available tools. A worker dispatched with `modeRef` uses the target Mode's worker filter.
+
+Use `main_effort` and `worker_effort` to set the default reasoning effort per role. Supported values are `off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. An explicitly submitted effort takes precedence over the Mode role default, then Saturn uses the existing global Run and Profile defaults. `off` and `none` disable reasoning. Unsupported efforts follow the model's existing capability handling. A worker with a different `modeRef` uses the target Mode's worker default.
+
+### Runtime tuning
+
+```toml
+[modes."code-audit@1".limits]
+model_timeout_ms = 120000
+stream_idle_timeout_ms = 30000
+request_total_timeout_ms = 180000
+shell_timeout_ms = 60000
+max_parallel_tools = 4
+
+[modes."code-audit@1".retry]
+model_max_attempts_per_call = 3
+tool_max_attempts_per_call = 1
+base_delay_ms = 2000
+max_delay_ms = 5000
+
+[modes."code-audit@1".compaction]
+enabled = true
+threshold_ratio = 0.78
+max_headroom_tokens = 16000
+headroom_ratio = 0.12
+min_recent_steps = 4
+tail_window_ratio = 0.16
+preflight_window_ratio = 0.80
+max_halvings = 4
+min_prefix_chars = 256
+summary_timeout_ms = 30000
+```
+
+- The limits apply to individual model calls, stream idle time, total model request time, shell invocation time, and in-flight tool concurrency. Set positive integers within the Host hard limits. Each value resolves from the explicit Run setting, the Mode's `limits`, `[run_defaults]`, then the runtime default. Existing `model_idle_timeout_ms` and `model_total_timeout_ms` keys in `[run_defaults]` remain supported.
+- Retry settings merge per field from the explicit Run setting, the Mode's `retry`, then the Host defaults. Set positive integers and keep `base_delay_ms` at or below `max_delay_ms`. Tool retries still follow the executor's existing rules for retryable operations.
+- Compaction settings control automatic compaction, context pressure, recent-history protection, summary preflight sizing, and the summary call timeout. Ratios are between zero and one. `threshold_ratio` and `preflight_window_ratio` must be greater than zero. The summary timeout is a positive integer in milliseconds and uses the runtime's existing clamp against the model timeout. Explicit Run settings override Mode fields. Unspecified fields use the runtime defaults. Manual compaction remains available when automatic compaction is disabled.
+- These values are frozen in the Run and agent configurations. A cross-Mode worker applies explicit Run tuning to the target Mode's settings.
 
 ### Team orchestration
 
@@ -235,7 +285,8 @@ The built-in `ctf@1` Mode (`apps/runtime-host/src/modes.ts` + `plugins/saturn-pl
 Modes can combine three complementary Skill mechanisms:
 
 1. **Native Agent Skills Auto-Discovery (`apps/cli/src/skill-cli.ts`, `packages/protocol/src/skills.ts`)**:
-   - Automatically discovers `<skill-name>/SKILL.md` in `~/.saturn/skills/`, `~/.agents/skills/`, `<workspace>/.saturn/skills/`, and `<workspace>/.agents/skills/`.
+   - The Host discovers `<skill-name>/SKILL.md` in workspace `.saturn/skills/` and `.agents/skills/`, then user `$SATURN_HOME/skills/` and `~/.agents/skills/`. It then searches the active Mode package's `skills/` directory beside `mode.toml`, followed by explicit `[skills]` entries. The first matching name wins. Legacy user skill directories under `$SATURN_HOME/modes/` without a manifest keep their position with user skills.
+   - Bundled skills appear in the active Mode's skill index and can be opened with `skill(action="load", skill="<name>")`.
    - Install or inspect skills via:
      ```bash
      saturn skill list
@@ -258,7 +309,7 @@ Modes can combine three complementary Skill mechanisms:
 
 ### Local Registration & Launch
 
-1. Save `[modes."code-audit@1"]` to `$SATURN_HOME/modes/code-audit/mode.toml` with its `plugin/` directory. Put bundled Agent Skills under `skills/` in the same directory to discover them at user scope.
+1. Save `[modes."code-audit@1"]` to `$SATURN_HOME/modes/code-audit/mode.toml` with its `plugin/` directory. Put bundled Agent Skills under `skills/<skill-name>/SKILL.md` in the same directory so the Host discovers them when this Mode is active.
 2. Validate your configuration:
    ```bash
    saturn config check

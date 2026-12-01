@@ -17,6 +17,7 @@ import type { RawModeDefinition } from './context-extensions.js';
 import type { ProviderCatalog } from './provider-catalog.js';
 import { readConfiguredPluginGrant } from './plugin-tool-grants.js';
 import { readConfiguredRunBudget, type ModeBudgetLayers } from './run-budget.js';
+import { readModeCompaction, readModeRetry, resolveRetryPolicy } from './runtime-tuning.js';
 
 const CTF_READ_TOOLS = ['ctf_board_status', 'ctf_query_ledger'];
 const CTF_WRITE_TOOLS = [
@@ -491,6 +492,9 @@ function configureMode(ref: string, raw: RawModeDefinition, builtin?: Registered
       : undefined;
   const budget = { ...builtin?.budget, overrides: readConfiguredRunBudget(raw.limits) };
   const limits = { ...budget.defaults, ...budget.overrides };
+  const retry = raw.retry ? readModeRetry(raw.retry) : base?.retry;
+  if (retry) resolveRetryPolicy(retry);
+  const compaction = raw.compaction ? readModeCompaction(raw.compaction) : base?.compaction;
   const definition: ModeDefinition = {
     ref,
     displayName: raw.display_name ?? base?.displayName ?? ref,
@@ -510,6 +514,8 @@ function configureMode(ref: string, raw: RawModeDefinition, builtin?: Registered
     ...(sandbox ? { sandbox } : {}),
     ...(team ? { team } : {}),
     ...(Object.keys(limits).length ? { limits } : {}),
+    ...(retry ? { retry } : {}),
+    ...(compaction ? { compaction } : {}),
   };
   return { definition, budget, ...(toolGrantOverrides?.size ? { toolGrantOverrides } : {}) };
 }

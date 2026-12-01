@@ -482,7 +482,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
     previousWireRequest: ModelRequest | undefined,
   ): Promise<ModelRequest | AgentResult | undefined> {
     const last = attempts.at(-1);
-    const autoCompactOpts = resolveAutoCompactionOptions(d.autoCompaction);
+    const autoCompactOpts = resolveAutoCompactionOptions(config.compaction ?? d.autoCompaction);
     const maxOverflowCompactionRecoveries = 2;
     let request: ModelRequest;
     try {

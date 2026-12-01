@@ -12,6 +12,7 @@ import {
 } from './plugin-configuration.js';
 import { configuredPluginGrantFields, validConfiguredPluginGrant } from './plugin-tool-grants.js';
 import { configuredRunBudgetShape, unlimitedInt } from './run-budget.js';
+import { modeCompactionSchema, modeRetrySchema } from './runtime-tuning.js';
 
 const maxFileBytes = 64 * 1024;
 const maxSnapshotBytes = 256 * 1024;
@@ -193,6 +194,8 @@ export const modeDefinitionSchema = z
     sandbox: modeSandboxSchema.optional(),
     team: modeTeamSchema.optional(),
     limits: modeLimitsSchema.optional(),
+    retry: modeRetrySchema.optional(),
+    compaction: modeCompactionSchema.optional(),
     max_active_challenges: z.number().int().min(1).optional(),
     max_helpers_per_challenge: z.number().int().min(0).optional(),
     per_challenge_wall_time_ms: unlimitedInt().optional(),

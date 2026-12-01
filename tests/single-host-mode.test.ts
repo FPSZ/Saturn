@@ -12,7 +12,7 @@ import type {
   SessionId,
   WorkspaceId,
 } from '@saturn-universe/core';
-import { validHostCommandResult } from '@saturn-universe/protocol';
+import { decodeCommand, validHostCommandResult } from '@saturn-universe/protocol';
 import { openSqliteStore } from '@saturn-universe/storage';
 import type { ContainerRunner } from '@saturn-universe/tools';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -2747,6 +2747,248 @@ task = "Edit {{prompt}}"
   }
 });
 
+it('resolves Mode runtime tuning with partial Run overrides and rejects invalid settings', async () => {
+  const f = await createModeHarness(() => ({ response: nativeResponse() }), { mode: 'tuned' });
+  try {
+    const file = f.configFile!;
+    const toml =
+      (await readFile(file, 'utf8')) +
+      `
+[run_defaults]
+model_timeout_ms = 120000
+model_idle_timeout_ms = 8000
+model_total_timeout_ms = 160000
+shell_timeout_ms = 2400
+max_parallel_tools = 2
+[modes."tuned@1".limits]
+model_timeout_ms = 200000
+stream_idle_timeout_ms = 9000
+shell_timeout_ms = 3600
+max_parallel_tools = 6
+[modes."tuned@1".retry]
+model_max_attempts_per_call = 2
+tool_max_attempts_per_call = 4
+base_delay_ms = 10
+max_delay_ms = 50
+[modes."tuned@1".compaction]
+enabled = false
+threshold_ratio = 0.7
+max_headroom_tokens = 8000
+headroom_ratio = 0.08
+min_recent_steps = 3
+tail_window_ratio = 0.2
+preflight_window_ratio = 0.75
+max_halvings = 2
+min_prefix_chars = 144
+summary_timeout_ms = 12000
+`;
+    for (const [valid, invalid] of [
+      ['model_timeout_ms = 200000', `model_timeout_ms = ${hardLimits.modelTimeoutMs + 1}`],
+      ['stream_idle_timeout_ms = 9000', 'stream_idle_timeout_ms = 0'],
+      ['shell_timeout_ms = 3600', 'shell_timeout_ms = -1'],
+      ['max_parallel_tools = 6', `max_parallel_tools = ${hardLimits.maxParallelTools + 1}`],
+      ['tool_max_attempts_per_call = 4', 'tool_max_attempts_per_call = 1.5'],
+      ['base_delay_ms = 10', 'base_delay_ms = 51'],
+      ['threshold_ratio = 0.7', 'threshold_ratio = 1.1'],
+      ['summary_timeout_ms = 12000', 'summary_timeout_ms = 0'],
+    ])
+      expect(() => parseProviderToml(toml.replace(valid!, invalid!))).toThrow();
+    await writeFile(file, toml);
+    await f.start();
+    const target = await f.createWorkspaceAndSession();
+    const decode = (config: object) =>
+      decodeCommand(
+        JSON.stringify({
+          protocolVersion: 1,
+          requestId: randomUUID(),
+          commandId: randomUUID(),
+          command: {
+            type: 'run.submit',
+            input: { ...target, content: [{ type: 'text', text: 'Verify runtime tuning' }], config },
+          },
+        }),
+      );
+    const submit = async (config: object) => {
+      const { commandId, command } = decode(config);
+      const { runId } = (await f.send(command, commandId)) as { runId: RunId };
+      await f.waitFor(runId, 'completed');
+      return (await f.store.environmentReader.load(runId)).config;
+    };
+    const expectTuning = {
+      limits: {
+        modelTimeoutMs: 200000,
+        streamIdleTimeoutMs: 9000,
+        requestTotalTimeoutMs: 160000,
+        shellTimeoutMs: 3600,
+        maxParallelTools: 6,
+      },
+      retry: { modelMaxAttemptsPerCall: 2, toolMaxAttemptsPerCall: 4, baseDelayMs: 10, maxDelayMs: 50 },
+      compaction: {
+        enabled: false,
+        thresholdRatio: 0.7,
+        maxHeadroomTokens: 8000,
+        headroomRatio: 0.08,
+        minRecentSteps: 3,
+        tailWindowRatio: 0.2,
+        preflightWindowRatio: 0.75,
+        maxHalvings: 2,
+        minPrefixChars: 144,
+        summaryTimeoutMs: 12000,
+      },
+    };
+    expect(await submit({})).toMatchObject(expectTuning);
+    expect(
+      await submit({
+        limits: { requestTotalTimeoutMs: 133000, modelTimeoutMs: 150000, maxParallelTools: 8 },
+        retry: { modelMaxAttemptsPerCall: 5, maxDelayMs: 90 },
+        compaction: { enabled: true, summaryTimeoutMs: 16000 },
+      }),
+    ).toMatchObject({
+      limits: {
+        ...expectTuning.limits,
+        requestTotalTimeoutMs: 133000,
+        modelTimeoutMs: 150000,
+        maxParallelTools: 8,
+      },
+      retry: { ...expectTuning.retry, modelMaxAttemptsPerCall: 5, maxDelayMs: 90 },
+      compaction: { ...expectTuning.compaction, enabled: true, summaryTimeoutMs: 16000 },
+    });
+    expect(() => decode({ compaction: { tailWindowRatio: -0.1 } })).toThrow();
+    expect(() => decode({ retry: { toolMaxAttemptsPerCall: 0 } })).toThrow();
+    const before = await f.store.head();
+    for (const config of [
+      { retry: { baseDelayMs: 51 } },
+      { limits: { requestTotalTimeoutMs: hardLimits.requestTotalTimeoutMs + 1 } },
+    ]) {
+      const { command, commandId } = decode(config);
+      await expect(f.send(command, commandId)).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
+    }
+    expect(await f.store.head()).toBe(before);
+    await f.store.rebuild();
+  } finally {
+    await f.close();
+  }
+});
+
+it('uses the frozen Mode retry attempt cap for model failures', async () => {
+  let attempts = 0;
+  const f = await createModeHarness(
+    () => {
+      if (++attempts <= 2)
+        return { status: 503, response: { error: { message: 'Temporary fixture failure' } } };
+      return { response: nativeResponse() };
+    },
+    { mode: 'retry-test' },
+  );
+  try {
+    const file = f.configFile!;
+    await writeFile(
+      file,
+      (await readFile(file, 'utf8')) +
+        `
+[modes."retry-test@1".retry]
+model_max_attempts_per_call = 1
+base_delay_ms = 1
+max_delay_ms = 1
+`,
+    );
+    await f.start();
+    const target = await f.createWorkspaceAndSession();
+    const { runId } = await submitModeTurn(f, target, 'Mode retry cap');
+    await f.waitFor(runId, 'failed');
+    expect(attempts).toBe(1);
+    const overridden = (await f.send({
+      type: 'run.submit',
+      input: {
+        ...target,
+        content: [{ type: 'text', text: 'Explicit retry cap' }],
+        config: { retry: { modelMaxAttemptsPerCall: 2 } },
+      },
+    })) as { runId: RunId };
+    await f.waitFor(overridden.runId, 'completed');
+    expect(attempts).toBe(3);
+  } finally {
+    await f.close();
+  }
+});
+
+it('discovers skills from the active Mode package and loads them using the skill tool', async () => {
+  let loadNext = true;
+  const f = await createModeHarness(
+    () => {
+      if (!loadNext) return { response: nativeResponse() };
+      loadNext = false;
+      return {
+        response: nativeResponse([
+          callItem('skill', '{"action":"load","skill":"bundled-workflow"}', 'load-mode-skill'),
+        ]),
+      };
+    },
+    { mode: 'sample' },
+  );
+  try {
+    vi.stubEnv('HOME', f.home);
+    vi.stubEnv('USERPROFILE', f.home);
+    const sample = path.join(f.home, 'modes', 'sample-package');
+    const other = path.join(f.home, 'modes', 'other-package');
+    async function writeSkill(root: string, name: string, description: string, instructions: string) {
+      const dir = path.join(root, name);
+      await mkdir(dir, { recursive: true });
+      await writeFile(
+        path.join(dir, 'SKILL.md'),
+        `---\nname: ${name}\ndescription: ${description}\n---\n${instructions}`,
+      );
+    }
+    await writeSkill(
+      path.join(sample, 'skills'),
+      'bundled-workflow',
+      'Mode workflow',
+      'BUNDLED_INSTRUCTIONS',
+    );
+    await writeSkill(path.join(sample, 'skills'), 'shared-workflow', 'Mode copy', 'MODE_SHARED');
+    await writeSkill(path.join(f.home, 'skills'), 'shared-workflow', 'User copy', 'USER_SHARED');
+    await writeSkill(
+      path.join(f.root, '.saturn', 'skills'),
+      'shared-workflow',
+      'Workspace copy',
+      'PROJECT_SHARED',
+    );
+    await writeSkill(path.join(f.home, 'skills'), 'user-workflow', 'User workflow', 'USER_INSTRUCTIONS');
+    await writeSkill(path.join(other, 'skills'), 'other-workflow', 'Other Mode', 'OTHER_INSTRUCTIONS');
+    await writeFile(path.join(sample, 'mode.toml'), '[modes."sample@1"]\ndisplay_name = "Sample"');
+    await writeFile(path.join(other, 'mode.toml'), '[modes."other@1"]\ndisplay_name = "Other"');
+    await f.start();
+    const target = await f.createWorkspaceAndSession();
+    expect(f.host.status.discoveredSkills).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'bundled-workflow', scope: 'mode', source: 'mode:sample@1' }),
+        expect.objectContaining({ name: 'shared-workflow', scope: 'project', description: 'Workspace copy' }),
+        expect.objectContaining({ name: 'user-workflow', scope: 'user' }),
+      ]),
+    );
+    expect(f.host.status.discoveredSkills?.map(({ name }) => name)).not.toContain('other-workflow');
+    const { runId } = await submitModeTurn(f, target, 'Load the bundled workflow');
+    await f.waitFor(runId, 'completed');
+    const { tools } = await f.store.runDetails(runId);
+    expect(
+      tools.find(({ call }) => call.providerCallId === 'load-mode-skill')?.result?.outcome,
+    ).toMatchObject({
+      status: 'success',
+      content: [{ type: 'text', text: expect.stringContaining('BUNDLED_INSTRUCTIONS') }],
+    });
+    expect(JSON.stringify(f.fixture.requests[0]?.body)).toContain('bundled-workflow');
+    expect(JSON.stringify(f.fixture.requests[0]?.body)).not.toContain('BUNDLED_INSTRUCTIONS');
+    await f.send({ type: 'session.mode.select', sessionId: target.sessionId, modeRef: 'other' });
+    const switched = await submitModeTurn(f, target, 'Use the other Mode');
+    await f.waitFor(switched.runId, 'completed');
+    const lastRequest = JSON.stringify(f.fixture.requests.at(-1)?.body.instructions);
+    expect(lastRequest).toContain('other-workflow');
+    expect(lastRequest).not.toContain('bundled-workflow');
+  } finally {
+    await f.close();
+  }
+});
+
 it('freezes role tool permissions and reasoning for submitted teams and rejects hidden calls', async () => {
   const firstRequests = new Set<string>();
   const latestUserText = (body: Record<string, unknown>) =>
@@ -2911,6 +3153,10 @@ it('dispatches a worker to its selected Mode and preserves the parent and inheri
       .replace(
         'allowed_tools = ["list_dir","beta_lookup"]',
         'allowed_tools = ["list_dir","beta_lookup","glob"]',
+      )
+      .replace(
+        /(\[modes\."beta@1"\.limits\]\s+max_steps = 12)/,
+        '$1\nshell_timeout_ms = 2200\nmax_parallel_tools = 2',
       );
     await writeFile(
       configFile,
@@ -2923,14 +3169,29 @@ main_effort = "low"
 worker_effort = "high"
 [modes."beta@1".reasoning]
 worker_effort = "medium"
+[modes."alpha@1".retry]
+model_max_attempts_per_call = 5
+[modes."beta@1".retry]
+model_max_attempts_per_call = 2
+[modes."alpha@1".compaction]
+summary_timeout_ms = 14000
+[modes."beta@1".compaction]
+summary_timeout_ms = 12000
 `,
     );
     await f.start();
-    const { runId } = await submitModeTurn(
-      f,
-      await f.createWorkspaceAndSession(),
-      'Check separate worker Modes',
-    );
+    const { runId } = (await f.send({
+      type: 'run.submit',
+      input: {
+        ...(await f.createWorkspaceAndSession()),
+        content: [{ type: 'text', text: 'Check separate worker Modes' }],
+        config: {
+          limits: { maxParallelTools: 3 },
+          retry: { toolMaxAttemptsPerCall: 7 },
+          compaction: { enabled: false },
+        },
+      },
+    })) as { runId: RunId };
     await f.waitFor(runId, 'completed');
     const team = await f.store.stateReader.team!(runId);
     expect(team?.members.map(({ id }) => id)).toEqual(['main', 'beta', 'alpha']);
@@ -2938,7 +3199,9 @@ worker_effort = "medium"
       (await f.store.environmentReader.load(runId, team!.members[1]!.agentSessionId)).config,
     ).toMatchObject({
       modeRef: 'beta@1',
-      limits: { maxSteps: 12 },
+      limits: { maxSteps: 12, shellTimeoutMs: 2200, maxParallelTools: 3 },
+      retry: { modelMaxAttemptsPerCall: 2, toolMaxAttemptsPerCall: 7 },
+      compaction: { enabled: false, summaryTimeoutMs: 12000 },
       responses: { reasoning: { effort: 'medium' } },
       pluginBindings: {
         contextProviders: expect.arrayContaining([expect.objectContaining({ id: 'beta-context' })]),
@@ -2948,7 +3211,9 @@ worker_effort = "medium"
       (await f.store.environmentReader.load(runId, team!.members[2]!.agentSessionId)).config,
     ).toMatchObject({
       modeRef: 'alpha@1',
-      limits: { maxSteps: 14 },
+      limits: { maxSteps: 14, maxParallelTools: 3 },
+      retry: { modelMaxAttemptsPerCall: 5, toolMaxAttemptsPerCall: 7 },
+      compaction: { enabled: false, summaryTimeoutMs: 14000 },
       responses: { reasoning: { effort: 'high' } },
     });
     const { tools } = await f.store.runDetails(runId);
