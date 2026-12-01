@@ -2,6 +2,8 @@ const ANSI_ESCAPE = /\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07]*?(?:\x07|\x1b\\))/g;
 const graphemes = new Intl.Segmenter();
 const emojiPresentation = new RegExp('^\\p{RGI_Emoji}$', 'v');
 const printableAscii = /^[\x20-\x7e]*$/;
+// These terminal cells cannot form combining or emoji sequences.
+const simpleCells = /^[\x20-\x7e\u00b7\u2500-\u259f\u4e00-\u9fff]*$/;
 const SGR_RESET = '\x1b[0m';
 
 export function terminalColorEnabled(override?: boolean): boolean {
@@ -110,6 +112,11 @@ export function* displayGraphemes(text: string) {
 export function stringDisplayWidth(text: string): number {
   const visible = stripAnsi(text);
   if (printableAscii.test(visible)) return visible.length;
+  if (simpleCells.test(visible)) {
+    let width = visible.length;
+    for (let i = 0; i < visible.length; i++) if (visible.charCodeAt(i) >= 0x4e00) width++;
+    return width;
+  }
   let width = 0;
   for (const grapheme of displayGraphemes(visible)) width += grapheme.width;
   return width;
@@ -143,6 +150,7 @@ function* displayTokens(text: string) {
 
 export function truncateDisplay(text: string, maxWidth: number): string {
   if (maxWidth <= 0) return '';
+  if (printableAscii.test(text)) return text.slice(0, maxWidth);
   let width = 0;
   let end = 0;
   let hasAnsi = false;
@@ -211,14 +219,28 @@ export function* wrapDisplayRanges(text: string, maxWidth: number) {
     let start = paragraphStart;
     let end = paragraphStart;
     let lineWidth = 0;
-    for (const { end: tokenEnd, width } of displayTokens(paragraph)) {
-      if (lineWidth > 0 && width > 0 && lineWidth + width > limit) {
-        yield { start, end, soft: start !== paragraphStart };
-        start = end;
-        lineWidth = 0;
+    if (simpleCells.test(paragraph)) {
+      // Each code unit is one complete grapheme here. Only the CJK range occupies two cells.
+      for (let i = 0; i < paragraph.length; i++) {
+        const width = paragraph.charCodeAt(i) >= 0x4e00 ? 2 : 1;
+        if (lineWidth > 0 && lineWidth + width > limit) {
+          yield { start, end, soft: start !== paragraphStart };
+          start = end;
+          lineWidth = 0;
+        }
+        end++;
+        lineWidth += width;
       }
-      end = paragraphStart + tokenEnd;
-      lineWidth += width;
+    } else {
+      for (const { end: tokenEnd, width } of displayTokens(paragraph)) {
+        if (lineWidth > 0 && width > 0 && lineWidth + width > limit) {
+          yield { start, end, soft: start !== paragraphStart };
+          start = end;
+          lineWidth = 0;
+        }
+        end = paragraphStart + tokenEnd;
+        lineWidth += width;
+      }
     }
     yield { start, end, soft: start !== paragraphStart };
     paragraphStart = end + 1;

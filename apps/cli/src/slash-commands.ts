@@ -402,6 +402,7 @@ export interface ReplHooks {
   restartHost?(): Promise<HostStatusSnapshot>;
   promptMcpSecret?(label: string): Promise<string | null>;
   persistDefaults?(patch: UserConfigDefaultsPatch): Promise<SaveUserConfigResult>;
+  getLiveMemberSession?(sessionId: string): SessionSummary | undefined;
   onSessionChanged?(info: SessionSummary): void;
   checkSessionSwitch?(info: SessionSummary): void;
   getNavigationSignal?(): AbortSignal | undefined;
@@ -478,7 +479,9 @@ async function switchSession(
   signal: AbortSignal | undefined,
 ): Promise<void> {
   if (signal?.aborted) return;
-  const session = await sendHostCommand(state.workdir, { type: 'session.query', sessionId }, { signal });
+  const live = hooks.getLiveMemberSession?.(sessionId);
+  const session =
+    live ?? (await sendHostCommand(state.workdir, { type: 'session.query', sessionId }, { signal }));
   if (signal?.aborted) return;
   hooks.checkSessionSwitch?.(session);
   selectSession(state, hooks, sessionId, session);

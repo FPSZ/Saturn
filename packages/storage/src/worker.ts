@@ -34,7 +34,7 @@ import {
   sessionHasActiveRun,
   type ProjectionState,
 } from '@saturn-universe/projections';
-import { Sqlite, type Row, type Database } from './driver.js';
+import { Sqlite, type Row, type Database, type Statement } from './driver.js';
 import { initializeDatabaseSchema } from './database-schema.js';
 import { canonicalDigest } from './integrity.js';
 import {
@@ -378,14 +378,26 @@ async function open() {
   return { epoch, generation, startupTimings, ...integrity };
 }
 
+// The storage worker owns one connection. These statements use fixed SQL and
+// synchronous get/all/run calls, so they cannot overlap an active iterator.
+const journalStatements = new Map<string, Statement>();
+function journalStatement(sql: string): Statement {
+  let statement = journalStatements.get(sql);
+  if (!statement) {
+    statement = db.prepare(sql);
+    journalStatements.set(sql, statement);
+  }
+  return statement;
+}
+
 function commit(request: CommitRequest): CommitReceipt {
   let next = state;
   let nextCheckpoint = checkpoint;
   const result = db
     .transaction(() => {
-      const previous = db
-        .prepare('SELECT command_hash FROM command_receipts WHERE command_id=?')
-        .get(request.commandId);
+      const previous = journalStatement('SELECT command_hash FROM command_receipts WHERE command_id=?').get(
+        request.commandId,
+      );
       if (previous) {
         if (previous.command_hash !== request.commandHash)
           throw new RuntimeError('IDEMPOTENCY_CONFLICT', 'command ID already has another hash');
@@ -411,7 +423,7 @@ function commit(request: CommitRequest): CommitReceipt {
       let position = BigInt(head());
       const allocated = BigInt(
         String(
-          db.prepare("SELECT CAST(seq AS TEXT) value FROM sqlite_sequence WHERE name='events'").get()
+          journalStatement("SELECT CAST(seq AS TEXT) value FROM sqlite_sequence WHERE name='events'").get()
             ?.value ?? '0',
         ),
       );
@@ -477,10 +489,10 @@ function commit(request: CommitRequest): CommitReceipt {
         );
       }
       for (const item of expected)
-        db.prepare(
+        journalStatement(
           'INSERT INTO event_streams VALUES(?,?,?) ON CONFLICT(scope_kind,stream_id) DO UPDATE SET last_seq=excluded.last_seq',
         ).run(item.stream.kind, item.stream.id, seqs.get(streamKey(item.stream))!);
-      db.prepare('INSERT INTO command_receipts VALUES(?,?,?,?,?)').run(
+      journalStatement('INSERT INTO command_receipts VALUES(?,?,?,?,?)').run(
         request.commandId,
         request.commandHash,
         events.length,
@@ -502,7 +514,7 @@ function commit(request: CommitRequest): CommitReceipt {
 }
 function insertEvent(e: RuntimeEvent): void {
   const s = e.scope;
-  db.prepare(
+  journalStatement(
     `INSERT INTO events(position,event_id,envelope_version,event_type,event_version,workspace_id,scope_kind,session_id,run_id,agent_id,agent_session_id,stream_id,stream_seq,occurred_at,recorded_at,correlation_id,causation_id,command_id,command_hash,command_event_index,command_event_count,actor_json,payload_json) VALUES(${Array(23).fill('?').join(',')})`,
   ).run(
     BigInt(e.position),
@@ -572,8 +584,7 @@ function safeCount(value: bigint): number {
   return Number(value);
 }
 function readStreamHead(stream: StreamRef): number {
-  const row = db
-    .prepare('SELECT last_seq FROM event_streams WHERE scope_kind=? AND stream_id=?')
+  const row = journalStatement('SELECT last_seq FROM event_streams WHERE scope_kind=? AND stream_id=?')
     .safeIntegers()
     .get(stream.kind, stream.id);
   return row ? safeCount(row.last_seq as bigint) : 0;
@@ -583,16 +594,16 @@ function readStreamHeads(streams: readonly StreamRef[]) {
 }
 function nextStepOrdinal(turnId: TurnId): number {
   return Number(
-    db
-      .prepare('SELECT COALESCE(MAX(ordinal),0)+1 value FROM steps WHERE generation=? AND turn_id=?')
-      .get(generation, turnId)!.value,
+    journalStatement(
+      'SELECT COALESCE(MAX(ordinal),0)+1 value FROM steps WHERE generation=? AND turn_id=?',
+    ).get(generation, turnId)!.value,
   );
 }
 function readRunTails(runs: readonly JournalRunCursor[]): JournalAppendSnapshot['tails'] {
   if (!runs.length) return [];
-  const query = db
-    .prepare('SELECT * FROM events WHERE run_id=? AND position>? ORDER BY position')
-    .safeIntegers();
+  const query = journalStatement(
+    'SELECT * FROM events WHERE run_id=? AND position>? ORDER BY position',
+  ).safeIntegers();
   return runs.map(({ runId, after }) => ({
     runId,
     events: query.all(runId, BigInt(after ?? '0')).map(eventFromRow),
@@ -654,8 +665,7 @@ function scanBackupCoverage(database: Database, through: EventPosition) {
 }
 
 function receipt(commandId: string, deduplicated: boolean): CommitReceipt {
-  const events = db
-    .prepare('SELECT * FROM events WHERE command_id=? ORDER BY command_event_index')
+  const events = journalStatement('SELECT * FROM events WHERE command_id=? ORDER BY command_event_index')
     .safeIntegers()
     .all(commandId)
     .map(eventFromRow);

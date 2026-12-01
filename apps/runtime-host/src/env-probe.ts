@@ -48,38 +48,53 @@ async function isExecutableFile(candidate: string, platform: NodeJS.Platform): P
   }
 }
 
-export async function isCommandOnPath(
-  command: string,
-  env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
-): Promise<boolean> {
+function commandLookup(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, batch: boolean) {
   const rawPath = env.PATH ?? env.Path ?? '';
-  if (!rawPath) return false;
   const pathDirs = rawPath
     .split(path.delimiter)
     .map((dir) => dir.trim().replace(/^"(.*)"$/, '$1'))
     .filter(Boolean);
-  if (!pathDirs.length) return false;
 
   const suffixes =
     platform === 'win32'
-      ? path.extname(command)
-        ? ['']
-        : (env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD')
-            .split(';')
-            .map((ext) => ext.trim())
-            .filter(Boolean)
+      ? (env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD')
+          .split(';')
+          .map((ext) => ext.trim())
+          .filter(Boolean)
       : [''];
 
-  for (const dir of pathDirs) {
-    for (const suffix of suffixes) {
-      const candidate = path.join(dir, `${command}${suffix}`);
-      if (await isExecutableFile(candidate, platform)) {
-        return true;
+  const listings = new Map<string, Promise<Set<string> | undefined>>();
+  function namesIn(dir: string) {
+    let names = listings.get(dir);
+    if (!names) {
+      names = readdir(dir).then(
+        (entries) => new Set(entries.map((name) => name.toLowerCase())),
+        (error: NodeJS.ErrnoException) =>
+          error.code === 'ENOENT' || error.code === 'ENOTDIR' ? new Set<string>() : undefined,
+      );
+      listings.set(dir, names);
+    }
+    return names;
+  }
+  return async (command: string): Promise<boolean> => {
+    const filenames = (platform === 'win32' && path.extname(command) ? [''] : suffixes).map(
+      (ext) => command + ext,
+    );
+    for (const dir of pathDirs) {
+      // Enumerate each Windows PATH directory once per probe. If listing is denied,
+      // direct checks can still succeed for a known filename.
+      const names = batch && platform === 'win32' ? await namesIn(dir) : undefined;
+      for (const filename of filenames) {
+        if (names && !names.has(filename.toLowerCase())) continue;
+        if (await isExecutableFile(path.join(dir, filename), platform)) return true;
       }
     }
-  }
-  return false;
+    return false;
+  };
+}
+
+export function isCommandOnPath(command: string, env = process.env, platform = process.platform) {
+  return commandLookup(env, platform, false)(command);
 }
 
 export async function collectWorkspaceSnapshot(root: string): Promise<{
@@ -161,9 +176,10 @@ export async function collectWorkspaceSnapshot(root: string): Promise<{
 
 export async function probeHostEnvironment(root: string): Promise<HostEnvironmentInfo> {
   const allowlist = [...readonlyCommandAllowlist].sort((a, b) => a.localeCompare(b));
+  const lookup = commandLookup(process.env, process.platform, true);
   const [readonlyResults, runtimeResults, snapshot] = await Promise.all([
-    Promise.all(allowlist.map(async (cmd) => [cmd, await isCommandOnPath(cmd)] as const)),
-    Promise.all(commonRuntimes.map(async (cmd) => [cmd, await isCommandOnPath(cmd)] as const)),
+    Promise.all(allowlist.map(async (cmd) => [cmd, await lookup(cmd)] as const)),
+    Promise.all(commonRuntimes.map(async (cmd) => [cmd, await lookup(cmd)] as const)),
     collectWorkspaceSnapshot(root),
   ]);
 

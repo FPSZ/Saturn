@@ -311,6 +311,7 @@ export interface OrbitalTui {
   rekeyEntry(from: string, to: string): void;
   removeEntry(key: string): void;
   clearEntries(): void;
+  showHistoryPreview(entries: readonly OrbitalEntry[]): void;
   prependHistory(entries: readonly (OrbitalEntry & { readonly key: string })[]): void;
   onOlderHistory(fn: () => void): void;
   updateTelemetry(patch: OrbitalTelemetryPatch): void;
@@ -334,7 +335,8 @@ const SPINNER_FRAMES = ['◐', '◓', '◑', '◒'] as const;
 const THINKING_SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
 
 function fitCell(text: string, width: number): string {
-  return padEndDisplay(truncateDisplay(text, width), width);
+  const used = stringDisplayWidth(text);
+  return used <= width ? text + ' '.repeat(width - used) : padEndDisplay(truncateDisplay(text, width), width);
 }
 
 function renderDockMetadata(model: OrbitalViewModel, cols: number, p: Painter): string[] {
@@ -1736,7 +1738,7 @@ export function renderOrbitalFrame(
     }
   }
 
-  const allLines = [...bodyRows, ...dock.lines].map((line) => truncateDisplay(line, safeCols));
+  const allLines = [...bodyRows, ...dock.lines.map((line) => fitCell(line, safeCols))];
   const cursorRow = Math.max(0, Math.min(safeRows - 1, bodyHeight + dock.cursorInputRowOffset));
   const cursorCol = Math.max(0, Math.min(safeCols - 1, dock.cursorCol));
 
@@ -1777,6 +1779,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
 
   let telemetry: OrbitalTuiOptions['initialModel'] = { ...options.initialModel };
   const entries: (OrbitalEntry & { readonly key?: string })[] = [];
+  let historyPreview: readonly OrbitalEntry[] = [];
   let scrollOffset = 0;
   let scrollAnchor: FeedAnchor | undefined;
   let viewport: OrbitalFrame['viewport'] | undefined;
@@ -1847,10 +1850,12 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
 
   const buildViewModel = (): OrbitalViewModel => {
     const prompts = submissionQueue.filter(isPrompt);
+    const showPreview = historyPreview.length > 0 && entries.every((entry) => entry.kind === 'system');
     return {
       ...telemetry,
       spinnerFrame,
-      entries,
+      entries: showPreview ? [...historyPreview, ...entries] : entries,
+      ...(showPreview && !telemetry.statusHint ? { statusHint: '正在加载最新历史…' } : {}),
       scrollOffset,
       showDetails,
       focusArea,
@@ -1901,7 +1906,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       scrollOffset = viewport.offset;
       scrollAnchor = viewport.anchor;
     }
-    const body = frame.lines.map((line, i) => `\x1b[${i + 1};1H${fitCell(line, cols)}`).join('');
+    const body = frame.lines.map((line, i) => `\x1b[${i + 1};1H${line}`).join('');
     let overlay = '';
     if (
       selection &&
@@ -2314,6 +2319,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
   };
 
   function closeSideQuestion() {
+    if (!sideRequest && !sideQuestion) return;
     sideRequest?.abort();
     sideRequest = undefined;
     sideQuestion = undefined;
@@ -2943,7 +2949,19 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       entries[index] = { ...entries[index]!, key: to };
       queueRender();
     },
+    showHistoryPreview(preview) {
+      historyPreview = preview;
+      queueRender();
+    },
     prependHistory(history) {
+      if (historyPreview.length) {
+        historyPreview = [];
+        clearDragScroll();
+        selection = undefined;
+        scrollAnchor = undefined;
+        scrollOffset = 0;
+        queueRender();
+      }
       const existing = new Set(entries.map((entry) => entry.key));
       const older = history.filter((entry) => !existing.has(entry.key));
       if (!older.length) return;
@@ -2964,9 +2982,10 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
       clearDragScroll();
       selection = undefined;
       entries.length = 0;
+      historyPreview = [];
       scrollOffset = 0;
       scrollAnchor = undefined;
-      renderNow();
+      queueRender();
     },
 
     updateTelemetry(patch) {

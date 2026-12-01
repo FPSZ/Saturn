@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { collectWorkspaceSnapshot, isCommandOnPath, probeHostEnvironment } from './env-probe.js';
 
 it('collects workspace entries excluding ignored paths, expands 1-2 dirs, and reads git branch', async () => {
@@ -20,6 +20,26 @@ it('collects workspace entries excluding ignored paths, expands 1-2 dirs, and re
   expect(snapshot.gitBranch).toBe('feat/overhaul');
   expect(snapshot.workspaceEntries).toEqual(['README.md', 'src/', 'src/index.ts']);
 });
+
+it.skipIf(process.platform !== 'win32')(
+  'shares PATH listings within each probe and refreshes them on the next one',
+  async () => {
+    const bin = await mkdtemp(path.resolve('.tmp/env-probe-bin-'));
+    await mkdir(path.join(bin, 'node.EXE'));
+    await writeFile(path.join(bin, 'git.CmD'), '');
+    vi.stubEnv('PATH', [path.join(bin, 'missing'), bin, bin].join(path.delimiter));
+    vi.stubEnv('PATHEXT', '.EXE;.CMD');
+    try {
+      const before = await probeHostEnvironment(bin);
+      expect(before.availableRuntimes).toContain('git');
+      expect(before.availableRuntimes).not.toContain('node');
+      await writeFile(path.join(bin, 'node.cmd'), '');
+      expect((await probeHostEnvironment(bin)).availableRuntimes).toContain('node');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  },
+);
 
 it('probes node on PATH and populates HostEnvironmentInfo fields', async () => {
   const root = await mkdtemp(path.resolve('.tmp/env-probe-host-'));

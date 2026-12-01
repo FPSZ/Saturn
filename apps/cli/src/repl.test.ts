@@ -126,6 +126,7 @@ const leaveTui = vi.fn();
 const appendEntry = vi.fn();
 const setEntry = vi.fn();
 const prependHistory = vi.fn();
+const showHistoryPreview = vi.fn();
 const rekeyEntry = vi.fn();
 let stdinTty: PropertyDescriptor | undefined;
 let stdoutTty: PropertyDescriptor | undefined;
@@ -162,6 +163,7 @@ beforeEach(() => {
       rekeyEntry,
       removeEntry() {},
       clearEntries() {},
+      showHistoryPreview,
       onDetach() {},
       onImmediateSubmission() {},
       onSteer() {},
@@ -2414,3 +2416,282 @@ it('drops live worker thinking entries when switching to main or another worker 
     .filter(([entry, key]) => entry.kind === 'thinking' && key === 'thinking:req-worker-b');
   expect(finalThinkingOnMain).toEqual([]);
 });
+
+it('opens a live member before history, restores its preview, and discards superseded pages', async () => {
+  const commands = await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
+  mocks.slash.mockImplementation(commands.handleSlashCommand);
+  let releaseHistory!: () => void;
+  const delayed = new Promise<void>((resolve) => (releaseHistory = resolve));
+  let bSignal: AbortSignal | undefined;
+  let visits = 0;
+  const stableText = '历史内容'.repeat(800);
+  const pageCalls: { limit: number; through?: string; before?: string }[] = [];
+  mocks.send.mockImplementation(async (_root, command, options) => {
+    if (command.type === 'run.submit') return { runId: 'run-1' };
+    if (command.type === 'session.query')
+      return { id: command.sessionId, cursor: '90', latestRun: { id: 'run-1', status: 'running' } };
+    if (command.type !== 'session.history') return hostStatusFixture({});
+    if (command.agentSessionId === 'as-b') {
+      bSignal = options.signal;
+      await delayed;
+    }
+    if (command.agentSessionId === 'as-a') {
+      pageCalls.push(command);
+      if (!command.before) visits++;
+    }
+    return {
+      through: '90',
+      nextBefore: command.before ? undefined : '50',
+      messages: [
+        {
+          id: 'message-' + command.agentSessionId,
+          role: 'user',
+          runId: 'run-1',
+          position: '50',
+          text: command.agentSessionId + '-visit-' + visits,
+        },
+        {
+          id: 'stable-' + command.agentSessionId,
+          role: 'assistant',
+          runId: 'run-1',
+          position: '51',
+          text: stableText,
+        },
+        {
+          id: 'large-' + command.agentSessionId,
+          role: 'assistant',
+          runId: 'run-1',
+          position: '52',
+          text: stableText.repeat(3),
+        },
+      ],
+    };
+  });
+  let earlySummary: boolean | undefined;
+  let finalMember: string | undefined;
+  mocks.attach.mockImplementationOnce(async (_root, _opts, output) => {
+    output({
+      ok: true,
+      type: 'progress',
+      result: {
+        runId: 'run-1',
+        status: 'running',
+        cursor: '1',
+        hasMore: false,
+        events: [],
+        liveAgents: {
+          a: { memberId: 'a', agentSessionId: 'as-a', phase: 'thinking', reasoningSummary: 'Live A' },
+          b: { memberId: 'b', agentSessionId: 'as-b', phase: 'tool', currentTool: 'read_file' },
+        },
+      },
+    });
+    selectSatelliteHandler!('a');
+    await new Promise((resolve) => setImmediate(resolve));
+    olderHistoryHandler!();
+    await new Promise((resolve) => setImmediate(resolve));
+    selectSatelliteHandler!('b');
+    await new Promise((resolve) => setImmediate(resolve));
+    earlySummary = mocks.send.mock.calls.some(
+      ([, cmd]) => cmd.type === 'session.query' && cmd.sessionId === 'as-b',
+    );
+    selectSatelliteHandler!('a');
+    await new Promise((resolve) => setImmediate(resolve));
+    releaseHistory();
+    await new Promise((resolve) => setImmediate(resolve));
+    finalMember = model.teamMember;
+    return { cursor: '90', status: 'completed' };
+  });
+  try {
+    await startRepl({ workdir: process.cwd() });
+    expect(finalMember).toBe('a');
+    expect(bSignal?.aborted).toBe(true);
+    expect(earlySummary).toBe(false);
+    expect(pageCalls).toMatchObject([{ limit: 8 }, { limit: 40, before: '50', through: '90' }, { limit: 8 }]);
+    expect(showHistoryPreview.mock.calls.map(([page]) => page[0]?.text)).toEqual([
+      'Live A',
+      'read_file',
+      'as-a-visit-1',
+    ]);
+    expect(
+      prependHistory.mock.calls.flatMap(([page]) => page.map((entry: { text: string }) => entry.text)),
+    ).not.toContain('as-b-visit-2');
+    expect(prependHistory.mock.lastCall?.[0][0].text).toBe('as-a-visit-2');
+    const firstPage = prependHistory.mock.calls.find(([page]) => page[0]?.text === 'as-a-visit-1')?.[0];
+    expect(firstPage?.[1].text).toBe(stableText);
+    expect(showHistoryPreview.mock.lastCall?.[0][1]).toBe(firstPage?.[1]);
+    expect(prependHistory.mock.lastCall?.[0][1]).toBe(firstPage?.[1]);
+    expect(showHistoryPreview.mock.lastCall?.[0][2].text).toBe(stableText.slice(0, 2048));
+    expect(prependHistory.mock.lastCall?.[0][2].text).toBe(stableText.repeat(3));
+  } finally {
+    releaseHistory();
+  }
+});
+
+it.skipIf(!process.env.SATURN_NAV_BENCH)(
+  'benchmarks ten active satellite views through terminal writes',
+  async () => {
+    const realTui = await vi.importActual<typeof import('./tui.js')>('./tui.js');
+    const realSlash = await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
+    mocks.slash.mockImplementation(realSlash.handleSlashCommand);
+    const latency = Number(process.env.SATURN_NAV_BENCH_DELAY ?? 0);
+    const ids = Array.from({ length: 10 }, (_, index) => 'worker-' + index);
+    const samples: { kind: string; first: number; fresh: number }[] = [];
+    let target = '';
+    let stamp = '';
+    let started = 0;
+    let first = 0;
+    let fresh = 0;
+    let lastFrame = '';
+    let generation = 0;
+    const descriptors = ['columns', 'rows'].map((key) =>
+      Object.getOwnPropertyDescriptor(process.stdout, key),
+    );
+    const raw = Object.getOwnPropertyDescriptor(process.stdin, 'setRawMode');
+    Object.defineProperty(process.stdin, 'setRawMode', { configurable: true, value() {} });
+    Object.defineProperty(process.stdout, 'columns', { configurable: true, value: 150 });
+    Object.defineProperty(process.stdout, 'rows', { configurable: true, value: 40 });
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      lastFrame = String(chunk);
+      if (target && (lastFrame.includes('LIVE-' + target) || lastFrame.includes('HISTORY-' + target))) {
+        first ||= performance.now() - started;
+        if (stamp && lastFrame.includes(stamp)) fresh ||= performance.now() - started;
+      }
+      return true;
+    });
+    mocks.createTui.mockImplementation((options: OrbitalTuiOptions) => {
+      const tui = realTui.createOrbitalTui(options);
+      return {
+        ...tui,
+        waitForSubmission: async () => submissions.shift() ?? null,
+      };
+    });
+    mocks.send.mockImplementation(async (_root, command) => {
+      if (command.type === 'run.submit') return { runId: 'run-1' };
+      if (command.type.startsWith('session.') && latency)
+        await new Promise((resolve) => setTimeout(resolve, latency));
+      if (command.type === 'session.query') {
+        const id = command.sessionId.replace(/^as-/, '');
+        return {
+          id: command.sessionId,
+          latestRun: { id: 'run-1', status: 'running' },
+          ...(id === 'session'
+            ? {}
+            : { member: { id, agentSessionId: command.sessionId, parentSessionId: 'session' } }),
+        };
+      }
+      if (command.type === 'session.history') {
+        const id = command.agentSessionId?.slice(3);
+        return {
+          through: '100',
+          messages: id
+            ? [
+                ...Array.from({ length: 39 }, (_, i) => ({
+                  id: id + '-prior-' + i,
+                  runId: 'run-1',
+                  position: String(i + 1),
+                  role: i % 2 ? 'thinking' : 'assistant',
+                  text: ('历史消息 ' + i + ' · checking the project files. ').repeat(8),
+                })),
+                {
+                  id: 'message-' + id,
+                  runId: 'run-1',
+                  position: '40',
+                  role: 'user',
+                  text: 'HISTORY-' + id + '-visit-' + generation + '.',
+                },
+              ].slice(-command.limit)
+            : [],
+          ...(id && command.limit < 40 ? { nextBefore: String(41 - command.limit) } : {}),
+        };
+      }
+      return hostStatusFixture({});
+    });
+    let failure: unknown;
+    mocks.attach.mockImplementationOnce(async (_root, _options, output) => {
+      let tick = 0;
+      const emit = () => {
+        tick++;
+        output({
+          ok: true,
+          type: 'progress',
+          result: {
+            runId: 'run-1',
+            status: 'running',
+            cursor: String(tick),
+            through: String(tick),
+            hasMore: false,
+            events: [],
+            pendingApprovals: [],
+            liveAgents: Object.fromEntries(
+              ids.map((id) => [
+                id,
+                {
+                  memberId: id,
+                  agentSessionId: 'as-' + id,
+                  phase: 'thinking',
+                  requestId: 'req-' + id,
+                  reasoningSummary: 'LIVE-' + id + ' sample ' + tick,
+                },
+              ]),
+            ),
+          },
+        });
+      };
+      emit();
+      await new Promise((resolve) => setImmediate(resolve));
+      const ticker = setInterval(emit, 40);
+      try {
+        for (const kind of ['cold', 'warm', 'warm']) {
+          for (const id of ids) {
+            generation++;
+            target = id;
+            stamp = 'HISTORY-' + id + '-visit-' + generation + '.';
+            first = fresh = 0;
+            const row =
+              lastFrame
+                .split(/\x1b\[\d+;1H/)
+                .slice(1)
+                .findIndex((line) => line.includes(id)) + 1;
+            expect(row, 'visible satellite ' + id).toBeGreaterThan(0);
+            started = performance.now();
+            process.stdin.emit('data', `\x1b[<0;120;${row}M\x1b[<0;120;${row}m`);
+            while (!fresh && performance.now() - started < 2000)
+              await new Promise((resolve) => setTimeout(resolve, 1));
+            expect(fresh, lastFrame).toBeGreaterThan(0);
+            samples.push({ kind, first, fresh });
+          }
+        }
+      } catch (error) {
+        failure = error;
+      } finally {
+        clearInterval(ticker);
+      }
+      return { status: 'completed', cursor: String(tick) };
+    });
+    try {
+      await startRepl({ workdir: process.cwd() });
+      if (failure) throw failure;
+      expect(samples).toHaveLength(30);
+    } finally {
+      stdout.mockRestore();
+      for (const [i, key] of ['columns', 'rows'].entries()) {
+        if (descriptors[i]) Object.defineProperty(process.stdout, key, descriptors[i]!);
+        else Reflect.deleteProperty(process.stdout, key);
+      }
+      if (raw) Object.defineProperty(process.stdin, 'setRawMode', raw);
+      else Reflect.deleteProperty(process.stdin, 'setRawMode');
+    }
+    for (const kind of ['cold', 'warm']) {
+      for (const metric of ['first', 'fresh'] as const) {
+        const times = samples
+          .filter((s) => s.kind === kind)
+          .map((s) => s[metric])
+          .sort((a, b) => a - b);
+        console.info(
+          `NAV delay=${latency}ms ${kind} ${metric} n=${times.length} p50=${times[Math.ceil(times.length * 0.5) - 1]!.toFixed(2)} p95=${times[Math.ceil(times.length * 0.95) - 1]!.toFixed(2)} ms`,
+        );
+      }
+    }
+  },
+  30000,
+);
