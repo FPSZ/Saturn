@@ -10,6 +10,7 @@ import {
   resolveRunDefaults,
   selectProfile,
 } from './provider-catalog.js';
+import { ProviderRegistry } from '@saturn-universe/model';
 import { defaultCapabilities } from './configuration.js';
 
 it.each([true, false])('rejects retired previousResponseId capability set to %s', (previousResponseId) => {
@@ -181,6 +182,42 @@ review = "openai/gpt-5-mini"
     ]);
     expect(formatProviderCatalog(catalog)).toContain('[providers.openai]');
     expect(parseProviderToml(formatProviderCatalog(catalog))).toEqual(catalog);
+  });
+
+  it('resolves separate protocol and endpoint overrides under one provider revision', () => {
+    const catalog = parseProviderToml(`version = 1
+default_profile = "relay/default"
+[providers.relay]
+protocol = "openai-chat"
+base_url = "https://chat.example/v1"
+credential_ref = "env:RELAY_KEY"
+[providers.relay.models.default]
+[providers.relay.models."other/claude"]
+protocol = "anthropic-messages"
+base_url = "https://anthropic.example/v1/"
+[providers.relay.models.responses]
+protocol = "openai-responses"
+[providers.relay.models.replica]
+base_url = "https://replica.example/v1"
+`);
+    expect(parseProviderToml(formatProviderCatalog(catalog))).toEqual(catalog);
+    const registrations = catalogRegistrations(catalog);
+    expect(registrations).toHaveLength(1);
+    const registry = new ProviderRegistry();
+    registry.register(registrations[0]!);
+    const routed = catalog.profiles.map((profile) => registry.resolve(profileModel(profile)));
+    expect(routed.map(({ profile }) => [profile.protocol, profile.baseURL])).toEqual([
+      ['openai-chat', 'https://chat.example/v1'],
+      ['anthropic', 'https://anthropic.example/v1'],
+      ['openai-responses', 'https://chat.example/v1'],
+      ['openai-chat', 'https://replica.example/v1'],
+    ]);
+    expect(new Set(routed.map(({ binding }) => binding.endpointFingerprint)).size).toBe(3);
+    expect(registrations[0]?.modelRoutes).toEqual({
+      'other/claude': { protocol: 'anthropic', baseURL: 'https://anthropic.example/v1' },
+      responses: { protocol: 'openai-responses' },
+      replica: { baseURL: 'https://replica.example/v1' },
+    });
   });
 
   it('applies per-model fields and partial pricing on top of catalog defaults', () => {

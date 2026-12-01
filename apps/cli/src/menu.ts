@@ -72,13 +72,14 @@ export async function askChoice(
   print: (s: string) => void,
   title: string,
   labels: readonly string[],
+  defaultIndex?: number,
 ) {
   if (!labels.length) throw new AuthError('当前没有可选择的项目。');
   print(title);
   labels.forEach((label, i) => print('  ' + (i + 1) + '. ' + label));
   for (;;) {
     const answer = await prompt.question('编号: ');
-    const index = Number(answer) - 1;
+    const index = answer.trim() === '' && defaultIndex !== undefined ? defaultIndex : Number(answer) - 1;
     if (Number.isInteger(index) && index >= 0 && index < labels.length) return index;
     print('请选择列表中的编号。');
   }

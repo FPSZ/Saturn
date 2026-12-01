@@ -344,7 +344,8 @@ async function login(
         )
       ]!.id;
   }
-  if (prompt && requestedId === 'custom') {
+  const custom = requestedId === 'custom';
+  if (prompt && custom) {
     const used = new Set((await listProviderLogins(env, root)).map((p) => p.id));
     let n = 1;
     while (used.has('custom-' + n)) n++;
@@ -357,6 +358,15 @@ async function login(
     flags['base-url'] ?? defaultUrl ?? (prompt ? await prompt.question('EndPoint: ') : undefined);
   const baseUrl = rawUrl && normalizeProviderBaseUrl(rawUrl);
   if (!baseUrl) throw new AuthError('EndPoint 需要完整的 HTTP 或 HTTPS URL。', 'USAGE');
+  const protocols = ['openai-chat', 'openai-responses', 'anthropic', 'gemini'] as const;
+  const explicitProtocol =
+    flags.protocol !== undefined
+      ? parseProtocol(flags.protocol)
+      : custom && prompt
+        ? protocols[
+            await askChoice(prompt, line, 'Protocol', ['openai-chat (推荐)', ...protocols.slice(1)], 0)
+          ]
+        : undefined;
   if (flags['api-key-stdin'] && (flags['api-key'] !== undefined || process.stdin.isTTY))
     throw new AuthError('请通过管道提供密钥。', 'USAGE');
   const reference = flags['credential-ref'];
@@ -380,10 +390,9 @@ async function login(
   if (id.includes(apiKey) || baseUrl.includes(apiKey) || decodeURI(baseUrl).includes(apiKey))
     throw new AuthError('请只在密钥输入框中填写 API Key。', 'USAGE');
 
-  const explicitProtocol = flags.protocol === undefined ? undefined : parseProtocol(flags.protocol);
   const preferredProtocol =
     explicitProtocol ??
-    (baseUrl === defaultUrl ? preset?.defaultProtocol : undefined) ??
+    (custom ? 'openai-chat' : baseUrl === defaultUrl ? preset?.defaultProtocol : undefined) ??
     inferProviderProtocol(baseUrl);
   let protocol = preferredProtocol;
   let discovered: readonly DiscoveredModel[] = [];

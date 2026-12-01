@@ -245,6 +245,7 @@ describe('saturn provider', () => {
       .fn()
       .mockResolvedValueOnce(String(providerPresets.findIndex((preset) => preset.id === 'custom') + 1))
       .mockResolvedValueOnce('https://relay.example/v1')
+      .mockResolvedValueOnce('')
       .mockResolvedValueOnce(secret)
       .mockResolvedValueOnce('2');
     const close = vi.fn();
@@ -278,6 +279,9 @@ describe('saturn provider', () => {
     });
     expect(question).toHaveBeenCalledWith('EndPoint: ');
     expect(question).toHaveBeenCalledWith('API Key: ', true);
+    expect(probe).toHaveBeenCalledWith('https://relay.example/v1', secret, {
+      preferredProtocol: 'openai-chat',
+    });
     expect(close).toHaveBeenCalledOnce();
     const output = JSON.stringify(writeLine.mock.calls);
     expect(output).toContain('gpt-5.4');
@@ -290,7 +294,7 @@ describe('saturn provider', () => {
       default_profile: 'custom-1/custom/model',
       providers: {
         'custom-1': {
-          protocol: 'openai-responses',
+          protocol: 'openai-chat',
           models: ['custom/model'],
           model_overrides: {
             'custom/model': {
@@ -305,6 +309,46 @@ describe('saturn provider', () => {
     });
     const savedConfig = await readFile(configPath, 'utf8');
     expect(savedConfig).not.toMatch(/input_per_million|gpt-5\.4/);
+  });
+
+  it('uses --protocol without showing the Custom protocol prompt', async () => {
+    const question = vi.fn().mockResolvedValueOnce('https://relay.example/v1').mockResolvedValueOnce(secret);
+    const writeLine = vi.fn();
+    await runProviderCommand(['add', 'custom', '--protocol', 'gemini', '--models', 'custom-model'], {
+      env,
+      root,
+      prompt: { question, close: vi.fn() },
+      writeLine,
+    });
+    expect(question.mock.calls).toEqual([['EndPoint: '], ['API Key: ', true]]);
+    expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
+      providers: { 'custom-1': { protocol: 'gemini', models: ['custom-model'] } },
+    });
+  });
+
+  it('tests the selected model at its override endpoint', async () => {
+    await writeFile(
+      configPath,
+      `version = 1
+default_profile = "relay/fast"
+[providers.relay]
+base_url = "https://relay.example/v1"
+protocol = "openai-chat"
+credential_ref = "env:RELAY_KEY"
+[providers.relay.models.fast]
+base_url = "https://messages.example/v1/"
+protocol = "anthropic"
+[providers.relay.models.regular]
+`,
+    );
+    const testModel = vi.fn().mockResolvedValue(undefined);
+    await runProviderCommand(['test', 'relay/fast'], {
+      env: { ...env, RELAY_KEY: secret },
+      root,
+      testModel,
+      writeLine: vi.fn(),
+    });
+    expect(testModel).toHaveBeenCalledWith('https://messages.example/v1', secret, 'fast', 'anthropic');
   });
 
   it('preserves manually configured reasoning options when provider add rediscovers the model', async () => {

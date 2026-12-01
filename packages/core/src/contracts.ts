@@ -1190,6 +1190,7 @@ export interface ProviderProfile {
   readonly codecId: string;
   readonly codecVersion: number;
   readonly models: Readonly<Record<string, ModelCapabilities>>;
+  readonly modelRoutes?: Readonly<Record<string, Partial<Pick<ProviderProfile, 'protocol' | 'baseURL'>>>>;
 }
 export interface ProviderBinding {
   readonly profileId: string;

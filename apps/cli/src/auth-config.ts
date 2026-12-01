@@ -7,6 +7,7 @@ import {
   normalizeProviderProtocol,
   parseDotenvText,
   providerCredentialKey,
+  providerModelRouteSchema,
   resolveCredentialMap,
   userAuthCredentialsPath,
   userConfigPath,
@@ -38,6 +39,7 @@ interface ConfiguredProfile {
   readonly revision: string;
   readonly codecVersion: number;
   readonly layered: boolean;
+  readonly modelRoute?: ReturnType<typeof providerModelRouteSchema.parse>;
 }
 
 function table(value: unknown): TomlTable {
@@ -85,17 +87,29 @@ function configuredProfiles(config: TomlTable): ConfiguredProfile[] {
       layered,
     };
   };
-  const profiles = Object.entries(table(config.profiles)).map(([name, value]) => {
+  const profiles: ConfiguredProfile[] = Object.entries(table(config.profiles)).map(([name, value]) => {
     const entry = table(value);
     return read(name, entry.provider_id, entry.model_id, entry, false);
   });
   for (const [providerId, value] of Object.entries(table(config.providers))) {
     const entry = table(value);
-    if (!Array.isArray(entry.models) || !entry.models.length)
+    const modelTable = Array.isArray(entry.models) ? undefined : table(entry.models);
+    const models = modelTable ? Object.keys(modelTable) : entry.models;
+    if (!Array.isArray(models) || !models.length)
       throw new AuthError('Could not read provider models in config.toml.');
-    for (const model of entry.models) {
+    const overrides = table(entry.model_overrides);
+    for (const model of models) {
       if (typeof model !== 'string') throw new AuthError('Could not read provider models in config.toml.');
-      profiles.push(read(`${providerId}/${model.trim()}`, providerId, model, entry, true));
+      const modelId = model.trim();
+      const modelRoute = providerModelRouteSchema.safeParse({
+        ...table(own(overrides, modelId)),
+        ...(modelTable ? table(own(modelTable, model)) : {}),
+      });
+      if (!modelRoute.success) throw new AuthError('Could not read provider models in config.toml.');
+      profiles.push({
+        ...read(providerId + '/' + modelId, providerId, modelId, entry, true),
+        modelRoute: modelRoute.data,
+      });
     }
   }
   return profiles;
@@ -192,6 +206,8 @@ export async function saveProviderLogin(input: LoginConfig, env: NodeJS.ProcessE
     const providers = table(config.providers);
     const previous = table(own(providers, input.providerId));
     const priorOverrides = table(previous.model_overrides);
+    const priorModels =
+      previous.models !== undefined && !Array.isArray(previous.models) ? table(previous.models) : undefined;
     const credentialKey = providerCredentialKey(input.providerId);
     const credentialRef = input.credentialRef ?? `env:${credentialKey}`;
     if (
@@ -247,8 +263,10 @@ export async function saveProviderLogin(input: LoginConfig, env: NodeJS.ProcessE
       base_url: input.baseUrl,
       protocol: input.protocol,
       credential_ref: credentialRef,
-      models,
-      ...(Object.keys(overrides).length ? { model_overrides: overrides } : {}),
+      models: priorModels
+        ? Object.fromEntries(models.map((id) => [id, { ...overrides[id], ...table(own(priorModels, id)) }]))
+        : models,
+      ...(!priorModels && Object.keys(overrides).length ? { model_overrides: overrides } : {}),
     };
     config.providers = { ...providers, [input.providerId]: entry };
     const profiles = configuredProfiles(config);
@@ -343,5 +361,10 @@ export async function configuredEndpoint(profile: string, root: string, env: Nod
   if (!item) throw new AuthError('请选择支持对话的模型。');
   const key = (await resolveCredentialMap(root, env)).values.get(item.credentialRef.slice(4));
   if (!key?.trim()) throw new AuthError('尚未填写这个服务的密钥。');
-  return { baseUrl: item.baseUrl, model: item.modelId, key, protocol: item.protocol };
+  return {
+    baseUrl: item.modelRoute?.base_url ?? item.baseUrl,
+    model: item.modelId,
+    key,
+    protocol: item.modelRoute?.protocol ?? item.protocol,
+  };
 }

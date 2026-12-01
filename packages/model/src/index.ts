@@ -32,6 +32,23 @@ export { digest, responsesCodec, responsesCodecV2, responsesCodecs } from './cod
 export interface CredentialVault {
   resolve(ref: string): Promise<string>;
 }
+function validProviderRoute({ baseURL, protocol }: Pick<ProviderProfile, 'baseURL' | 'protocol'>): boolean {
+  try {
+    const endpoint = new URL(baseURL);
+    return (
+      providerProtocols.includes(protocol) &&
+      ['https:', 'http:'].includes(endpoint.protocol) &&
+      !endpoint.username &&
+      !endpoint.password &&
+      !endpoint.search &&
+      !endpoint.hash &&
+      !endpoint.pathname.endsWith('/responses')
+    );
+  } catch {
+    return false;
+  }
+}
+
 export class ProviderRegistry {
   private readonly profiles = new Map<
     string,
@@ -39,20 +56,16 @@ export class ProviderRegistry {
   >();
   register(profile: ProviderProfile): () => void {
     const profileRef = `${profile.id}@${profile.revision}`;
-    let endpoint: URL;
-    try {
-      endpoint = new URL(profile.baseURL);
-    } catch {
-      throw new GatewayError('profile_mismatch');
-    }
     if (
-      !providerProtocols.includes(profile.protocol) ||
-      !['https:', 'http:'].includes(endpoint.protocol) ||
-      endpoint.username ||
-      endpoint.password ||
-      endpoint.search ||
-      endpoint.hash ||
-      endpoint.pathname.endsWith('/responses') ||
+      !validProviderRoute(profile) ||
+      Object.entries(profile.modelRoutes ?? {}).some(
+        ([model, route]) =>
+          !Object.hasOwn(profile.models, model) ||
+          !validProviderRoute({
+            protocol: route.protocol ?? profile.protocol,
+            baseURL: route.baseURL ?? profile.baseURL,
+          }),
+      ) ||
       !profile.apiKeyRef ||
       !profile.credentialScopeRef ||
       this.profiles.has(profileRef)
@@ -97,10 +110,21 @@ export class ProviderRegistry {
     binding: ProviderBinding;
     capabilities: ModelCapabilities;
   } {
-    const profile = this.profiles.get(model.profileRef)?.profile;
-    const capabilities = profile?.models[model.modelId];
-    if (!profile || profile.id !== model.providerId || !capabilities)
+    const registered = this.profiles.get(model.profileRef)?.profile;
+    if (!registered || registered.id !== model.providerId || !Object.hasOwn(registered.models, model.modelId))
       throw new GatewayError('profile_mismatch');
+    const capabilities = registered.models[model.modelId]!;
+    const route =
+      registered.modelRoutes && Object.hasOwn(registered.modelRoutes, model.modelId)
+        ? registered.modelRoutes[model.modelId]
+        : undefined;
+    const profile = route
+      ? {
+          ...registered,
+          baseURL: route.baseURL ?? registered.baseURL,
+          protocol: route.protocol ?? registered.protocol,
+        }
+      : registered;
     const endpointFingerprint = digest(profile.baseURL.replace(/\/$/, ''));
     const capabilityDigest = digest(capabilities);
     const binding: ProviderBinding = {

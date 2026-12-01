@@ -6,13 +6,16 @@ import {
   DEFAULT_MODE_REF,
   RuntimeError,
   lookupModelMetadata,
-  normalizeProviderBaseUrl,
-  normalizeProviderProtocol,
-  providerProtocolInputs,
   validateTeamConfig,
   validateWorkSubpath,
 } from '@saturn-universe/core';
-import { credentialRefSchema, providerIdSchema } from '@saturn-universe/protocol';
+import {
+  credentialRefSchema,
+  providerBaseUrlSchema,
+  providerIdSchema,
+  providerModelIdSchema,
+  providerModelRouteSchema,
+} from '@saturn-universe/protocol';
 import type {
   ModelCapabilities,
   ModelPricing,
@@ -41,18 +44,12 @@ const pricingSchema = z.strictObject({
 export type ModelPricingConfig = ModelPricing;
 
 const codecVersion = z.union([z.literal(1), z.literal(2)]);
-const baseUrl = z.string().transform((value, ctx) => {
-  const url = normalizeProviderBaseUrl(value);
-  if (url !== undefined) return url;
-  ctx.addIssue({ code: 'custom', message: 'Invalid endpoint' });
-  return z.NEVER;
-});
 const profile = z
   .strictObject({
     provider_id: id,
     revision: id,
     codec_version: codecVersion,
-    base_url: baseUrl,
+    base_url: providerBaseUrlSchema,
     model_id: id,
     credential_ref: credentialRefSchema,
     default_reasoning_effort: id.optional(),
@@ -109,6 +106,7 @@ const teamPresetSchema = z.strictObject({
     .max(15),
 });
 const modelOverride = z.strictObject({
+  ...providerModelRouteSchema.shape,
   context_window: positive.optional(),
   max_output_tokens: positive.optional(),
   default_reasoning_effort: id.optional(),
@@ -122,14 +120,19 @@ const modelOverride = z.strictObject({
 });
 const provider = z
   .strictObject({
-    base_url: baseUrl,
-    protocol: z.enum(providerProtocolInputs).transform(normalizeProviderProtocol).optional(),
+    ...providerModelRouteSchema.shape,
+    base_url: providerBaseUrlSchema,
     credential_ref: credentialRefSchema,
-    models: z.array(id.regex(/^[^\u0000-\u001f\u007f]+$/)).min(1),
+    models: z.union([
+      z.array(providerModelIdSchema).min(1),
+      configurationTable(providerModelIdSchema, modelOverride).refine(
+        (models) => Object.keys(models).length > 0,
+      ),
+    ]),
     revision: id.optional(),
     codec_version: codecVersion.optional(),
     default_reasoning_effort: id.optional(),
-    model_overrides: configurationTable(id, modelOverride).optional(),
+    model_overrides: configurationTable(providerModelIdSchema, modelOverride).optional(),
   })
   .refine((value) => value.codec_version !== 2 || (value.revision ?? '1') !== '1');
 
@@ -225,12 +228,13 @@ export function parseProviderCatalog(value: unknown): ProviderCatalog {
     };
   });
   for (const [providerId, value] of Object.entries(data.providers ?? {})) {
+    const models = Array.isArray(value.models) ? value.models : Object.keys(value.models);
     if (
       `${providerId}@${value.revision ?? '1'}`.length > 200 ||
-      Object.keys(value.model_overrides ?? {}).some((model) => !value.models.includes(model))
+      Object.keys(value.model_overrides ?? {}).some((model) => !models.includes(model))
     )
       throw invalid();
-    for (const modelId of value.models) profiles.push(expandProfile(providerId, modelId, value));
+    for (const modelId of models) profiles.push(expandProfile(providerId, modelId, value));
   }
   if (!data.providers && !data.profiles) throw invalid();
   const names = new Set<string>();
@@ -243,12 +247,8 @@ export function parseProviderCatalog(value: unknown): ProviderCatalog {
     if (identities.has(identity)) throw invalid();
     identities.add(identity);
     const revisionRef = `${p.providerId}@${p.revision}`;
-    const binding = JSON.stringify([
-      p.baseURL,
-      p.credentialRef,
-      p.codecVersion,
-      p.protocol ?? 'openai-responses',
-    ]);
+    const route = providerRoute(p, data.providers);
+    const binding = JSON.stringify([route.baseURL, p.credentialRef, p.codecVersion, route.protocol]);
     if (revisions.has(revisionRef) && revisions.get(revisionRef) !== binding) throw invalid();
     revisions.set(revisionRef, binding);
   }
@@ -285,16 +285,19 @@ function expandProfile(
   const name = `${providerId}/${modelId}`;
   if (name.length > 200) throw invalid();
   const model = lookupModelMetadata(modelId);
-  const override = Object.hasOwn(value.model_overrides ?? {}, modelId)
-    ? value.model_overrides?.[modelId]
-    : undefined;
+  const legacy = value.model_overrides;
+  const models = Array.isArray(value.models) ? undefined : value.models;
+  const override = {
+    ...(legacy && Object.hasOwn(legacy, modelId) ? legacy[modelId] : {}),
+    ...(models && Object.hasOwn(models, modelId) ? models[modelId] : {}),
+  };
   const reasoningModel =
     override?.reasoning_model ?? model?.reasoningModel ?? Boolean(override?.reasoning_efforts?.length);
   const tools = override?.tools ?? model?.tools ?? defaultCapabilities.tools;
   const parallelToolCalls =
     override?.parallel_tool_calls ??
     (tools && (model?.parallelToolCalls ?? defaultCapabilities.parallelToolCalls));
-  const protocol = value.protocol ?? 'openai-responses';
+  const protocol = override.protocol ?? value.protocol ?? 'openai-responses';
   const input = override?.pricing?.input_per_million ?? model?.pricing.inputPerMillion;
   const output = override?.pricing?.output_per_million ?? model?.pricing.outputPerMillion;
   const cached = override?.pricing?.cached_input_per_million ?? model?.pricing.cachedInputPerMillion;
@@ -305,7 +308,7 @@ function expandProfile(
     providerId,
     revision: value.revision ?? '1',
     codecVersion: value.codec_version ?? 1,
-    baseURL: value.base_url,
+    baseURL: override.base_url ?? value.base_url,
     modelId,
     credentialRef: value.credential_ref,
     protocol,
@@ -402,24 +405,42 @@ export const profileModel = (p: ProviderProfileConfig): ModelRef => ({
   modelId: p.modelId,
   profileRef: `${p.providerId}@${p.revision}`,
 });
+function providerRoute(p: ProviderProfileConfig, providers: ProviderCatalog['providers']) {
+  const layered =
+    p.protocol && providers && Object.hasOwn(providers, p.providerId) ? providers[p.providerId] : undefined;
+  return {
+    baseURL: layered?.base_url ?? p.baseURL,
+    protocol: (layered ? layered.protocol : p.protocol) ?? 'openai-responses',
+  };
+}
+
 export function catalogRegistrations(catalog: ProviderCatalog): ProviderProfile[] {
   const groups = new Map<string, ProviderProfile>();
   for (const p of catalog.profiles) {
     const ref = profileModel(p).profileRef;
+    const route = providerRoute(p, catalog.providers);
+    const modelRoute = {
+      ...(p.protocol && p.protocol !== route.protocol ? { protocol: p.protocol } : {}),
+      ...(p.baseURL !== route.baseURL ? { baseURL: p.baseURL } : {}),
+    };
+    const previous = groups.get(ref);
+    const modelRoutes = {
+      ...previous?.modelRoutes,
+      ...(Object.keys(modelRoute).length ? { [p.modelId]: modelRoute } : {}),
+    };
     const entry: ProviderProfile = {
       id: p.providerId,
       revision: p.revision,
-      protocol: p.protocol ?? 'openai-responses',
-      baseURL: p.baseURL,
+      ...route,
       apiKeyRef: p.credentialRef,
       headers: {},
       credentialScopeRef: p.credentialRef,
       codecId: 'saturn-responses',
       codecVersion: p.codecVersion,
-      models: { [p.modelId]: p.capabilities ?? defaultCapabilities },
+      models: { ...previous?.models, [p.modelId]: p.capabilities ?? defaultCapabilities },
+      ...(Object.keys(modelRoutes).length ? { modelRoutes } : {}),
     };
-    const previous = groups.get(ref);
-    groups.set(ref, previous ? { ...previous, models: { ...previous.models, ...entry.models } } : entry);
+    groups.set(ref, entry);
   }
   return [...groups.values()];
 }
