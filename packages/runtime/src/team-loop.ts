@@ -6,6 +6,7 @@ import {
   isTeamNotifyMessageId,
   isTerminalRunStatus,
   maxRunTeamWorkers,
+  maxTeamDepth,
   resolveEffectiveTeamConcurrency,
   RuntimeError,
   teamRootId,
@@ -33,6 +34,7 @@ import type {
   SessionSurface,
   SurfaceReader,
   TeamConfig,
+  TeamMemberConfig,
   TeamMemberState,
   TeamState,
   Turn,
@@ -48,10 +50,11 @@ interface Dependencies {
   surface?: SurfaceReader;
   resumeAutomatically(runId: RunState['runId'], commandId: CommandId): Promise<boolean>;
   freezeWorkerConfig?: (
+    runId: RunId,
     mainConfig: RunConfig,
     team: TeamConfig,
     id: AgentSessionId,
-    options?: { readonly depth?: number },
+    member: TeamMemberConfig,
   ) => Promise<RunConfig>;
   pendingSteers?: Map<CommandId, { readonly commandId: CommandId; readonly content: string }>;
   onWorkerStart?: (input: {
@@ -334,11 +337,7 @@ export async function driveTeam(
             (id) => !asyncCoordinator || id !== teamRootId,
           ),
         );
-        const effectiveConcurrency = resolveEffectiveTeamConcurrency(
-          team.concurrency,
-          mainEnv.config,
-          asyncCoordinator,
-        );
+        const effectiveConcurrency = resolveEffectiveTeamConcurrency(team.concurrency, mainEnv.config);
         let slots = Math.max(0, effectiveConcurrency - occupied.size);
         const resumeEvents: EventIntent[] = [];
         for (const member of blocked) {
@@ -436,19 +435,13 @@ export async function driveTeam(
                   }
                 }
               }
-              const rawConcurrency = spawnReq.team.concurrency ?? team.concurrency;
-              const mergedConcurrency = asyncCoordinator
-                ? Math.max(team.concurrency, rawConcurrency)
-                : rawConcurrency;
-              const clampedConcurrency =
-                mainEnv.config.teamMaxConcurrency !== undefined
-                  ? Math.min(mergedConcurrency, mainEnv.config.teamMaxConcurrency)
-                  : mergedConcurrency;
               const candidate: TeamConfig = {
                 members: normalizedMembers,
-                concurrency: clampedConcurrency,
+                ...(spawnReq.team.concurrency !== undefined
+                  ? { concurrency: spawnReq.team.concurrency }
+                  : {}),
               };
-              validateTeamConfig(candidate);
+              validateTeamConfig(candidate, { maxDepth: mainEnv.config.teamMaxDepth ?? maxTeamDepth });
               const duplicate = candidate.members.find(({ id }) => historicalIds.has(id));
               if (duplicate) {
                 throw new RuntimeError(
@@ -495,7 +488,7 @@ export async function driveTeam(
               const workerAgentId = d.id() as AgentId;
               const workerAgentSessionId = d.id() as AgentSessionId;
               const workerConfig = d.freezeWorkerConfig
-                ? await d.freezeWorkerConfig(mainEnv.config, spawnedTeam, workerAgentSessionId, { depth: 1 })
+                ? await d.freezeWorkerConfig(runId, mainEnv.config, spawnedTeam, workerAgentSessionId, member)
                 : { ...baseConfig, team: spawnedTeam, agentDepth: 1 };
               spawnEvents.push(
                 d.journal.event(
@@ -636,9 +629,13 @@ export async function driveTeam(
                     const childAgentId = d.id() as AgentId;
                     const childAgentSessionId = d.id() as AgentSessionId;
                     const childConfig = d.freezeWorkerConfig
-                      ? await d.freezeWorkerConfig(memberEnv.config, subTeam, childAgentSessionId, {
-                          depth: depth + 1,
-                        })
+                      ? await d.freezeWorkerConfig(
+                          runId,
+                          memberEnv.config,
+                          subTeam,
+                          childAgentSessionId,
+                          child,
+                        )
                       : { ...baseWorkerConfig, team: subTeam, agentDepth: depth + 1 };
                     subEvents.push(
                       d.journal.event(
@@ -725,6 +722,7 @@ export async function driveTeam(
             );
           }
           if (member.parent && ['completed', 'failed', 'interrupted'].includes(member.status)) {
+            await inFlight.get(member.id);
             await finishWorker(member, member.status as 'completed' | 'failed' | 'interrupted');
           }
           const failure = degraded.get(member.id);
@@ -857,6 +855,7 @@ export async function driveTeam(
         const readyWorkers = latestTeam.members.filter(
           (member) =>
             (!asyncCoordinator || member.id !== teamRootId) &&
+            !inFlight.has(member.id) &&
             ['queued', 'waiting'].includes(member.status) &&
             latestTeam.members
               .filter((child) => child.parent === member.id)

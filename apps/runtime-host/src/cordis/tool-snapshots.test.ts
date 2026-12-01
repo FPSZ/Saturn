@@ -258,7 +258,7 @@ it('preserves historical snapshot bytes across all six tool plugin mount orders'
       ]);
       const serialized: string[][] = [[JSON.stringify(currentSnapshot)]];
       for (const [toolSetVersion, ...expected] of historical) {
-        const base = { toolSetVersion } as RunConfig;
+        const base = { modeRef: 'default@1', toolSetVersion } as RunConfig;
         const parent = { ...base, team, ...tools.freeze({ ...base, team }) };
         const worker = (await tools.freezeWorker(parent, team)).toolSnapshot;
         const historicalWorker = (await tools.freezeWorker(base, team)).toolSnapshot;

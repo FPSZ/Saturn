@@ -15,6 +15,7 @@ import {
   transitionRun,
   validatePlannerConfig,
   validateTeamConfig,
+  resolveEffectiveTeamConcurrency,
   type AgentResult,
   type AgentExecutionScope,
   type AgentSessionId,
@@ -120,6 +121,11 @@ describe('team configuration', () => {
     const team = { members };
     expect(() => validateTeamConfig(team)).not.toThrow();
     expect(teamConcurrency(team)).toBe(4);
+    expect(resolveEffectiveTeamConcurrency(undefined)).toBe(4);
+    const limits = { teamDefaultConcurrency: 3, teamMaxConcurrency: 5 };
+    expect(resolveEffectiveTeamConcurrency(undefined, limits)).toBe(3);
+    expect(resolveEffectiveTeamConcurrency(2, limits)).toBe(2);
+    expect(resolveEffectiveTeamConcurrency(8, limits)).toBe(5);
     expect(teamConcurrency({ ...team, concurrency: 2 })).toBe(2);
     expect(() => validateTeamConfig({ members: [...members, member('overflow')] })).toThrow(/16 members/);
   });

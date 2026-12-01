@@ -7,6 +7,10 @@ import {
   RuntimeError,
 } from '@saturn-universe/core';
 import type {
+  AgentSessionId,
+  RunConfig,
+  TeamConfig,
+  ToolDefinition,
   EventId,
   HostCommand,
   HostProtocolRequest,
@@ -18,11 +22,35 @@ import type {
 } from '@saturn-universe/core';
 import type { HostCommandResults, HostStatusFields } from '@saturn-universe/protocol';
 import type { SqliteStore } from '@saturn-universe/storage';
-import type { ProcessManager } from '@saturn-universe/tools';
+import type { ProcessManager, createToolExecutor } from '@saturn-universe/tools';
+import type { createAgentLoop, createRunLoop } from '@saturn-universe/runtime';
 import type { PluginLifecycle } from './cordis/plugin-lifecycle.js';
 import type { LoadedHostPlugin } from './cordis/plugin-loader.js';
 
 type PluginStatus = ReturnType<PluginLifecycle['status']>;
+
+type RunDependencies = Parameters<typeof createRunLoop>[0];
+export interface WorkerModeRuntime {
+  readonly agent: ReturnType<typeof createAgentLoop>;
+  readonly executor: ReturnType<typeof createToolExecutor>;
+  readonly freeze: (
+    parent: RunConfig,
+    team: TeamConfig,
+    agentSessionId: AgentSessionId,
+    depth: number,
+  ) => Promise<RunConfig>;
+  readonly verify: (config: RunConfig) => Promise<void>;
+  readonly verifyTool: (definition: ToolDefinition) => Promise<unknown>;
+  readonly start: NonNullable<RunDependencies['onWorkerStart']>;
+  readonly complete: NonNullable<RunDependencies['onWorkerComplete']>;
+}
+export interface WorkerModeMounts {
+  acquire(modeRef: string, runId: RunId, agentSessionId: AgentSessionId): Promise<WorkerModeRuntime>;
+  find(runId: RunId, agentSessionId: AgentSessionId): WorkerModeRuntime | undefined;
+  release(runId: RunId, agentSessionId?: AgentSessionId): Promise<void>;
+  wake(runId: RunId): Promise<void>;
+}
+
 interface ModeRuntime {
   readonly status: Omit<HostStatusFields, 'epoch' | 'cursor'> & {
     readonly configuredProfiles: number;
@@ -38,11 +66,15 @@ interface ModeRuntime {
   pluginGenerations(): PluginStatus;
   drainPlugins(): Promise<PluginStatus>;
   close(): Promise<void>;
+  stopRuns(): Promise<void>;
+  wakeTeam(runId: RunId): Promise<void> | undefined;
+  readonly worker: WorkerModeRuntime;
 }
 type ModeSelection = HostCommandResults['session.mode.select'];
 type Mount = {
   runtime: ModeRuntime;
   sessions: Set<SessionId>;
+  workers: number;
 };
 
 export async function createSessionModeRuntime({
@@ -58,11 +90,17 @@ export async function createSessionModeRuntime({
   availableModes: readonly ModeDefinition[];
   processManager: ProcessManager;
   logger: LoggerPort;
-  mount: (modeRef: string, plugins?: readonly LoadedHostPlugin[]) => Promise<ModeRuntime>;
+  mount: (
+    modeRef: string,
+    workers: WorkerModeMounts,
+    plugins?: readonly LoadedHostPlugin[],
+  ) => Promise<ModeRuntime>;
 }) {
   const defaultRef = activeMode.ref;
   const mounts = new Map<string, Mount>();
+  const workerMounts = new Map<RunId, Map<AgentSessionId, { ref: string; mount: Mount }>>();
   let queue = Promise.resolve();
+  let mountQueue = Promise.resolve();
   let closing = false;
   let closeTask: Promise<void> | undefined;
 
@@ -72,10 +110,60 @@ export async function createSessionModeRuntime({
     return mode;
   }
 
+  function serializeMount<T>(work: () => Promise<T>): Promise<T> {
+    const pending = mountQueue.then(work);
+    mountQueue = pending.then(
+      () => undefined,
+      () => undefined,
+    );
+    return pending;
+  }
+
+  const workers: WorkerModeMounts = {
+    acquire: (ref, runId, agentSessionId) =>
+      serializeMount(async () => {
+        const entries = workerMounts.get(runId) ?? new Map();
+        const existing = entries.get(agentSessionId);
+        if (existing) return existing.mount.runtime.worker;
+        const mount = await open(ref);
+        mount.workers++;
+        entries.set(agentSessionId, { ref, mount });
+        workerMounts.set(runId, entries);
+        return mount.runtime.worker;
+      }),
+    find: (runId, agentSessionId) => workerMounts.get(runId)?.get(agentSessionId)?.mount.runtime.worker,
+    release: (runId, agentSessionId) =>
+      !workerMounts.has(runId)
+        ? Promise.resolve()
+        : serializeMount(async () => {
+            const entries = workerMounts.get(runId);
+            if (!entries) return;
+            for (const [id, { ref, mount }] of entries) {
+              if (agentSessionId !== undefined && id !== agentSessionId) continue;
+              entries.delete(id);
+              if (--mount.workers === 0 && mount.sessions.size === 0 && !closing) {
+                await retire(ref, mount).catch((error) =>
+                  reportDiagnostic(logger, error, randomUUID(), 'MODE_CLEANUP_FAILED', { modeRef: ref }),
+                );
+              }
+            }
+            if (entries.size === 0) workerMounts.delete(runId);
+          }),
+    async wake(runId) {
+      const { config } = await store.environmentReader.load(runId);
+      const ref = resolveModeSelector(config.modeRef, availableModes)?.ref ?? defaultRef;
+      await mounts.get(ref)?.runtime.wakeTeam(runId);
+    },
+  };
+
   async function open(modeRef: string, plugins?: readonly LoadedHostPlugin[]) {
     const existing = mounts.get(modeRef);
     if (existing) return existing;
-    const opened = { runtime: await mount(modeRef, plugins), sessions: new Set<SessionId>() };
+    const opened = {
+      runtime: await mount(modeRef, workers, plugins),
+      sessions: new Set<SessionId>(),
+      workers: 0,
+    };
     mounts.set(modeRef, opened);
     return opened;
   }
@@ -115,7 +203,12 @@ export async function createSessionModeRuntime({
 
   async function useMount(ref: string, sessionId: SessionId) {
     const unusedDefault = mounts.get(defaultRef);
-    if (ref !== defaultRef && !mounts.has(ref) && unusedDefault?.sessions.size === 0) {
+    if (
+      ref !== defaultRef &&
+      !mounts.has(ref) &&
+      unusedDefault?.sessions.size === 0 &&
+      unusedDefault.workers === 0
+    ) {
       // Cold recovery may start with a default scope that has no session users yet.
       const plugins = unusedDefault.runtime.activePlugins();
       try {
@@ -133,7 +226,7 @@ export async function createSessionModeRuntime({
 
   async function sessionRuntime(sessionId: SessionId) {
     const { session } = await store.sessionModeState(sessionId);
-    return useMount(session.modeRef ?? defaultRef, sessionId);
+    return serializeMount(() => useMount(session.modeRef ?? defaultRef, sessionId));
   }
 
   async function runRuntime(runId: RunId, resume = false) {
@@ -147,7 +240,7 @@ export async function createSessionModeRuntime({
     // Pre-Mode logs used a legacy non-versioned name. A removed versioned Mode cannot
     // safely execute its Run's frozen tools or sandbox settings on a different mount.
     const ref = canonical || (config.modeRef?.includes('@') ? config.modeRef : defaultRef);
-    return useMount(ref, route.sessionId);
+    return serializeMount(() => useMount(ref, route.sessionId));
   }
 
   async function select(
@@ -175,6 +268,7 @@ export async function createSessionModeRuntime({
     const shouldRetire =
       priorMount &&
       previousRef !== ref &&
+      priorMount.workers === 0 &&
       priorMount.sessions.size === Number(priorMount.sessions.has(sessionId));
 
     const priorPlugins = shouldRetire ? priorMount.runtime.activePlugins() : undefined;
@@ -227,7 +321,7 @@ export async function createSessionModeRuntime({
     const { command, commandId } = request;
     switch (command.type) {
       case 'session.mode.select':
-        return serialize(() => select(commandId, command));
+        return serialize(() => serializeMount(() => select(commandId, command)));
       case 'run.submit':
         return serialize(async () => {
           const runtime = await sessionRuntime(command.input.sessionId);
@@ -298,21 +392,29 @@ export async function createSessionModeRuntime({
         }
       }),
     handle,
-    reloadPlugins: () => serialize(async () => (await open(defaultRef)).runtime.reloadPlugins()),
-    reloadPlugin: (id: string) => serialize(async () => (await open(defaultRef)).runtime.reloadPlugin(id)),
+    reloadPlugins: () =>
+      serialize(async () => (await serializeMount(() => open(defaultRef))).runtime.reloadPlugins()),
+    reloadPlugin: (id: string) =>
+      serialize(async () => (await serializeMount(() => open(defaultRef))).runtime.reloadPlugin(id)),
     deactivatePlugin: (id: string) =>
-      serialize(async () => (await open(defaultRef)).runtime.deactivatePlugin(id)),
+      serialize(async () => (await serializeMount(() => open(defaultRef))).runtime.deactivatePlugin(id)),
     pluginGenerations: () => mounts.get(defaultRef)?.runtime.pluginGenerations() ?? [],
-    drainPlugins: () => serialize(async () => (await open(defaultRef)).runtime.drainPlugins()),
+    drainPlugins: () =>
+      serialize(async () => (await serializeMount(() => open(defaultRef))).runtime.drainPlugins()),
     close() {
       closing = true;
       return (closeTask ??= (async () => {
         await queue;
         try {
+          await mountQueue;
+          const stopped = await Promise.allSettled(
+            [...mounts.values()].map(({ runtime }) => runtime.stopRuns()),
+          );
+          await mountQueue;
           const results = await Promise.allSettled(
             [...mounts.values()].map(({ runtime }) => runtime.close()),
           );
-          const failed = results.find((result) => result.status === 'rejected');
+          const failed = [...stopped, ...results].find((result) => result.status === 'rejected');
           if (failed) throw failed.reason;
         } finally {
           await processManager.close();

@@ -148,10 +148,10 @@ export function planTeam(
         : (current?.concurrency ?? teamConcurrency(team));
     const mergedConcurrency =
       asyncCoordinator && current ? Math.max(current.concurrency, incomingConcurrency) : incomingConcurrency;
-    const cappedConcurrency =
-      mainMembership.config.teamMaxConcurrency !== undefined
-        ? Math.min(mergedConcurrency, mainMembership.config.teamMaxConcurrency)
-        : mergedConcurrency;
+    const cappedConcurrency = resolveEffectiveTeamConcurrency(
+      mainMembership.config.teamDefaultConcurrency !== undefined ? team.concurrency : mergedConcurrency,
+      mainMembership.config,
+    );
     s.teams[runId] = {
       runId,
       concurrency: Math.max(1, cappedConcurrency),
@@ -185,7 +185,10 @@ export function attachTeamMember(s: ProjectionState, m: RunAgent): void {
     if (m.teamMemberId !== teamRootId || current) invalid('invalid team root');
     s.teams[m.runId] = {
       runId: m.runId,
-      concurrency: teamConcurrency(config),
+      concurrency:
+        m.config.teamDefaultConcurrency === undefined
+          ? teamConcurrency(config)
+          : resolveEffectiveTeamConcurrency(config.concurrency, m.config),
       members: [{ id: teamRootId, parent: null, agentSessionId: m.agentSessionId, status: 'waiting' }],
       tasks: config.members.map(({ id, task }) => ({ memberId: id, task, status: 'waiting' })),
       inbox: [],
@@ -245,9 +248,13 @@ export function attachTeamMember(s: ProjectionState, m: RunAgent): void {
           currentTasks.some((cur) => cur.memberId === expected.memberId && cur.task === expected.task),
         )
       : canonicalJson(expectedTasks) === canonicalJson(currentTasks);
+    const concurrency =
+      rootConfig.teamDefaultConcurrency === undefined
+        ? teamConcurrency(config)
+        : resolveEffectiveTeamConcurrency(config.concurrency, rootConfig);
     const concurrencyValid = asyncCoordinator
-      ? teamConcurrency(config) <= current.concurrency
-      : teamConcurrency(config) === current.concurrency;
+      ? concurrency <= current.concurrency
+      : concurrency === current.concurrency;
     if (
       !worker ||
       !concurrencyValid ||
@@ -311,11 +318,11 @@ export function projectTeamTurn(s: ProjectionState, turn: Turn, e: TurnEvent): v
     : undefined;
   const asyncCoordinator = mainConfig ? isAsyncCoordinatorConfig(mainConfig) : false;
 
-  const effectiveConcurrency = resolveEffectiveTeamConcurrency(
-    team.concurrency,
-    mainConfig,
-    asyncCoordinator,
-  );
+  // Older event logs may contain starts above the recorded team concurrency.
+  const effectiveConcurrency =
+    asyncCoordinator && mainConfig?.teamDefaultConcurrency === undefined
+      ? (mainConfig?.teamMaxConcurrency ?? team.concurrency)
+      : resolveEffectiveTeamConcurrency(team.concurrency, mainConfig);
   if (e.type === 'turn.started' || e.type === 'turn.resumed') {
     if (asyncCoordinator) {
       if (

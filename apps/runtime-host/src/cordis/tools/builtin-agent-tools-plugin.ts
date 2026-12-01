@@ -53,6 +53,7 @@ export function createBuiltinAgentToolsPlugin(
   notifyParent?: (delivery: TeamNotifyParentDelivery) => Promise<void>,
   steerMember?: TeamMemberAction,
   stopMember?: TeamMemberAction,
+  resolveWorkerModeRef?: (selector: string) => string | undefined,
 ) {
   return {
     name: 'builtin-agent-tools',
@@ -134,6 +135,20 @@ export function createBuiltinAgentToolsPlugin(
           versions: sets.spawnTeamV2Versions,
           priority: 0,
         },
+        ...(resolveWorkerModeRef
+          ? [
+              {
+                binding: createSpawnTeamTool({
+                  includeSandboxProfile: true,
+                  includeWorkSubpath: true,
+                  resolveModeRef: resolveWorkerModeRef,
+                  ...(resolveCaller ? { resolveCaller } : {}),
+                }),
+                versions: [],
+                priority: 0,
+              },
+            ]
+          : []),
         {
           binding: createTodoWriteTool(),
           versions: [...sets.defaultVersions, dataReviewToolSet],

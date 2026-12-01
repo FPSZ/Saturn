@@ -12,6 +12,8 @@ export const defaultTeamConcurrency = 4;
 export const maxTeamDepth = 2;
 export const maxTeamMembers = 16;
 export const maxAsyncTeamMembers = 256;
+export const teamModeSelectorPattern =
+  /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:@[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$/;
 export const teamMemberIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const teamNotifyMessagePrefix = 'notify:';
 export const defaultCoordinatorPollIntervalMs = 600_000;
@@ -33,14 +35,11 @@ export function isAsyncCoordinatorConfig(
 
 /** Resolve the total concurrent non-root worker limit consistently across scheduler and projection. */
 export function resolveEffectiveTeamConcurrency(
-  teamConcurrencyValue: number,
-  config: Pick<RunConfig, 'teamMaxConcurrency'> | undefined,
-  asyncCoordinator: boolean,
+  requested: number | undefined,
+  config?: Pick<RunConfig, 'teamDefaultConcurrency' | 'teamMaxConcurrency'>,
 ): number {
-  if (asyncCoordinator && config?.teamMaxConcurrency !== undefined) {
-    return Math.max(1, config.teamMaxConcurrency);
-  }
-  return Math.max(1, Math.min(teamConcurrencyValue, config?.teamMaxConcurrency ?? teamConcurrencyValue));
+  const concurrency = requested ?? config?.teamDefaultConcurrency ?? defaultTeamConcurrency;
+  return Math.max(1, Math.min(concurrency, config?.teamMaxConcurrency ?? concurrency));
 }
 
 export function maxRunTeamWorkers(
@@ -126,6 +125,11 @@ export function validateTeamConfig(
       member.sandboxProfile !== 'build'
     )
       invalid(`invalid sandboxProfile for team member ${member.id}`);
+    if (
+      member.modeRef !== undefined &&
+      (typeof member.modeRef !== 'string' || !teamModeSelectorPattern.test(member.modeRef))
+    )
+      invalid(`invalid modeRef for team member ${member.id}`);
     if (member.workSubpath !== undefined) {
       validateWorkSubpath(member.workSubpath as string);
     }

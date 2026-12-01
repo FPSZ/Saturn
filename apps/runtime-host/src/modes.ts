@@ -395,7 +395,6 @@ function configureMode(ref: string, raw: RawModeDefinition, builtin?: Registered
         'max_active_challenges',
         'max_helpers_per_challenge',
         'per_challenge_wall_time_ms',
-        'worker_soft_checkpoint_ms',
         'board_port',
         'board_token',
         'board_public_host',
@@ -409,6 +408,8 @@ function configureMode(ref: string, raw: RawModeDefinition, builtin?: Registered
       .filter((key) => raw[key] !== undefined)
       .map((key) => [key, raw[key]!]),
   );
+  if (ref === 'ctf@1' && raw.worker_soft_checkpoint_ms !== undefined)
+    ctfOptions.worker_soft_checkpoint_ms = raw.worker_soft_checkpoint_ms;
   if (Object.keys(ctfOptions).length) {
     if (ref !== 'ctf@1') throw new RuntimeError('INVALID_CONFIG', 'CTF settings require ctf@1');
     plugins = plugins?.map((plugin) =>
@@ -422,34 +423,55 @@ function configureMode(ref: string, raw: RawModeDefinition, builtin?: Registered
     raw.coordinator_poll_interval_ms ??
     raw.team?.coordinator_poll_interval_ms ??
     base?.team?.coordinatorPollIntervalMs;
-  const workerSoftCheckpointMs = raw.worker_soft_checkpoint_ms ?? base?.team?.workerSoftCheckpointMs;
+  const workerSoftCheckpointMs =
+    raw.team?.worker_soft_checkpoint_ms ??
+    raw.worker_soft_checkpoint_ms ??
+    base?.team?.workerSoftCheckpointMs;
   const ctfPlugin =
     ref === 'ctf@1' ? plugins?.find((plugin) => plugin.builtin === 'ctf' || plugin.id === 'ctf') : undefined;
   const rawMaxActive = ctfPlugin?.config?.max_active_challenges;
   const maxActiveDepth1 =
-    typeof rawMaxActive === 'number' && Number.isSafeInteger(rawMaxActive) && rawMaxActive >= 1
+    raw.team?.max_active_depth1 ??
+    (typeof rawMaxActive === 'number' && Number.isSafeInteger(rawMaxActive) && rawMaxActive >= 1
       ? rawMaxActive
-      : base?.team?.maxActiveDepth1;
+      : base?.team?.maxActiveDepth1);
   const isContainerSandbox = Boolean(sandbox && sandbox.backend !== 'host' && sandbox.scope !== 'none');
-  const maxConcurrency = isContainerSandbox
+  const sandboxConcurrency = isContainerSandbox
     ? sandbox?.maxConcurrentContainers !== undefined
       ? Math.max(1, sandbox.maxConcurrentContainers - 1)
       : base?.team?.maxConcurrency
     : undefined;
+  const maxConcurrency =
+    raw.team?.max_concurrency ?? (isContainerSandbox ? base?.team?.maxConcurrency : undefined);
+  const defaultConcurrency = raw.team?.default_concurrency ?? base?.team?.defaultConcurrency;
+  if (defaultConcurrency !== undefined && maxConcurrency !== undefined && defaultConcurrency > maxConcurrency)
+    throw new RuntimeError(
+      'INVALID_CONFIG',
+      `Mode ${ref}: team.default_concurrency exceeds team.max_concurrency`,
+    );
+  const effectiveMaxConcurrency =
+    sandboxConcurrency === undefined
+      ? maxConcurrency
+      : Math.min(sandboxConcurrency, raw.team?.max_concurrency ?? sandboxConcurrency);
+  const defaultPreset = raw.team?.default_preset ?? base?.team?.defaultPreset;
   const team =
+    defaultPreset !== undefined ||
     maxDepth !== undefined ||
     asyncCoordinator !== undefined ||
     coordinatorPollIntervalMs !== undefined ||
     workerSoftCheckpointMs !== undefined ||
     maxActiveDepth1 !== undefined ||
-    maxConcurrency !== undefined
+    defaultConcurrency !== undefined ||
+    effectiveMaxConcurrency !== undefined
       ? {
           ...(maxDepth !== undefined ? { maxDepth } : {}),
+          ...(defaultPreset !== undefined ? { defaultPreset } : {}),
           ...(asyncCoordinator !== undefined ? { asyncCoordinator } : {}),
           ...(coordinatorPollIntervalMs !== undefined ? { coordinatorPollIntervalMs } : {}),
           ...(workerSoftCheckpointMs !== undefined ? { workerSoftCheckpointMs } : {}),
           ...(maxActiveDepth1 !== undefined ? { maxActiveDepth1 } : {}),
-          ...(maxConcurrency !== undefined ? { maxConcurrency } : {}),
+          ...(defaultConcurrency !== undefined ? { defaultConcurrency } : {}),
+          ...(effectiveMaxConcurrency !== undefined ? { maxConcurrency: effectiveMaxConcurrency } : {}),
         }
       : undefined;
   const budget = { ...builtin?.budget, overrides: readConfiguredRunBudget(raw.limits) };

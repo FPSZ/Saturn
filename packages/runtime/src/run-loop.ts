@@ -1,6 +1,5 @@
 import {
   BACKGROUND_CONTEXT_PREFIX,
-  isAsyncCoordinatorConfig,
   isTerminalRunStatus,
   maxRunTeamWorkers,
   RuntimeError,
@@ -8,6 +7,8 @@ import {
   teamRootId,
   validateStartedRun,
   validateTeamConfig,
+  maxTeamDepth,
+  isAsyncCoordinatorConfig,
 } from '@saturn-universe/core';
 import type {
   HostCommand,
@@ -32,6 +33,7 @@ import type {
   SurfaceReader,
   RunConfig,
   TeamConfig,
+  TeamMemberConfig,
   TeamMemberActionResult,
   TeamMemberState,
   ToolContext,
@@ -81,10 +83,11 @@ export function createRunLoop(
     tools: ToolExecutionReader;
     surface?: SurfaceReader;
     freezeWorkerConfig?: (
+      runId: RunId,
       mainConfig: RunConfig,
       team: TeamConfig,
       id: AgentSessionId,
-      options?: { readonly depth?: number },
+      member: TeamMemberConfig,
     ) => Promise<RunConfig>;
     verifyPluginVersions?: (runId: RunId) => Promise<void>;
     completionPolicy?: RunCompletionPolicy;
@@ -541,23 +544,12 @@ export function createRunLoop(
               }
             }
           }
-          const asyncCoordinator = isAsyncCoordinatorConfig(env.config);
-          const rawConcurrency =
-            spawnReq.team.concurrency ??
-            (teamState ? teamState.concurrency : env.config.teamHint?.concurrency);
-          const mergedConcurrency =
-            asyncCoordinator && teamState && rawConcurrency !== undefined
-              ? Math.max(teamState.concurrency, rawConcurrency)
-              : rawConcurrency;
-          const clampedConcurrency =
-            mergedConcurrency !== undefined && env.config.teamMaxConcurrency !== undefined
-              ? Math.min(mergedConcurrency, env.config.teamMaxConcurrency)
-              : mergedConcurrency;
+          const concurrency = spawnReq.team.concurrency ?? env.config.teamHint?.concurrency;
           const candidate: TeamConfig = {
             members: normalizedMembers,
-            ...(clampedConcurrency !== undefined ? { concurrency: clampedConcurrency } : {}),
+            ...(concurrency !== undefined ? { concurrency } : {}),
           };
-          validateTeamConfig(candidate);
+          validateTeamConfig(candidate, { maxDepth: env.config.teamMaxDepth ?? maxTeamDepth });
           const historicalIds = new Set(teamState?.tasks.map(({ memberId }) => memberId));
           const duplicate = candidate.members.find(({ id }) => historicalIds.has(id));
           if (duplicate)
@@ -602,7 +594,7 @@ export function createRunLoop(
           const workerAgentId = d.id() as AgentId;
           const workerAgentSessionId = d.id() as AgentSessionId;
           const workerConfig = d.freezeWorkerConfig
-            ? await d.freezeWorkerConfig(env.config, spawnedTeam, workerAgentSessionId, { depth: 1 })
+            ? await d.freezeWorkerConfig(runId, env.config, spawnedTeam, workerAgentSessionId, member)
             : { ...baseConfig, team: spawnedTeam, agentDepth: 1 };
           spawnEvents.push(
             d.journal.event(
