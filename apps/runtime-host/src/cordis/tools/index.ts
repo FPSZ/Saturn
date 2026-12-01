@@ -23,6 +23,7 @@ export interface HostToolOptions {
   suppressedGuidanceRoles?: ReadonlySet<'main' | 'worker'>;
   skillService?: SkillRegistryService;
   steerMember?: TeamMemberAction;
+  stopMember?: TeamMemberAction;
   notifyParent?: (delivery: TeamNotifyParentDelivery) => Promise<void>;
 }
 
@@ -43,6 +44,7 @@ export function createToolPlugins(
     skillService,
     notifyParent,
     steerMember,
+    stopMember,
   } = options;
   const effectiveWorkspaceTools = Boolean(config.workspaceTools);
   const effectiveProcessManager = config.processManager ?? effectiveWorkspaceTools;
@@ -80,6 +82,7 @@ export function createToolPlugins(
               skillService,
               notifyParent,
               steerMember,
+              stopMember,
             ),
           ),
         ]

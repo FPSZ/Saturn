@@ -159,7 +159,7 @@ const commands = {
       .prepare(
         `SELECT * FROM events WHERE run_id=? AND position>? AND position<=? AND (
         event_type IN ('run.started','run.paused','run.resumed',${terminalEventParameters},'run.plugin.availability',
-          'run.team.planned','run.team.message.sent','run.search.started','run.search.branch.created',
+          'run.team.planned','run.team.member.stop_requested','run.team.message.sent','run.search.started','run.search.branch.created',
           'run.search.branch.evaluated','run.search.converged','model.failed')
         OR (event_type='tool.call.settled' AND json_extract(payload_json,'$.message.result.outcome.data.kind') IN ('todo_write','review_numeric_data'))
       ) ORDER BY position LIMIT ?`,

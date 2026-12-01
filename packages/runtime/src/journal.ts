@@ -431,6 +431,8 @@ function findCause(
       );
     case 'run.team.planned':
       return latest(['turn.completed'], sameRun) ?? latest(['run.started'], sameRun);
+    case 'run.team.member.stop_requested':
+      return latest(['turn.started', 'turn.resumed'], sameTurn);
     case 'run.team.message.sent':
       return (
         latest(['turn.completed'], (fact) => fact.messageId === event.payload.messageId && sameRun(fact)) ??
@@ -443,6 +445,7 @@ function findCause(
         (fact) => fact.messageId === event.payload.messageId && sameRun(fact),
       );
     case 'turn.interrupted':
+      if (event.payload.stoppedByMain) return latest(['run.team.member.stop_requested'], sameTurn);
       return (
         latest(['model.failed', 'tool.call.outcome_unknown'], sameTurn) ??
         latest(['run.cancel_requested'], sameRun)
@@ -494,6 +497,7 @@ function turnIdOf(event: JournalEvent): string | undefined {
     case 'turn.completed':
     case 'turn.failed':
     case 'turn.interrupted':
+    case 'run.team.member.stop_requested':
       return event.payload.turnId;
     case 'model.requested':
       return event.payload.request.turnId;

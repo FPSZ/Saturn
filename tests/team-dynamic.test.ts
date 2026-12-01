@@ -37,7 +37,7 @@ const call = (name: string, args: object, id: string) => ({
 
 async function setupTeamHost(
   handler: Parameters<typeof modelFixture>[0],
-  options: { workspaceTools?: boolean } = {},
+  options: { workspaceTools?: boolean; asyncCoordinator?: boolean } = {},
 ) {
   const fixture = await modelFixture(handler);
   const root = await mkdtemp(path.resolve('.tmp/v01-team-'));
@@ -50,7 +50,13 @@ async function setupTeamHost(
     version: 1,
     default_profile: 'main',
     workspace_tools: options.workspaceTools ?? false,
-    run_defaults: { max_model_attempts: 16 },
+    run_defaults: {
+      max_model_attempts: options.asyncCoordinator ? 24 : 16,
+      ...(options.asyncCoordinator ? { mode_ref: 'async@1', max_parallel_tools: 1 } : {}),
+    },
+    ...(options.asyncCoordinator
+      ? { modes: { 'async@1': { display_name: 'Async Team Mode', team: { async_coordinator: true } } } }
+      : {}),
     profiles: {
       main: {
         provider_id: 'main-provider',
@@ -1146,6 +1152,173 @@ function deferred<T = void>() {
   });
   return { promise, resolve };
 }
+
+it('stops one worker after progress, waits for tool cleanup, and backfills while another worker continues', async () => {
+  const releaseB = deferred();
+  const stopReason = 'Worker A has collected enough evidence';
+  let aPid: number | undefined;
+  let cStartedWhileBRunning = false;
+  let bWaiting = false;
+  let stopReportSeen = false;
+  let mainTools: string[] = [];
+  let workerTools: string[] = [];
+  const f = await setupTeamHost(
+    async (body, index) => {
+      const input = body.input as { type: string; call_id?: string; output?: string }[];
+      const task = JSON.stringify(input[0]);
+      const joined = JSON.stringify(input);
+      const returned = (callId: string) =>
+        input.find((item) => item.type === 'function_call_output' && item.call_id === callId)?.output;
+      const names = ((body.tools as { name: string }[] | undefined) ?? []).map(({ name }) => name);
+      if (task.includes('STOP_TEST_A')) {
+        workerTools = names;
+        if (returned('a_run')) return final('A unexpectedly resumed', 'a_unexpected');
+        if (returned('a_notify'))
+          return call(
+            'run_process',
+            { program: process.execPath, args: ['wait-for-abort.cjs'], cwd: '.' },
+            'a_run',
+          );
+        return call('team_notify_parent', { message: 'A is ready for a decision' }, 'a_notify');
+      }
+      if (task.includes('STOP_TEST_B')) {
+        bWaiting = true;
+        await releaseB.promise;
+        bWaiting = false;
+        return final('B completed normally', 'b_done');
+      }
+      if (task.includes('STOP_TEST_C')) {
+        cStartedWhileBRunning = bWaiting;
+        return final('C used the released slot', 'c_done');
+      }
+
+      mainTools = names;
+      if (joined.includes('tool_outcome_unconfirmed'))
+        return final('Unexpected tool outcome', `unknown_${index}`);
+      if (joined.includes('requestedBy') && joined.includes(stopReason) && joined.includes('cleanup')) {
+        stopReportSeen = true;
+        if (!returned('stop_again'))
+          return call('team_stop_member', { memberId: 'A', reason: 'Retry' }, 'stop_again');
+        if (!returned('stop_missing'))
+          return call('team_stop_member', { memberId: 'missing', reason: 'Retry' }, 'stop_missing');
+        return final('Main processed the stop report', `reported_${index}`);
+      }
+      if (returned('stop_a')) return final('Main requested the stop', `requested_${index}`);
+      if (joined.includes('A is ready for a decision') && !stopReportSeen) {
+        await expect.poll(() => bWaiting, { timeout: 5000 }).toBe(true);
+        const pidPath = path.join(f.root, 'a.pid');
+        await expect
+          .poll(() => readFile(pidPath, 'utf8').catch(() => ''), { timeout: 5000 })
+          .toMatch(/^\d+$/);
+        aPid = Number(await readFile(pidPath, 'utf8'));
+        return call('team_stop_member', { memberId: 'A', reason: stopReason }, 'stop_a');
+      }
+      if (joined.includes('C used the released slot') || stopReportSeen)
+        return final('Main reviewed the team update', `review_${index}`);
+      return call(
+        'spawn_team',
+        {
+          reason: 'Run two workers and queue a third',
+          concurrency: 2,
+          members: [
+            { id: 'A', parent: 'main', task: 'STOP_TEST_A' },
+            { id: 'B', parent: 'main', task: 'STOP_TEST_B' },
+            { id: 'C', parent: 'main', task: 'STOP_TEST_C' },
+          ],
+        },
+        'stop_spawn',
+      );
+    },
+    { workspaceTools: true, asyncCoordinator: true },
+  );
+  try {
+    await writeFile(
+      path.join(f.root, 'wait-for-abort.cjs'),
+      [
+        "require('node:fs').writeFileSync('a.pid', String(process.pid));",
+        'setTimeout(() => process.exit(7), 12000);',
+      ].join('\n'),
+    );
+    const { runId } = (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: f.sessionId,
+        permissionMode: 'full',
+        content: [{ type: 'text', text: 'Coordinate the stop test.' }],
+      },
+    })) as { runId: RunId };
+    await expect.poll(() => cStartedWhileBRunning, { timeout: 10000 }).toBe(true);
+    await expect.poll(() => stopReportSeen, { timeout: 5000 }).toBe(true);
+    expect(mainTools).toEqual(expect.arrayContaining(['team_steer_member', 'team_stop_member']));
+    expect(workerTools).not.toContain('team_stop_member');
+    expect(workerTools).not.toContain('team_steer_member');
+    expect(aPid).toBeDefined();
+    expect(() => process.kill(aPid!, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+
+    releaseB.resolve();
+    await expect
+      .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 10000 })
+      .toBe('completed');
+    const team = (await f.send({ type: 'team.query', runId })) as unknown as Omit<TeamState, 'inbox'>;
+    expect(team.members).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: 'A',
+          status: 'stopped',
+          stopRequest: { requestedBy: 'main', reason: stopReason },
+        }),
+        expect.objectContaining({ id: 'B', status: 'completed' }),
+        expect.objectContaining({ id: 'C', status: 'completed' }),
+      ]),
+    );
+    expect(team.tasks).toContainEqual(expect.objectContaining({ memberId: 'A', status: 'stopped' }));
+    const { inbox } = (await f.send({ type: 'team.inbox', runId, memberId: 'main' })) as unknown as Pick<
+      TeamState,
+      'inbox'
+    >;
+    const report = inbox.find(
+      ({ messageId, from, to }) => messageId.includes(':stop-report:') && from === 'A' && to === 'main',
+    );
+    expect(JSON.parse(report!.text)).toEqual({
+      status: 'stopped',
+      memberId: 'A',
+      requestedBy: 'main',
+      reason: stopReason,
+      cleanup: 'complete',
+    });
+    expect(report?.readAt).toBeDefined();
+    const a = team.members.find(({ id }) => id === 'A')!;
+    const main = team.members.find(({ id }) => id === 'main')!;
+    const workerSurface = await f.store.surfaceReader.read(a.agentSessionId);
+    expect(workerSurface.items).toContainEqual(
+      expect.objectContaining({
+        message: expect.objectContaining({
+          role: 'tool',
+          result: expect.objectContaining({
+            outcome: expect.objectContaining({
+              status: 'cancelled',
+              data: expect.objectContaining({ terminationConfirmed: true }),
+            }),
+          }),
+        }),
+      }),
+    );
+    const mainSurface = await f.store.surfaceReader.read(main.agentSessionId);
+    const outcomes = mainSurface.items.flatMap(({ message }) =>
+      message.role === 'tool' ? [message.result.outcome] : [],
+    );
+    expect(outcomes).toContainEqual(
+      expect.objectContaining({ data: expect.objectContaining({ memberId: 'A', status: 'ended' }) }),
+    );
+    expect(outcomes).toContainEqual(
+      expect.objectContaining({ error: expect.objectContaining({ code: 'INVALID_TARGET' }) }),
+    );
+  } finally {
+    releaseB.resolve();
+    await f.close();
+  }
+}, 30000);
 
 it('supports async coordinator incremental wake-up, dynamic backfill, team_notify_parent, and watchdog heartbeat', async () => {
   const w2Gate = deferred<void>();

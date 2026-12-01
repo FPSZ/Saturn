@@ -373,6 +373,11 @@ export function createTeamNotifyParentTool(options?: CreateTeamNotifyParentToolO
 }
 
 export const teamSteerMemberToolName = 'team_steer_member';
+export const teamStopMemberToolName = 'team_stop_member';
+
+export function isTeamMemberControlTool(name: string): boolean {
+  return name === teamSteerMemberToolName || name === teamStopMemberToolName;
+}
 
 export type TeamMemberAction = (
   ctx: ToolContext,
@@ -389,10 +394,19 @@ export function createTeamSteerMemberTool(steer: TeamMemberAction): ToolBinding 
   );
 }
 
+export function createTeamStopMemberTool(stop: TeamMemberAction): ToolBinding {
+  return createTeamMemberTool(
+    teamStopMemberToolName,
+    'Stop one active team worker. Provide the reason. The other workers continue, and you receive a report after cleanup.',
+    'reason',
+    stop,
+  );
+}
+
 function createTeamMemberTool(
   name: string,
   description: string,
-  field: 'message',
+  field: 'message' | 'reason',
   action: TeamMemberAction,
 ): ToolBinding {
   return {
@@ -418,7 +432,7 @@ function createTeamMemberTool(
     },
     handler: {
       async invoke(input, ctx): Promise<ToolObservation> {
-        const parsed = input as { memberId?: string; message?: string } | null;
+        const parsed = input as Partial<Record<'memberId' | 'message' | 'reason', unknown>> | null;
         const memberId = parsed?.memberId;
         if (typeof memberId !== 'string' || !teamMemberIdPattern.test(memberId) || memberId === teamRootId)
           return notifyError('INVALID_INPUT', 'memberId must identify a worker in the current Run');

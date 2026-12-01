@@ -330,7 +330,8 @@ export function projectTeamTurn(s: ProjectionState, turn: Turn, e: TurnEvent): v
   }
   if (e.type === 'turn.started' && !(member.id === teamRootId && asyncCoordinator)) {
     for (const child of team.members.filter(({ parent }) => parent === member.id)) {
-      const childFinished = child.status === 'completed' || isDegradedWorkerTurn(s, child.turnId);
+      const childFinished =
+        child.status === 'completed' || child.status === 'stopped' || isDegradedWorkerTurn(s, child.turnId);
       if (
         !childFinished ||
         !team.inbox.some(
@@ -344,7 +345,11 @@ export function projectTeamTurn(s: ProjectionState, turn: Turn, e: TurnEvent): v
         invalid('team member is waiting for child reports');
     }
   }
-  const progress = { turnId: turn.id, status: turn.status };
+  const stoppedByMain = e.type === 'turn.interrupted' && e.payload.stoppedByMain;
+  if (stoppedByMain && (!member.stopRequest || e.payload.reason !== 'cancelled'))
+    invalid('member stop requires a coordinator request');
+  const status = stoppedByMain && s.runStates[turn.runId]?.status !== 'cancelling' ? 'stopped' : turn.status;
+  const progress = { turnId: turn.id, status } as const;
   s.teams[turn.runId] = {
     ...team,
     members: team.members.map((item) => (item === member ? { ...item, ...progress } : item)),
@@ -356,6 +361,40 @@ export function projectTeamTurn(s: ProjectionState, turn: Turn, e: TurnEvent): v
             ...(e.type === 'turn.completed' ? { resultMessageId: e.payload.finalMessageId } : {}),
           }
         : task,
+    ),
+  };
+}
+
+export function projectTeamStopRequest(
+  s: ProjectionState,
+  e: RuntimeEvent<'run.team.member.stop_requested'>,
+  run: RunState | undefined,
+): void {
+  const { runId } = e.scope;
+  const team = s.teams[runId];
+  const { memberId, turnId, requesterAgentSessionId, requestedBy, reason } = e.payload;
+  const main = team?.members.find(({ id }) => id === teamRootId);
+  const config = main && s.memberships[`${runId}:${main.agentSessionId}`]?.config;
+  const worker = team?.members.find(({ id }) => id === memberId);
+  if (
+    !team ||
+    run?.status !== 'running' ||
+    main?.agentSessionId !== requesterAgentSessionId ||
+    main.status !== 'running' ||
+    !config ||
+    !isAsyncCoordinatorConfig(config) ||
+    !worker?.parent ||
+    worker.status !== 'running' ||
+    worker.turnId !== turnId ||
+    worker.stopRequest ||
+    !reason.trim() ||
+    reason.length > 4000
+  )
+    invalid('member stop requires a running worker and the main coordinator');
+  s.teams[runId] = {
+    ...team,
+    members: team.members.map((member) =>
+      member === worker ? { ...member, stopRequest: { requestedBy, reason } } : member,
     ),
   };
 }

@@ -20,7 +20,7 @@ import {
   plannerToolName,
   spawnTeamToolName,
   teamNotifyParentToolName,
-  teamSteerMemberToolName,
+  isTeamMemberControlTool,
   todoWriteToolName,
 } from '@saturn-universe/tools';
 import type { ProviderCatalog } from '../../provider-catalog.js';
@@ -421,7 +421,7 @@ function createToolsService(
         definition.name === spawnTeamToolName ||
         definition.name === todoWriteToolName ||
         definition.name === teamNotifyParentToolName ||
-        definition.name === teamSteerMemberToolName
+        isTeamMemberControlTool(definition.name)
       )
         return { decision: 'allow' };
       if (definition.name === skillToolName) return { decision: 'allow' };
@@ -511,7 +511,7 @@ function createToolsService(
     const allowMemberControl = target.role === 'main' && isAsyncCoordinatorConfig(runConfig);
     const definitions = rawDefinitions.filter(
       ({ name }) =>
-        (allowMemberControl || name !== teamSteerMemberToolName) &&
+        (allowMemberControl || !isTeamMemberControlTool(name)) &&
         (target.role !== 'worker' || config.workerAllowTargetServices || !sandboxTargetToolNames.has(name)),
     );
     const allowed = runConfig.contextExtensions?.mode?.allowedTools;
@@ -631,7 +631,7 @@ function createToolsService(
         .filter(
           ({ name }) =>
             name !== todoWriteToolName &&
-            name !== teamSteerMemberToolName &&
+            !isTeamMemberControlTool(name) &&
             (allowSpawnTeam || name !== spawnTeamToolName) &&
             (allowNotifyParent || name !== teamNotifyParentToolName) &&
             (allowTargetServices || !sandboxTargetToolNames.has(name)),

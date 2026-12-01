@@ -16,6 +16,7 @@ import {
   createSpawnTeamTool,
   createTeamNotifyParentTool,
   createTeamSteerMemberTool,
+  createTeamStopMemberTool,
   createTodoWriteTool,
   dataReviewToolSet,
   teamNotifyParentToolName,
@@ -51,6 +52,7 @@ export function createBuiltinAgentToolsPlugin(
   skillService?: SkillRegistryService,
   notifyParent?: (delivery: TeamNotifyParentDelivery) => Promise<void>,
   steerMember?: TeamMemberAction,
+  stopMember?: TeamMemberAction,
 ) {
   return {
     name: 'builtin-agent-tools',
@@ -92,7 +94,7 @@ export function createBuiltinAgentToolsPlugin(
                 activeDepth1Count = (team?.members ?? []).filter(
                   (member) =>
                     member.parent === 'main' &&
-                    !['completed', 'failed', 'interrupted'].includes(member.status),
+                    !['completed', 'failed', 'interrupted', 'stopped'].includes(member.status),
                 ).length;
               }
               return {
@@ -178,8 +180,11 @@ export function createBuiltinAgentToolsPlugin(
         }),
       );
 
-      if (steerMember) {
-        const { definition, handler } = createTeamSteerMemberTool(steerMember);
+      const memberControls = [
+        ...(steerMember ? [createTeamSteerMemberTool(steerMember)] : []),
+        ...(stopMember ? [createTeamStopMemberTool(stopMember)] : []),
+      ];
+      for (const { definition, handler } of memberControls) {
         ctx.effect(() =>
           tools.registerTool(definition, handler, sets.defaultVersions, {
             scope: { kind: 'role', roles: ['main'] },

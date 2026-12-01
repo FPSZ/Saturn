@@ -451,13 +451,15 @@ export interface TeamMemberState {
   readonly parent: string | null;
   readonly agentSessionId: AgentSessionId;
   readonly turnId?: TurnId;
-  readonly status: 'waiting' | TurnStatus;
+  readonly status: TeamMemberStatus;
+  readonly stopRequest?: { readonly requestedBy: 'main'; readonly reason: string };
 }
+export type TeamMemberStatus = 'waiting' | 'stopped' | TurnStatus;
 export interface TeamTaskState {
   readonly memberId: string;
   readonly task: string;
   readonly turnId?: TurnId;
-  readonly status: 'waiting' | TurnStatus;
+  readonly status: TeamMemberStatus;
   readonly resultMessageId?: MessageId;
 }
 export interface TeamInboxMessage {
@@ -659,6 +661,7 @@ export type RunEventType =
   | 'run.created'
   | 'run.agent.attached'
   | 'run.team.planned'
+  | 'run.team.member.stop_requested'
   | 'run.team.message.sent'
   | 'run.team.message.read'
   | 'run.search.started'
@@ -733,6 +736,13 @@ export interface EventDataMap {
     readonly verificationCriteria?: readonly string[];
     readonly team?: TeamConfig;
   };
+  'run.team.member.stop_requested': {
+    readonly memberId: string;
+    readonly turnId: TurnId;
+    readonly requesterAgentSessionId: AgentSessionId;
+    readonly requestedBy: 'main';
+    readonly reason: string;
+  };
   'run.team.message.sent': {
     readonly messageId: string;
     readonly from: string;
@@ -797,6 +807,7 @@ export interface EventDataMap {
   'turn.failed': { readonly turnId: TurnId; readonly error: RuntimeFailure; readonly usage: Usage };
   'turn.interrupted': {
     readonly turnId: TurnId;
+    readonly stoppedByMain?: true;
     readonly reason: 'cancelled' | 'timeout' | 'limit';
     readonly usage: Usage;
     readonly unresolvedCallIds: readonly ToolCallId[];

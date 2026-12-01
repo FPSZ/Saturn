@@ -28,6 +28,7 @@ import type {
   RunCompletionPolicy,
   ToolExecutionReader,
   EventIntent,
+  EventDataMap,
   SurfaceReader,
   RunConfig,
   TeamConfig,
@@ -42,7 +43,13 @@ import type {
 } from '@saturn-universe/core';
 import type { CommandDependencies } from './command-dependencies.js';
 import { createCommandHandler } from './command-handler.js';
-import { approvalResumeDeadline, driveTeam, extractSpawnTeamCall, type TeamWake } from './team-loop.js';
+import {
+  approvalResumeDeadline,
+  driveTeam,
+  extractSpawnTeamCall,
+  type TeamWake,
+  workerStopReason,
+} from './team-loop.js';
 import {
   driveSelectiveSearch,
   formatSearchResultMessage,
@@ -107,6 +114,7 @@ export function createRunLoop(
   wakeTeam(runId: RunId): Promise<void> | undefined;
   steer(commandId: CommandId, command: Extract<HostCommand, { type: 'run.steer' }>): Promise<void>;
   steerMember(caller: MemberToolCaller, memberId: string, message: string): Promise<TeamMemberActionResult>;
+  stopMember(caller: MemberToolCaller, memberId: string, reason: string): Promise<TeamMemberActionResult>;
   requestCancel(runId: RunId, commandId: CommandId, reason: string): Promise<{ work: Promise<void> }>;
   drain(): Promise<void>;
   stop(): Promise<void>;
@@ -156,7 +164,7 @@ export function createRunLoop(
   }
 
   function isFinishedWorker(member: TeamMemberState): boolean {
-    return member.status === 'completed' || member.status === 'failed' || member.status === 'interrupted';
+    return ['completed', 'failed', 'interrupted', 'stopped'].includes(member.status);
   }
 
   async function steer(commandId: CommandId, command: SteeringCommand): Promise<void> {
@@ -219,6 +227,68 @@ export function createRunLoop(
     }
     return { status: 'inactive', message: `Worker "${memberId}" has no active turn accepting steering.` };
   }
+  async function stopMember(
+    caller: MemberToolCaller,
+    memberId: string,
+    reason: string,
+  ): Promise<TeamMemberActionResult> {
+    const worker = await findTeamWorker(caller, memberId);
+    if (!('agentSessionId' in worker)) return worker;
+    if (isFinishedWorker(worker)) return endedMember(memberId);
+    const wake = teamWakes.get(caller.runId);
+    const controller = wake?.workers.get(memberId);
+    const inactive: TeamMemberActionResult = {
+      status: 'inactive',
+      message: `Worker "${memberId}" has no active turn to stop.`,
+    };
+    if (worker.stopRequest)
+      return { status: 'accepted', message: `Stop already requested for worker "${memberId}".` };
+    if (!wake || !controller || worker.status !== 'running' || !worker.turnId) return inactive;
+
+    const { workspaceId, sessionId, runId } = await d.environment
+      .load(caller.runId)
+      .then(({ route }) => route);
+    const request: EventDataMap['run.team.member.stop_requested'] = {
+      memberId,
+      turnId: worker.turnId,
+      requesterAgentSessionId: caller.agentSessionId,
+      requestedBy: teamRootId,
+      reason,
+    };
+    try {
+      await d.journal.append(
+        `team-stop:${runId}:${caller.executionKey}`,
+        [
+          d.journal.event(
+            'run.team.member.stop_requested',
+            { kind: 'run', workspaceId, sessionId, runId },
+            request,
+          ),
+        ],
+        undefined,
+        request,
+      );
+    } catch (error) {
+      if (
+        !(error instanceof RuntimeError) ||
+        !['INVALID_TRANSITION', 'VERSION_CONFLICT', 'PROJECTION_FAILED'].includes(error.code)
+      )
+        throw error;
+      const latest = (await d.state.team?.(runId))?.members.find(({ id }) => id === memberId);
+      if (latest && isFinishedWorker(latest)) return endedMember(memberId);
+      if (latest?.stopRequest)
+        return { status: 'accepted', message: `Stop already requested for worker "${memberId}".` };
+      if (latest?.status !== 'running' || (await d.state.run(runId)).status !== 'running') return inactive;
+      throw error;
+    }
+    controller.abort(workerStopReason);
+    wake.target.dispatchEvent(new Event('wake'));
+    return {
+      status: 'accepted',
+      message: `Stop requested for worker "${memberId}". Cleanup is in progress.`,
+    };
+  }
+
   let stopping = false;
   async function drive(runId: RunId, signal: AbortSignal, prepare?: PrepareRun): Promise<void> {
     const existing = active.get(runId);
@@ -408,7 +478,7 @@ export function createRunLoop(
       const shouldDriveTeam = Boolean(teamState && teamState.members.length > 1 && !teamCompleted);
       let stepResult: AgentResult | undefined;
       if (shouldDriveTeam) {
-        const wake: TeamWake = { target: new EventTarget(), waiters: new Set() };
+        const wake: TeamWake = { target: new EventTarget(), waiters: new Set(), workers: new Map() };
         teamWakes.set(runId, wake);
         try {
           stepResult = await driveTeam(
@@ -945,6 +1015,7 @@ export function createRunLoop(
     requestCancel,
     steer,
     steerMember,
+    stopMember,
     async cancel(runId: RunId, commandId: CommandId, reason: string) {
       const { work } = await requestCancel(runId, commandId, reason);
       await work;
