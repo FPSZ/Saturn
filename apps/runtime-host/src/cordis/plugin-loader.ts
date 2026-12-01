@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile, realpath, stat } from 'node:fs/promises';
+import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { createRequire, findPackageJSON, registerHooks } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Context } from '@deepseek-ai/cordis';
 import { canonicalJson, RuntimeError } from '@saturn-universe/core';
 import type { LoggerPort, ModeDefinition } from '@saturn-universe/core';
+import { isInsideSkillDir } from '@saturn-universe/protocol';
 import {
   SATURN_PLUGIN_SDK_VERSION,
   SUPPORTED_CORDIS_VERSION,
@@ -36,7 +37,7 @@ const nativeImportModule = 'data:text/javascript,export const load = (url) => im
 
 type PluginConfiguration = Pick<
   Awaited<ReturnType<typeof loadHostConfiguration>>,
-  'configSource' | 'configPath' | 'trustedPlugins'
+  'configSource' | 'configPath' | 'trustedPlugins' | 'modePluginSources'
 >;
 
 export async function loadModePlugins(
@@ -49,14 +50,22 @@ export async function loadModePlugins(
     readonly timeoutMs?: number;
   },
 ): Promise<LoadedHostPlugin[]> {
-  const { configPath, configSource, trustedPlugins } = configuration;
+  const { configPath, configSource, trustedPlugins, modePluginSources } = configuration;
   const isTrusted = Boolean(trustedPlugins && (configSource === 'user' || configSource === 'explicit'));
+  const sources = modePluginSources?.get(activeMode.ref);
   const bindings = [...(activeMode.plugins ?? [])].sort((a, b) => a.id.localeCompare(b.id));
+  const resolveBinding = (id: string, entry: string) => {
+    const source = sources?.get(id);
+    if (source) return resolveEntry(id, source.directory, entry, source.bundled);
+    if (!configPath) throw new RuntimeError('INVALID_CONFIG', 'Plugin configuration requires a file path');
+    return resolveEntry(id, path.dirname(configPath), entry);
+  };
 
   if (!isTrusted) {
     let hasEnabledUntrusted = false;
     for (const binding of bindings) {
       const id = binding.id;
+      if (sources?.has(id)) continue;
       if (binding.builtin) {
         if (binding.enabled === false) continue;
         if (binding.entry) {
@@ -93,9 +102,7 @@ export async function loadModePlugins(
       let filename: string;
       let directoryManifest: string | undefined;
       if (binding.entry) {
-        if (!configPath)
-          throw new RuntimeError('INVALID_CONFIG', 'Plugin configuration requires a file path');
-        const resolved = await resolveEntry(id, path.dirname(configPath), binding.entry);
+        const resolved = await resolveBinding(id, binding.entry);
         filename = resolved.filename;
         directoryManifest = resolved.directoryManifest;
       } else {
@@ -114,8 +121,7 @@ export async function loadModePlugins(
     if (!entry) {
       throw new RuntimeError('INVALID_CONFIG', `Mode ${activeMode.ref} plugin ${id} is missing an entry`);
     }
-    if (!configPath) throw new RuntimeError('INVALID_CONFIG', 'Plugin configuration requires a file path');
-    const resolved = await resolveEntry(id, path.dirname(configPath), entry);
+    const resolved = await resolveBinding(id, entry);
     const mergedConfig = binding.config ? ({ ...binding.config } as PluginConfig) : undefined;
     loaded.push(
       await loadPluginFromEntry(id, resolved.filename, resolved.directoryManifest, mergedConfig, reload),
@@ -241,21 +247,45 @@ async function importPlugin(id: string, entryUrl: string, timeoutMs: number) {
   }
 }
 
-async function resolveEntry(id: string, directory: string, entry: string) {
+async function bundledEntry(directory: string, entry: string) {
+  const local = path.resolve(directory, entry);
+  if (!isInsideSkillDir(directory, local)) throw new Error('Entry is outside the Mode directory');
+  try {
+    await lstat(local);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || !entry.startsWith('./modes/')) throw error;
+    const modes = path.dirname(directory);
+    const legacy = path.resolve(path.dirname(modes), entry);
+    if (!isInsideSkillDir(modes, legacy)) throw new Error('Entry is outside the user modes directory');
+    return { supplied: legacy, boundary: modes };
+  }
+  return { supplied: local, boundary: directory };
+}
+
+async function resolveEntry(id: string, directory: string, entry: string, bundled = false) {
   try {
     // Drive-relative paths would otherwise fall back to that drive's working directory on Windows.
     const root = path.parse(entry).root;
     if (process.platform === 'win32' && root && (!path.isAbsolute(entry) || root.length === 1))
       throw new Error('A Windows absolute path requires a drive or network share');
-    const target = await realpath(path.resolve(directory, entry));
+    const { supplied, boundary } = bundled
+      ? await bundledEntry(directory, entry)
+      : { supplied: path.resolve(directory, entry), boundary: undefined };
+    const target = await realpath(supplied);
+    if (boundary && !isInsideSkillDir(boundary, target))
+      throw new Error('Entry resolves outside its directory');
     if ((await stat(target)).isFile()) return { filename: target };
     const directoryManifest = path.join(target, 'package.json');
+    if (boundary && !isInsideSkillDir(boundary, await realpath(directoryManifest)))
+      throw new Error('Package manifest resolves outside its directory');
     const manifest = await readManifest(directoryManifest);
     const entryFile =
       typeof manifest?.name === 'string' && manifest.exports !== undefined && manifest.exports !== null
         ? fileURLToPath(resolve(manifest.name, pathToFileURL(directoryManifest).href))
         : hostRequire.resolve(target);
     const filename = await realpath(entryFile);
+    if (boundary && !isInsideSkillDir(boundary, filename))
+      throw new Error('Entry resolves outside its directory');
     if ((await stat(filename)).isFile()) return { filename, directoryManifest };
   } catch {
     // Keep filesystem paths and contents out of startup diagnostics.

@@ -12,13 +12,24 @@ import { acquireOwnership } from './ownership.js';
 import { composeRuntime } from './composition.js';
 import { ReplyWriter, receiveCommands } from './ipc.js';
 import { createCommandDispatch } from './command-dispatch.js';
-import { parseHostArguments } from './host-configuration.js';
+import { loadHostConfiguration, parseHostArguments } from './host-configuration.js';
 import { createHostLogger, openHostDiagnostics } from './logger.js';
+import { resolveActiveMode } from './modes.js';
 
 async function main(): Promise<void> {
   const startup = performance.now();
   const args = parseHostArguments(process.argv.slice(2));
   const root = await realpath(path.resolve(args.root));
+  if (args.inspectModes) {
+    const { catalog } = await loadHostConfiguration(root, args.configFile);
+    const { availableModes } = resolveActiveMode(catalog, args.mode);
+    process.stdout.write(
+      JSON.stringify(
+        availableModes.map(({ ref, displayName, description }) => ({ ref, displayName, description })),
+      ) + '\n',
+    );
+    return;
+  }
   const dataDir = path.join(root, '.saturn');
   await mkdir(dataDir, { recursive: true });
   const { key, endpoint } = resolveHostEndpoint(root);

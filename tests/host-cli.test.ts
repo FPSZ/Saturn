@@ -1,6 +1,6 @@
 import { it, expect } from 'vitest';
 import { spawn, execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
@@ -14,6 +14,51 @@ import { config } from './fixtures/event-fixtures.js';
 import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
 
 const execute = promisify(execFile);
+
+it('checks discovered Modes offline, selects a short name, and switches to a discovered Mode in the REPL', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/host-discovered-mode-'));
+  const home = path.join(root, 'user');
+  const modeDir = path.join(home, 'modes', 'example');
+  await mkdir(modeDir, { recursive: true });
+  await writeFile(path.join(modeDir, 'mode.toml'), '[modes."example@1"]\ndisplay_name = "Example"\n');
+  const env = fixtureProcessEnvironment({ ...process.env, SATURN_HOME: home });
+  const run = (...args: string[]) =>
+    execute(process.execPath, ['apps/cli/dist/index.js', '-C', root, ...args], {
+      env,
+      windowsHide: true,
+      timeout: 15000,
+    });
+  const check = await run('config', 'check', '--json');
+  expect(JSON.parse(check.stdout).result.availableModes).toContainEqual(
+    expect.objectContaining({ ref: 'example@1' }),
+  );
+  await expect(readFile(path.join(root, '.saturn', 'runtime.sqlite'))).rejects.toMatchObject({
+    code: 'ENOENT',
+  });
+
+  const selected = run('--mode', 'example');
+  selected.child.stdin!.end('/mode\n/exit\n');
+  expect((await selected).stdout).toContain('Active mode: Example (example@1)');
+
+  const switched = run('--mode', 'default');
+  switched.child.stdin!.end('/mode example\n/mode\n/exit\n');
+  expect((await switched).stdout).toContain('已切换至模式: Example (example@1)');
+
+  const owner = host(root, env, ['--mode', 'example']);
+  try {
+    await owner.ready;
+    const status = JSON.parse((await run('status', '--json')).stdout).result;
+    expect(status.activeMode.ref).toBe('example@1');
+    expect(status.availableModes).toContainEqual(status.activeMode);
+    await run('shutdown', '--json');
+    expect(await owner.exited).toBe(0);
+  } finally {
+    if (owner.child.exitCode === null) {
+      owner.child.kill('SIGKILL');
+      await owner.exited;
+    }
+  }
+}, 45000);
 
 it('confirms a local Host stop when the listener closes without an acknowledgement', async () => {
   const root = await mkdtemp(path.resolve('.tmp/host-stop-'));
@@ -36,12 +81,12 @@ it('confirms a local Host stop when the listener closes without an acknowledgeme
   }
 });
 
-function host(root: string) {
-  const child = spawn(process.execPath, ['apps/runtime-host/dist/index.js', root], {
+function host(root: string, env = fixtureProcessEnvironment(), args: string[] = []) {
+  const child = spawn(process.execPath, ['apps/runtime-host/dist/index.js', root, ...args], {
     cwd: path.resolve('.'),
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: fixtureProcessEnvironment(),
+    env,
   });
   let stderr = '';
   child.stderr.on('data', (data) => {

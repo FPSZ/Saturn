@@ -1,11 +1,13 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, symlink, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { openSqliteStore } from '@saturn-universe/storage';
+import { discoverAgentSkills } from '@saturn-universe/protocol';
 import { composeRuntime } from '../apps/runtime-host/src/composition.js';
 import { loadHostConfiguration, parseHostArguments } from '../apps/runtime-host/src/host-configuration.js';
 import { resolveActiveMode, resolveModeToolLayers } from '../apps/runtime-host/src/modes.js';
+import { loadModePlugins } from '../apps/runtime-host/src/cordis/plugin-loader.js';
 import {
   formatProviderCatalog,
   parseProviderCatalog,
@@ -34,6 +36,137 @@ const catalog = parseProviderCatalog({
 });
 
 afterEach(() => vi.unstubAllEnvs());
+
+it('discovers sorted Mode packages and loads their local or legacy plugin entries', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/discovered-mode-'));
+  const home = path.join(root, 'home');
+  const env = { SATURN_HOME: home };
+  const write = async (relative: string, text: string) => {
+    const filename = path.join(home, relative);
+    await mkdir(path.dirname(filename), { recursive: true });
+    await writeFile(filename, text);
+  };
+  const plugin = (version: string) => `export default {
+    id: 'example', version: '${version}', kind: 'saturn-registrar', apiVersion: 1, setup() {}
+  };`;
+  await write('package.json', '{}');
+  await write(
+    'modes/z-legacy/mode.toml',
+    `[modes."legacy@1".plugins.example]\nentry = "./modes/z-legacy/plugin/index.mjs"`,
+  );
+  await write('modes/z-legacy/plugin/index.mjs', plugin('2.0.0'));
+  await write('modes/z-legacy/modes/z-legacy/plugin/index.mjs', plugin('3.0.0'));
+  await write('modes/a-local/mode.toml', `[modes."local@1".plugins.example]\nentry = "./plugin/index.mjs"`);
+  await write('modes/a-local/plugin/index.mjs', plugin('1.0.0'));
+  await write(
+    'modes/a-local/skills/example/SKILL.md',
+    '---\nname: example\ndescription: Example skill\n---\nInstructions.',
+  );
+  await mkdir(path.join(home, 'modes', 'no-manifest'));
+  await mkdir(path.join(root, 'outside'));
+  await writeFile(path.join(root, 'outside', 'mode.toml'), '[modes."outside@1"]');
+  await symlink(path.join(root, 'outside'), path.join(home, 'modes', 'linked'), 'junction');
+
+  const configuration = await loadHostConfiguration(root, undefined, env);
+  expect(configuration.configSource).toBe('none');
+  expect(Object.keys(configuration.catalog?.modes ?? {})).toEqual(['local@1', 'legacy@1']);
+  const load = (name: string) =>
+    loadModePlugins(resolveActiveMode(configuration.catalog, name).activeMode, configuration, {
+      info: vi.fn(),
+      error: vi.fn(),
+    });
+  await expect(load('local')).resolves.toMatchObject([{ descriptor: { version: '1.0.0' } }]);
+  await expect(load('legacy')).resolves.toMatchObject([{ descriptor: { version: '3.0.0' } }]);
+  await unlink(path.join(home, 'modes/z-legacy/modes/z-legacy/plugin/index.mjs'));
+  await expect(load('legacy')).resolves.toMatchObject([{ descriptor: { version: '2.0.0' } }]);
+
+  await expect(discoverAgentSkills(root, { env })).resolves.toContainEqual(
+    expect.objectContaining({ name: 'example', scope: 'user', source: 'user:.saturn/modes/a-local/skills' }),
+  );
+
+  await writeFile(path.join(root, 'outside/index.mjs'), plugin('4.0.0'));
+  await symlink(path.join(root, 'outside'), path.join(home, 'modes/a-local/linked-plugin'), 'junction');
+  await write(
+    'modes/a-local/mode.toml',
+    `[modes."local@1".plugins.example]\nentry = "./linked-plugin/index.mjs"`,
+  );
+  const escaped = await loadHostConfiguration(root, undefined, env);
+  await expect(
+    loadModePlugins(resolveActiveMode(escaped.catalog, 'local').activeMode, escaped, {
+      info: vi.fn(),
+      error: vi.fn(),
+    }),
+  ).rejects.toMatchObject({ code: 'PLUGIN_ENTRY_INVALID' });
+});
+
+it('merges user overrides into discovered fields and retains the original plugin entry source', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/discovered-mode-overrides-'));
+  const home = path.join(root, 'home');
+  const modeDir = path.join(home, 'modes', 'custom');
+  await mkdir(modeDir, { recursive: true });
+  await writeFile(path.join(home, 'package.json'), '{}');
+  await writeFile(
+    path.join(modeDir, 'mode.toml'),
+    `
+[modes."default@1"]
+display_name = "Bundled default"
+instructions = "Use the package workflow."
+[modes."default@1".tools]
+workspace_tools = false
+builtin_agent_tools = false
+[modes."default@1".plugins.example]
+entry = "./plugin.mjs"
+[modes."default@1".plugins.example.config]
+keep = 1
+level = 1
+`,
+  );
+  await writeFile(
+    path.join(modeDir, 'plugin.mjs'),
+    `export default {
+    id: 'example', version: '1.0.0', kind: 'saturn-registrar', apiVersion: 1, setup() {}
+  };`,
+  );
+  await writeFile(
+    path.join(home, 'config.toml'),
+    `version = 1
+[modes."default@1".tools]
+workspace_tools = true
+[modes."default@1".plugins.example.config]
+level = 2
+`,
+  );
+  const logger = { info: vi.fn(), error: vi.fn() };
+  const load = async () => {
+    const configuration = await loadHostConfiguration(root, undefined, { SATURN_HOME: home });
+    const { activeMode } = resolveActiveMode(configuration.catalog);
+    expect(activeMode).toMatchObject({
+      ref: 'default@1',
+      builtin: true,
+      displayName: 'Bundled default',
+      prompts: { instructions: 'Use the package workflow.' },
+      tools: { workspaceTools: true, builtinAgentTools: false },
+    });
+    return loadModePlugins(activeMode, configuration, logger);
+  };
+  await expect(load()).resolves.toMatchObject([
+    { descriptor: { id: 'example' }, config: { keep: 1, level: 2 } },
+  ]);
+
+  await mkdir(path.join(root, '.saturn'));
+  await writeFile(path.join(root, '.saturn/config.toml'), 'version = 1\n[providers]\n');
+  await expect(load()).resolves.toMatchObject([
+    { descriptor: { id: 'example' }, config: { keep: 1, level: 2 } },
+  ]);
+  await writeFile(
+    path.join(root, '.saturn/config.toml'),
+    `version = 1
+[modes."default@1".plugins.example.config]
+level = 3
+`,
+  );
+  await expect(load()).rejects.toMatchObject({ code: 'PLUGIN_TRUST_REQUIRED' });
+});
 
 it.each([
   ['', true],

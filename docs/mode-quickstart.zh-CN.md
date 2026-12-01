@@ -12,15 +12,17 @@
 config.toml
 modes/
   notes/
+    mode.toml
     plugin/
       index.mjs
+    skills/    # 可选
 ```
 
-在仓库根目录运行 `pnpm mode:create notes --output "<配置目录>/modes/notes"`，将 `<配置目录>` 替换为 `saturn config init` 输出的配置目录。把生成的 `mode.toml` 中的表追加到用户 `config.toml`，即可前往第 4 步验证。手动创建时按第 2 和第 3 步填写配置和入口。
+在仓库根目录运行 `pnpm mode:create notes --output "<配置目录>/modes/notes"`，将 `<配置目录>` 替换为 `saturn config init` 输出的配置目录。生成后即可前往第 4 步验证。手动创建时按第 2 和第 3 步填写配置和入口。
 
 ## 2. 在 Mode 中绑定 Plugin
 
-将下面的表追加到用户的 `config.toml`。每个 TOML 表只声明一次。如果已经合并了脚手架的 `mode.toml`，请编辑已有表。入口路径相对于这个受信配置文件。
+将下面的表保存到 `modes/notes/mode.toml`。入口路径相对于这份 Mode 配置文件。
 
 ```toml
 [modes."notes@1"]
@@ -32,7 +34,7 @@ permission_mode = "default"
 
 [modes."notes@1".plugins.notes]
 enabled = true
-entry = "./modes/notes/plugin/index.mjs"
+entry = "./plugin/index.mjs"
 allowed_tools = ["notes_status"]
 read_only_tools = ["notes_status"]
 ```

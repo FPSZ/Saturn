@@ -1,12 +1,13 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { access, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { matchesModeSelector, parseHostStatusResult } from '@saturn-universe/protocol';
-import type { HostStatusSnapshot } from '@saturn-universe/protocol';
+import type { HostStatusSnapshot, ModeSummary } from '@saturn-universe/protocol';
 import { request } from './client.js';
 import { CliError, isHostConnectionError, safeCode } from './cli-diagnostics.js';
 import { sendHostCommand } from './host-command.js';
@@ -86,6 +87,20 @@ function parseHostStartupError(stderrText: string): CliError | undefined {
     }
   }
   return undefined;
+}
+
+export async function inspectHostModes(root: string): Promise<readonly ModeSummary[]> {
+  const hostEntry = await resolveHostEntry();
+  try {
+    const { stdout } = await promisify(execFile)(process.execPath, [hostEntry, root, '--inspect-modes'], {
+      timeout: resolveHostReadyTimeoutMs(),
+      windowsHide: true,
+    });
+    return JSON.parse(stdout) as ModeSummary[];
+  } catch (error) {
+    const { stderr } = error as { stderr?: string };
+    throw (stderr && parseHostStartupError(stderr)) || new CliError('HOST_UNAVAILABLE');
+  }
 }
 
 export function shouldEnableEnvProxy(env: NodeJS.ProcessEnv): boolean {
