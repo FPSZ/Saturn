@@ -213,6 +213,7 @@ export interface ModeTeamConfig {
   readonly maxActiveDepth1?: number;
   readonly defaultConcurrency?: number;
   readonly maxConcurrency?: number;
+  readonly defaultPreset?: string;
 }
 
 export interface ModeLimitsConfig {
@@ -440,6 +441,7 @@ export interface TeamMemberConfig {
   readonly task: string;
   readonly sandboxProfile?: WorkerSandboxProfile;
   readonly workSubpath?: string;
+  readonly modeRef?: string;
 }
 export interface TeamState {
   readonly runId: RunId;

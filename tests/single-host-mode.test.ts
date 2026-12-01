@@ -2508,12 +2508,12 @@ subagent_max_model_attempts = 0
   }, 30000);
 });
 
-async function configureLiveModes(f: Awaited<ReturnType<typeof createModeHarness>>) {
+async function configureLiveModes(f: Awaited<ReturnType<typeof createModeHarness>>, teamTools = false) {
   const lifecycle = path.join(f.root, 'mode-lifecycle.log');
   const config = await readFile(f.configFile!, 'utf8');
   const modes = [
     { name: 'alpha', steps: 14, tools: ['read_file'], denies: ['list_dir'] },
-    { name: 'beta', steps: 7, tools: ['list_dir'], denies: ['read_file'] },
+    { name: 'beta', steps: teamTools ? 12 : 7, tools: ['list_dir'], denies: ['read_file'] },
     { name: 'broken', steps: 9, tools: [], denies: [] },
   ];
   for (const { name } of modes) {
@@ -2534,7 +2534,7 @@ export default {
       concurrency: 'parallel', timeoutMs: 1000,
     }, { async invoke() {
       return { effect: 'none', outcome: { status: 'success',
-        content: [{ type: 'text', text: '${name} result: ' + '📚'.repeat(3000) + ' ${name}-result-tail' }] } };
+        content: [{ type: 'text', text: '${name} result: ' + '📚'.repeat(${teamTools ? 2 : 3000}) + ' ${name}-result-tail' }] } };
     } });
     api.registerContextProvider({
       id: '${name}-context', version: '1', phase: 'extensions', priority: 25, timeoutMs: 1000,
@@ -2564,9 +2564,9 @@ instructions = "PROMPT_${name.toUpperCase()}"
 [modes."${name}@1".tools]
 workspace_tools = true
 process_manager = false
-builtin_agent_tools = false
+builtin_agent_tools = ${teamTools && name === 'alpha'}
 permission_mode = "full"
-allowed_tools = ${JSON.stringify([...tools, name + '_lookup'])}
+allowed_tools = ${JSON.stringify([...tools, name + '_lookup', ...(teamTools && name === 'alpha' ? ['spawn_team', 'team_stop_member'] : [])])}
 denied_tools = ${JSON.stringify(denies)}
 [modes."${name}@1".limits]
 max_steps = ${steps}
@@ -2687,6 +2687,254 @@ max_depth = 1
     await f.close();
   }
 });
+
+it('applies a Mode default preset and gives explicitly submitted teams and presets priority', async () => {
+  const f = await createModeHarness(async () => ({ response: nativeResponse() }), { mode: 'planned' });
+  try {
+    await writeFile(
+      f.configFile!,
+      (await readFile(f.configFile!, 'utf8')) +
+        `
+[modes."planned@1".team]
+default_preset = "review"
+
+[modes."missing-preset@1".team]
+default_preset = "undefined-template"
+
+[[team_presets.review.members]]
+id = "reviewer"
+parent = "main"
+task = "Review {{prompt}}"
+
+[[team_presets.edit.members]]
+id = "editor"
+parent = "main"
+task = "Edit {{prompt}}"
+`,
+    );
+    await f.start();
+    const target = await f.createWorkspaceAndSession();
+    const content = [{ type: 'text' as const, text: 'the project' }];
+    for (const { input, memberId, task } of [
+      { input: {}, memberId: 'reviewer', task: 'Review the project' },
+      { input: { teamPreset: 'edit' }, memberId: 'editor', task: 'Edit the project' },
+      {
+        input: { config: { team: { members: [{ id: 'custom', parent: 'main', task: '*Direct*' }] } } },
+        memberId: 'custom',
+        task: '*Direct*',
+      },
+    ]) {
+      const { runId } = (await f.send({ type: 'run.submit', input: { ...target, content, ...input } })) as {
+        runId: RunId;
+      };
+      await f.waitFor(runId, 'completed');
+      expect((await f.store.stateReader.team!(runId))?.tasks).toMatchObject([
+        { memberId, task, status: 'completed' },
+      ]);
+    }
+    await f.send({ type: 'session.mode.select', sessionId: target.sessionId, modeRef: 'missing-preset' });
+    await expect(submitModeTurn(f, target, 'Reject missing preset')).rejects.toMatchObject({
+      code: 'INVALID_CONFIG',
+      message: expect.stringContaining('team.default_preset for Mode missing-preset@1'),
+    });
+    const { runId } = (await f.send({
+      type: 'run.submit',
+      input: { ...target, content, teamPreset: 'edit' },
+    })) as { runId: RunId };
+    await f.waitFor(runId, 'completed');
+  } finally {
+    await f.close();
+  }
+});
+
+it('dispatches a worker to its selected Mode and preserves the parent and inherited worker scopes', async () => {
+  let mainAttempts = 0;
+  let betaAttempts = 0;
+  const f = await createModeHarness(
+    async (body) => {
+      const input = body.input as unknown[];
+      const first = JSON.stringify(input[0]);
+      if (first.includes('beta-task')) {
+        if (betaAttempts++ > 0) return { response: nativeResponse([textItem('beta done')]) };
+        return { response: nativeResponse([callItem('beta_lookup', '{}', 'beta-lookup')]) };
+      }
+      if (first.includes('alpha-task')) return { response: nativeResponse([textItem('alpha done')]) };
+      const attempt = mainAttempts++;
+      if (attempt >= 3) return { response: nativeResponse() };
+      const members =
+        attempt < 2
+          ? [
+              {
+                id: 'rejected',
+                task: 'Do not dispatch',
+                modeRef: attempt === 0 ? 'unknown-mode' : '../invalid',
+              },
+            ]
+          : [
+              { id: 'beta', task: 'beta-task', modeRef: 'beta' },
+              { id: 'alpha', task: 'alpha-task' },
+            ];
+      return {
+        response: nativeResponse([
+          callItem(
+            'spawn_team',
+            JSON.stringify({ reason: 'Check worker Modes', members }),
+            'spawn-' + attempt,
+          ),
+        ]),
+      };
+    },
+    { mode: 'alpha' },
+  );
+  try {
+    const lifecycle = await configureLiveModes(f, true);
+    await f.start();
+    const { runId } = await submitModeTurn(
+      f,
+      await f.createWorkspaceAndSession(),
+      'Check separate worker Modes',
+    );
+    await f.waitFor(runId, 'completed');
+    const team = await f.store.stateReader.team!(runId);
+    expect(team?.members.map(({ id }) => id)).toEqual(['main', 'beta', 'alpha']);
+    expect(
+      (await f.store.environmentReader.load(runId, team!.members[1]!.agentSessionId)).config,
+    ).toMatchObject({
+      modeRef: 'beta@1',
+      limits: { maxSteps: 12 },
+      pluginBindings: {
+        contextProviders: expect.arrayContaining([expect.objectContaining({ id: 'beta-context' })]),
+      },
+    });
+    expect(
+      (await f.store.environmentReader.load(runId, team!.members[2]!.agentSessionId)).config,
+    ).toMatchObject({
+      modeRef: 'alpha@1',
+      limits: { maxSteps: 14 },
+    });
+    const { tools } = await f.store.runDetails(runId);
+    expect(tools.find(({ call }) => call.providerCallId === 'spawn-0')?.result?.outcome).toMatchObject({
+      status: 'error',
+      error: { code: 'INVALID_TEAM_CONFIG', message: expect.stringContaining('unknown-mode') },
+    });
+    expect(tools.find(({ call }) => call.providerCallId === 'spawn-1')?.result?.outcome).toMatchObject({
+      status: 'error',
+    });
+    const betaLookup = tools.find(({ call }) => call.providerCallId === 'beta-lookup')?.result?.outcome;
+    expect(betaLookup?.status, JSON.stringify(betaLookup)).toBe('success');
+    const requests = f.fixture.requests.map(({ body }) => body);
+    const beta = requests.filter(({ input }) =>
+      JSON.stringify((input as unknown[])[0]).includes('beta-task'),
+    );
+    const alpha = requests.filter((request) => !beta.includes(request));
+    expect(beta).toHaveLength(2);
+    expect(alpha.some(({ input }) => JSON.stringify((input as unknown[])[0]).includes('alpha-task'))).toBe(
+      true,
+    );
+    for (const request of beta) {
+      expect(JSON.stringify(request.instructions)).toContain('PROMPT_BETA');
+      expect(JSON.stringify(request.instructions)).toContain('PLUGIN_BETA');
+      expect(JSON.stringify(request.instructions)).not.toContain('PROMPT_ALPHA');
+      expect((request.tools as { name: string }[]).map(({ name }) => name).sort()).toEqual([
+        'beta_lookup',
+        'list_dir',
+      ]);
+    }
+    for (const request of alpha) {
+      expect(JSON.stringify(request.instructions)).toContain('PROMPT_ALPHA');
+      expect(JSON.stringify(request.instructions)).toContain('PLUGIN_ALPHA');
+      expect(JSON.stringify(request.instructions)).not.toContain('PROMPT_BETA');
+      expect((request.tools as { name: string }[]).map(({ name }) => name)).toEqual(
+        expect.arrayContaining(['read_file', 'alpha_lookup']),
+      );
+      expect((request.tools as { name: string }[]).map(({ name }) => name)).not.toContain('beta_lookup');
+    }
+    expect(await lifecycle()).toEqual(['alpha:start', 'beta:start', 'beta:stop']);
+    await f.store.rebuild();
+    expect((await f.store.stateReader.run(runId)).status).toBe('completed');
+  } finally {
+    await f.close();
+  }
+});
+
+it.each(['failed', 'stopped', 'cancelled'] as const)(
+  'releases the worker Mode when dispatch is %s',
+  async (status) => {
+    let dispatched = false;
+    let stopSent = false;
+    let workerEntered = false;
+    let releaseWorker!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseWorker = resolve;
+    });
+    const f = await createModeHarness(
+      async (body) => {
+        const input = body.input as unknown[];
+        if (JSON.stringify(input[0]).includes('isolated-work')) {
+          workerEntered = true;
+          if (status === 'failed')
+            return {
+              status: 400,
+              text: JSON.stringify({ error: { message: 'Worker fixture rejected request' } }),
+            };
+          await gate;
+          return { response: nativeResponse() };
+        }
+        if (dispatched) {
+          if (status === 'stopped' && !stopSent && JSON.stringify(input).includes('Stop isolated worker')) {
+            stopSent = true;
+            return {
+              response: nativeResponse([
+                callItem(
+                  'team_stop_member',
+                  JSON.stringify({
+                    memberId: 'isolated',
+                    reason: 'User requested it',
+                  }),
+                  'stop-isolated',
+                ),
+              ]),
+            };
+          }
+          return { response: nativeResponse() };
+        }
+        dispatched = true;
+        return {
+          response: nativeResponse([
+            callItem(
+              'spawn_team',
+              JSON.stringify({
+                reason: 'Verify Mode reference cleanup',
+                members: [{ id: 'isolated', task: 'isolated-work', modeRef: 'beta' }],
+              }),
+              'spawn-isolated',
+            ),
+          ]),
+        };
+      },
+      { mode: 'alpha' },
+    );
+    try {
+      const lifecycle = await configureLiveModes(f, true);
+      const config = await readFile(f.configFile!, 'utf8');
+      await writeFile(f.configFile!, config + '\n[modes."alpha@1".team]\nasync_coordinator = true\n');
+      await f.start();
+      const target = await f.createWorkspaceAndSession();
+      const { runId } = await submitModeTurn(f, target, 'Start isolated worker');
+      if (status !== 'failed') await expect.poll(() => workerEntered, { timeout: 5000 }).toBe(true);
+      if (status === 'cancelled')
+        await f.send({ type: 'run.cancel', runId, reason: 'User cancelled test Run' });
+      if (status === 'stopped') await f.send({ type: 'run.steer', runId, content: 'Stop isolated worker' });
+      await f.waitFor(runId, status === 'cancelled' ? 'cancelled' : 'completed');
+      if (status !== 'cancelled')
+        expect((await f.store.stateReader.team!(runId))?.members[1]?.status).toBe(status);
+      await expect.poll(lifecycle).toEqual(['alpha:start', 'beta:start', 'beta:stop']);
+    } finally {
+      releaseWorker();
+      await f.close();
+    }
+  },
+);
 
 function submitModeTurn(
   f: Awaited<ReturnType<typeof createModeHarness>>,

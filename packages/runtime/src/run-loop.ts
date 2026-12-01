@@ -33,6 +33,7 @@ import type {
   SurfaceReader,
   RunConfig,
   TeamConfig,
+  TeamMemberConfig,
   TeamMemberActionResult,
   TeamMemberState,
   ToolContext,
@@ -82,10 +83,11 @@ export function createRunLoop(
     tools: ToolExecutionReader;
     surface?: SurfaceReader;
     freezeWorkerConfig?: (
+      runId: RunId,
       mainConfig: RunConfig,
       team: TeamConfig,
       id: AgentSessionId,
-      options?: { readonly depth?: number },
+      member: TeamMemberConfig,
     ) => Promise<RunConfig>;
     verifyPluginVersions?: (runId: RunId) => Promise<void>;
     completionPolicy?: RunCompletionPolicy;
@@ -592,7 +594,7 @@ export function createRunLoop(
           const workerAgentId = d.id() as AgentId;
           const workerAgentSessionId = d.id() as AgentSessionId;
           const workerConfig = d.freezeWorkerConfig
-            ? await d.freezeWorkerConfig(env.config, spawnedTeam, workerAgentSessionId, { depth: 1 })
+            ? await d.freezeWorkerConfig(runId, env.config, spawnedTeam, workerAgentSessionId, member)
             : { ...baseConfig, team: spawnedTeam, agentDepth: 1 };
           spawnEvents.push(
             d.journal.event(

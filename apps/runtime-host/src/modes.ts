@@ -453,7 +453,9 @@ function configureMode(ref: string, raw: RawModeDefinition, builtin?: Registered
     sandboxConcurrency === undefined
       ? maxConcurrency
       : Math.min(sandboxConcurrency, raw.team?.max_concurrency ?? sandboxConcurrency);
+  const defaultPreset = raw.team?.default_preset ?? base?.team?.defaultPreset;
   const team =
+    defaultPreset !== undefined ||
     maxDepth !== undefined ||
     asyncCoordinator !== undefined ||
     coordinatorPollIntervalMs !== undefined ||
@@ -463,6 +465,7 @@ function configureMode(ref: string, raw: RawModeDefinition, builtin?: Registered
     effectiveMaxConcurrency !== undefined
       ? {
           ...(maxDepth !== undefined ? { maxDepth } : {}),
+          ...(defaultPreset !== undefined ? { defaultPreset } : {}),
           ...(asyncCoordinator !== undefined ? { asyncCoordinator } : {}),
           ...(coordinatorPollIntervalMs !== undefined ? { coordinatorPollIntervalMs } : {}),
           ...(workerSoftCheckpointMs !== undefined ? { workerSoftCheckpointMs } : {}),

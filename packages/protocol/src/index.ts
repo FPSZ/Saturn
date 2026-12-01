@@ -136,6 +136,7 @@ const team = z.strictObject({
       task: z.string(),
       sandboxProfile: z.enum(['default', 'readonly', 'build']).optional(),
       workSubpath: z.string().optional(),
+      modeRef: id.optional(),
     }),
   ),
   concurrency: positive.optional(),

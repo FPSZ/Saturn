@@ -154,6 +154,7 @@ export const modeSandboxSchema = z.strictObject({
 const modeTeamSchema = z.strictObject({
   max_depth: z.number().int().min(1).max(2).optional(),
   default_concurrency: z.number().int().positive().optional(),
+  default_preset: identifier.optional(),
   max_concurrency: z.number().int().positive().optional(),
   max_active_depth1: z.number().int().positive().optional(),
   worker_soft_checkpoint_ms: z.number().int().nonnegative().optional(),

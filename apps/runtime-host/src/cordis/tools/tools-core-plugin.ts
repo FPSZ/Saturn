@@ -495,6 +495,21 @@ function createToolsService(
         )
         .map((entry) => [entry.name, entry]),
     );
+    if (
+      runConfig.teamDefaultConcurrency !== undefined &&
+      (runConfig.toolSetVersion === '4' ||
+        mcp ||
+        [
+          previousWorkspaceToolSetVersion,
+          patchWorkspaceToolSetVersion,
+          phaseOneToolSetVersion,
+          workspaceToolSetVersion,
+        ].includes(runConfig.toolSetVersion)) &&
+      registry.isActive(spawnTeamToolName, '3') &&
+      !overrides.has(spawnTeamToolName)
+    ) {
+      overrides.set(spawnTeamToolName, { name: spawnTeamToolName, version: '3', toolSets: [] });
+    }
     const snapshot = registry.snapshotForAdmission(runConfig, overrides, ({ name, version, scopeKey }) =>
       knownPluginTools.has(
         contributionIdentity({

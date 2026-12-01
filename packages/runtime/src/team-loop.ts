@@ -34,6 +34,7 @@ import type {
   SessionSurface,
   SurfaceReader,
   TeamConfig,
+  TeamMemberConfig,
   TeamMemberState,
   TeamState,
   Turn,
@@ -49,10 +50,11 @@ interface Dependencies {
   surface?: SurfaceReader;
   resumeAutomatically(runId: RunState['runId'], commandId: CommandId): Promise<boolean>;
   freezeWorkerConfig?: (
+    runId: RunId,
     mainConfig: RunConfig,
     team: TeamConfig,
     id: AgentSessionId,
-    options?: { readonly depth?: number },
+    member: TeamMemberConfig,
   ) => Promise<RunConfig>;
   pendingSteers?: Map<CommandId, { readonly commandId: CommandId; readonly content: string }>;
   onWorkerStart?: (input: {
@@ -486,7 +488,7 @@ export async function driveTeam(
               const workerAgentId = d.id() as AgentId;
               const workerAgentSessionId = d.id() as AgentSessionId;
               const workerConfig = d.freezeWorkerConfig
-                ? await d.freezeWorkerConfig(mainEnv.config, spawnedTeam, workerAgentSessionId, { depth: 1 })
+                ? await d.freezeWorkerConfig(runId, mainEnv.config, spawnedTeam, workerAgentSessionId, member)
                 : { ...baseConfig, team: spawnedTeam, agentDepth: 1 };
               spawnEvents.push(
                 d.journal.event(
@@ -627,9 +629,13 @@ export async function driveTeam(
                     const childAgentId = d.id() as AgentId;
                     const childAgentSessionId = d.id() as AgentSessionId;
                     const childConfig = d.freezeWorkerConfig
-                      ? await d.freezeWorkerConfig(memberEnv.config, subTeam, childAgentSessionId, {
-                          depth: depth + 1,
-                        })
+                      ? await d.freezeWorkerConfig(
+                          runId,
+                          memberEnv.config,
+                          subTeam,
+                          childAgentSessionId,
+                          child,
+                        )
                       : { ...baseWorkerConfig, team: subTeam, agentDepth: depth + 1 };
                     subEvents.push(
                       d.journal.event(
@@ -716,6 +722,7 @@ export async function driveTeam(
             );
           }
           if (member.parent && ['completed', 'failed', 'interrupted'].includes(member.status)) {
+            await inFlight.get(member.id);
             await finishWorker(member, member.status as 'completed' | 'failed' | 'interrupted');
           }
           const failure = degraded.get(member.id);

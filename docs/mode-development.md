@@ -14,12 +14,13 @@ One Runtime Host owns the workspace, SQLite journal, and artifact store. It open
 4. The Host mounts each in-use Mode in an isolated Cordis scope. When the last session leaves a scope, the Host disposes its plugins, hooks, and tools before activating the next scope. Other sessions can continue using their scopes. The Host appends `session.mode.selected` after activation succeeds. Failed activation restores the previous scope and selection. `session.query` reports the persisted Mode after recovery. `host.status` reports the startup default.
 5. When building a model request, Saturn represents calls from older Modes to tools absent from the current tool list as historical text. It includes the tool name, up to 512 UTF-8 bytes of arguments, and up to 1,024 UTF-8 bytes of result text. It removes those calls and results from the request's tool blocks and rebuilds the provider replay prefix without their private state. The journal retains the original messages. Active Turn calls and persisted replay prefixes keep their original semantics.
 
-A `ModeDefinition` controls five orthogonal layers:
+A `ModeDefinition` controls these layers:
 
 - **`prompts`**: Base instructions, `core` / `execution_policy` overrides, and role-scoped sections (`main`, `planner`, `worker`).
 - **`tools`**: Built-in tool toggles, allowlists/denylists, and default permission mode (`strict` | `default` | `full`).
 - **`plugins`**: In-process Host extensions via `@saturn-universe/plugin-sdk` v1 (`saturn-registrar` or Cordis) with explicit tool grants.
 - **`sandbox`**: Execution backend (`host` | `docker` | `gvisor` | `sysbox`), container lifecycle scope, image, mounts, network, resources, and fail-closed fallback policy.
+- **`team`**: Default team preset, worker concurrency, delegation depth, and soft checkpoints.
 - **`skills`**: Domain methodology via native Agent Skills auto-discovery, explicit `[skills."name@1"]` entries, or plugin-managed skill stores.
 
 ---
@@ -103,6 +104,30 @@ disk_soft_limit_mb = 2048
 mode = "ttl"                      # "always" | "on_success" | "ttl"
 ttl_hours = 24
 ```
+
+### Team orchestration
+
+```toml
+[modes."code-audit@1".team]
+max_depth = 1
+default_concurrency = 2
+max_concurrency = 4
+max_active_depth1 = 4
+worker_soft_checkpoint_ms = 900000
+default_preset = "audit-review"
+
+[[team_presets.audit-review.members]]
+id = "review"
+parent = "main"
+task = "Review this request: {{prompt}}"
+```
+
+- `max_depth` limits the depth of prebuilt and dynamically dispatched teams. The main agent is at depth zero.
+- Set `default_concurrency`, `max_concurrency`, and `max_active_depth1` to positive integers. The default concurrency must be at most the configured ceiling. A dispatch concurrency takes precedence over the Mode default. Saturn falls back to four and clamps the result to the Mode ceiling and any sandbox worker ceiling. Asynchronous coordinators use worker slots only for workers. The depth-one limit controls admission of dynamic workers independently of the concurrent execution limit.
+- `worker_soft_checkpoint_ms` is the elapsed interval after which a worker gets a reminder to checkpoint its progress. Use `0` to disable the reminder. Existing top-level `worker_soft_checkpoint_ms` settings remain supported. The nested field takes precedence.
+- A Run with an explicit `config.team` or `teamPreset` uses that selection. Otherwise, `default_preset` selects a named entry in `team_presets` and expands `{{prompt}}` with the submitted text. An unknown Mode default is reported when a submission needs it.
+
+Each member of `spawn_team` may set `modeRef` to a short name such as `beta` or a versioned reference such as `beta@1`. The Host validates every explicit selector before accepting the dispatch. A member that omits `modeRef` inherits its parent's Mode. A worker using a different Mode gets that Mode's prompts, tools, plugins, and budgets within the parent Run's limits. Saturn retains the worker's Cordis scope while the worker is active and releases its reference when it finishes, fails, or is stopped, including on Run cancellation. Sessions and other workers using that scope keep their own references.
 
 ### Important Invariants
 

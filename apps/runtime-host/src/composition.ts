@@ -9,6 +9,8 @@ import {
   earlierDeadline,
   isTerminalRunStatus,
   matchesModeSelector,
+  resolveModeSelector,
+  isLimited,
   normalizeFileUriForPlatform,
   reportDiagnostic,
   defaultTeamConcurrency,
@@ -28,6 +30,7 @@ import type {
   CommandId,
   RunId,
   TeamConfig,
+  TeamMemberConfig,
   RunPluginContributionBindings,
 } from '@saturn-universe/core';
 import { PROJECT_MCP_CONFIG_FILENAME, resolveCredentialMap } from '@saturn-universe/protocol';
@@ -70,6 +73,7 @@ import { startHostContext } from './cordis/host-context.js';
 import { loadModePlugins } from './cordis/plugin-loader.js';
 import type { LoadedHostPlugin } from './cordis/plugin-loader.js';
 import { createSessionModeRuntime } from './session-mode-runtime.js';
+import type { WorkerModeMounts, WorkerModeRuntime } from './session-mode-runtime.js';
 import { executionTarget, primaryRole } from './cordis/scoped-layers.js';
 import type { ContributionTarget } from './cordis/scoped-layers.js';
 import { resolveActiveMode, resolveModeToolLayers } from './modes.js';
@@ -116,8 +120,21 @@ export async function composeRuntime(
   // Container ownership labels belong to the workspace. A later Mode mount must
   // not run startup orphan cleanup against other scopes' live containers.
   let sandboxCleanup: Promise<void> | undefined;
+  const dependencies = {
+    commit: store,
+    reader: store,
+    receipt: (id: string, hash: string) => store.receipt(id, hash),
+    hash: (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex'),
+    now: () => new Date().toISOString(),
+    id: randomUUID,
+    epoch: store.epoch,
+    rootUri: pathToFileURL(root).href,
+  };
   const shared: SharedHostServices = {
     hostConfiguration,
+    dependencies,
+    journal: createRuntimeJournal({ ...dependencies, stateReader: store.stateReader }),
+    liveProgress: createLiveText(),
     processManager,
     secrets,
     cleanupSandboxOrphans: (cleanup) => (sandboxCleanup ??= cleanup()),
@@ -128,13 +145,16 @@ export async function composeRuntime(
     availableModes,
     processManager,
     logger,
-    mount: (mode, plugins) =>
-      composeModeRuntime(store, root, { ...options, mode }, diagnosticDestination, shared, plugins),
+    mount: (mode, workers, plugins) =>
+      composeModeRuntime(store, root, { ...options, mode }, diagnosticDestination, shared, workers, plugins),
   });
 }
 
 type SharedHostServices = {
   hostConfiguration: Awaited<ReturnType<typeof loadHostConfiguration>>;
+  dependencies: Parameters<typeof createCommandHandler>[0];
+  journal: ReturnType<typeof createRuntimeJournal>;
+  liveProgress: ReturnType<typeof createLiveText>;
   processManager: ProcessManager;
   secrets: string[];
   cleanupSandboxOrphans(cleanup: () => Promise<void>): Promise<void>;
@@ -146,11 +166,21 @@ async function composeModeRuntime(
   options: RuntimeOptions,
   diagnosticDestination: Parameters<typeof createHostLogger>[1],
   shared: SharedHostServices,
+  workers: WorkerModeMounts,
   plugins?: readonly LoadedHostPlugin[],
 ) {
   const resources: RuntimeResources = {};
   try {
-    return await assembleRuntime(resources, store, root, options, diagnosticDestination, shared, plugins);
+    return await assembleRuntime(
+      resources,
+      store,
+      root,
+      options,
+      diagnosticDestination,
+      shared,
+      workers,
+      plugins,
+    );
   } catch (error) {
     try {
       await resources.hostContext?.dispose();
@@ -167,6 +197,7 @@ async function assembleRuntime(
   options: RuntimeOptions,
   diagnosticDestination: Parameters<typeof createHostLogger>[1],
   shared: SharedHostServices,
+  workers: WorkerModeMounts,
   plugins: readonly LoadedHostPlugin[] | undefined,
 ) {
   const readConfiguration = () => loadHostConfiguration(root, options.configFile);
@@ -212,9 +243,10 @@ async function assembleRuntime(
   const externalPlugins = plugins ?? (await loadModePlugins(activeMode, hostConfiguration, logger));
   const pluginStatuses = new Map<string, Readonly<Record<string, JsonValue>>>();
   const skillService = await createSkillRegistryService(root, activeMode, catalog);
-  const hash = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex');
+  const { dependencies, journal, liveProgress } = shared;
+  const { hash, now } = dependencies;
   const clock: RuntimeClock = {
-    now: () => new Date().toISOString(),
+    now,
     async delay(ms, signal) {
       signal.throwIfAborted();
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -359,6 +391,7 @@ async function assembleRuntime(
       resultReader: createToolResultReader(store.toolReader),
       suppressedGuidanceRoles,
       sharedProcessManager: shared.processManager,
+      resolveWorkerModeRef: (selector) => resolveModeSelector(selector, availableModes)?.ref,
       previousDataReview: (runId) => store.hasNumericReview(runId),
       stopMember: (ctx, memberId, reason) => {
         if (!stopMemberImpl) throw new RuntimeError('INVALID_RUN_STATE', 'Team stopping is not initialized');
@@ -399,19 +432,7 @@ async function assembleRuntime(
   const { gateway, resolveFrozenModel } = saturnModel;
   const { composer } = saturnContext;
   const { registry } = tools;
-  const dependencies = {
-    commit: store,
-    reader: store,
-    receipt: (id: string, h: string) => store.receipt(id, h),
-    hash,
-    now: clock.now,
-    id: randomUUID,
-    epoch: store.epoch,
-    rootUri: pathToFileURL(root).href,
-    stateReader: store.stateReader,
-  };
   const admission = createCommandHandler(dependencies);
-  const journal = createRuntimeJournal(dependencies);
   async function checkWorkingDirectory(uri: string) {
     let working: string;
     try {
@@ -514,8 +535,18 @@ async function assembleRuntime(
       ...turns.map(({ agentSessionId }) => agentSessionId),
     ]);
     others.delete(route.agentSessionId);
-    for (const agentSessionId of others)
-      await verifyConfigVersions((await environment.load(runId, agentSessionId)).config);
+    const team = await store.stateReader.team?.(runId);
+    for (const agentSessionId of others) {
+      const { config } = await environment.load(runId, agentSessionId);
+      const member = team?.members.find((member) => member.agentSessionId === agentSessionId);
+      if (
+        config.modeRef !== activeMode.ref &&
+        member &&
+        ['completed', 'failed', 'interrupted', 'stopped'].includes(member.status)
+      )
+        continue;
+      await (await workerRuntime(runId, agentSessionId, config.modeRef)).verify(config);
+    }
     for (const turn of turns) {
       for (const call of await store.toolReader.pending(turn.id)) {
         if (
@@ -525,11 +556,10 @@ async function assembleRuntime(
             call.status === 'running' ||
             call.status === 'outcome_unknown')
         )
-          await registry.resolveFrozen(call.definition);
+          await (await workerRuntime(runId, call.agentSessionId)).verifyTool(call.definition);
       }
     }
   }
-  const liveProgress = createLiveText();
   const agent = createAgentLoop({
     logger,
     environment,
@@ -555,26 +585,63 @@ async function assembleRuntime(
     id: randomUUID,
     signal: stop.signal,
   });
-  const loop = createRunLoop({
-    ...dependencies,
-    journal,
-    state: store.stateReader,
-    environment,
+  const worker: WorkerModeRuntime = {
     agent,
-    tools: store.toolReader,
-    surface: store.surfaceReader,
-    freezeWorkerConfig: (config, team, agentSessionId, workerOpts) =>
-      tools.freezeWorker(
-        config,
-        team,
-        agentSessionId,
-        config.workerReasoningEffort ? resolveFrozenModel(config).capabilities : undefined,
-        workerOpts,
-      ),
-    verifyPluginVersions: verifyRunVersions,
-    completionPolicy: createContinuationCompletionPolicy({ semanticJudge }),
-    createCheckpoint: (input, prior) => createRunCheckpoint(store.surfaceReader, input, prior),
-    onWorkerStart: async (workerInput) => {
+    executor,
+    verify: verifyConfigVersions,
+    verifyTool: (definition) => registry.resolveFrozen(definition),
+    async freeze(parent, team, agentSessionId, depth) {
+      let config = parent;
+      const capabilities = resolveFrozenModel(parent).capabilities;
+      if (parent.modeRef !== activeMode.ref) {
+        const {
+          contextExtensions: _context,
+          pluginBindings,
+          toolSnapshot: _snapshot,
+          workerSoftCheckpointMs: _checkpoint,
+          ...base
+        } = parent;
+        const defaults = resolveRunDefaults(parent.model, catalog?.runDefaults, { modeBudget, capabilities });
+        const { wallTimeMs: modeWallTime, ...modeLimits } = defaults.limits;
+        const limits = {
+          ...modeLimits,
+          ...(parent.limits.wallTimeMs !== undefined ? { wallTimeMs: parent.limits.wallTimeMs } : {}),
+        };
+        for (const key of ['maxModelAttempts', 'maxToolCalls', 'maxSteps', 'maxTotalTokens'] as const) {
+          const parentLimit = parent.limits[key];
+          if (isLimited(parentLimit))
+            limits[key] = isLimited(limits[key]) ? Math.min(limits[key], parentLimit) : parentLimit;
+        }
+        if (isLimited(modeWallTime)) {
+          const limit = limits.subagentWallTimeMs;
+          limits.subagentWallTimeMs = isLimited(limit) ? Math.min(limit, modeWallTime) : modeWallTime;
+        }
+        config = {
+          ...base,
+          modeRef: activeMode.ref,
+          toolSetVersion: tools.defaultVersion(capabilities),
+          teamMaxDepth: Math.min(parent.teamMaxDepth ?? 1, activeMode.team?.maxDepth ?? 1),
+          ...(activeMode.team?.workerSoftCheckpointMs !== undefined
+            ? { workerSoftCheckpointMs: activeMode.team.workerSoftCheckpointMs }
+            : {}),
+          ...(toolLayers.permissionMode
+            ? { policyVersion: interactiveToolPolicies[toolLayers.permissionMode] }
+            : {}),
+          limits,
+          ...(await freezeContextExtensions(root, activeMode, catalog?.skills)),
+        };
+        const { bindings } = freezeContributions(config, { role: 'worker', agentSessionId });
+        config = {
+          ...config,
+          pluginBindings: {
+            ...bindings,
+            ...(pluginBindings?.modelProvider ? { modelProvider: pluginBindings.modelProvider } : {}),
+          },
+        };
+      }
+      return tools.freezeWorker(config, team, agentSessionId, capabilities, { depth });
+    },
+    start: async (workerInput) => {
       const workerEnv = await environment.load(workerInput.runId, workerInput.agentSessionId);
       const sessionId = workerEnv.route.sessionId;
       if (saturnSandbox) await saturnSandbox.ensureWorkerSandbox({ ...workerInput, sessionId });
@@ -587,7 +654,7 @@ async function assembleRuntime(
         ...(workerInput.workSubpath !== undefined ? { workSubpath: workerInput.workSubpath } : {}),
       });
     },
-    onWorkerComplete: async (workerInput) => {
+    complete: async (workerInput) => {
       const workerEnv = await environment
         .load(workerInput.runId, workerInput.agentSessionId)
         .catch(() => undefined);
@@ -632,6 +699,80 @@ async function assembleRuntime(
         ...(usage ? { usage } : {}),
       });
     },
+  };
+  async function workerRuntime(runId: RunId, agentSessionId: AgentSessionId, modeRef?: string) {
+    const selector = modeRef ?? (await environment.load(runId, agentSessionId)).config.modeRef;
+    const ref = resolveModeSelector(selector, availableModes)?.ref;
+    if (!ref && selector.includes('@'))
+      throw new RuntimeError('PLUGIN_VERSION_UNAVAILABLE', `Worker Mode ${selector} is unavailable`);
+    return ref && ref !== activeMode.ref ? workers.acquire(ref, runId, agentSessionId) : worker;
+  }
+  function freezeWorker(
+    runId: RunId,
+    parent: RunConfig,
+    team: TeamConfig,
+    agentSessionId: AgentSessionId,
+    member: TeamMemberConfig,
+  ) {
+    let selector = member.modeRef;
+    let depth = (parent.agentDepth ?? 0) + 1;
+    let ancestor = team.members.find(({ id }) => id === member.parent);
+    while (ancestor) {
+      selector ??= ancestor.modeRef;
+      depth++;
+      const ancestorParent = ancestor.parent;
+      ancestor = team.members.find(({ id }) => id === ancestorParent);
+    }
+    const ref = selector ? resolveModeSelector(selector, availableModes)?.ref : parent.modeRef;
+    if (!ref) throw new RuntimeError('INVALID_TEAM_CONFIG', `Unknown worker Mode: ${selector}`);
+    return workerRuntime(runId, agentSessionId, ref).then((runtime) =>
+      runtime.freeze(parent, team, agentSessionId, depth),
+    );
+  }
+  const loop = createRunLoop({
+    ...dependencies,
+    journal,
+    state: store.stateReader,
+    environment,
+    agent: {
+      ...agent,
+      async resume(input, signal) {
+        return (await workerRuntime(input.runId, input.agentSessionId)).agent.resume(input, signal);
+      },
+      async steer(agentSessionId, commandId, command) {
+        return (await workerRuntime(command.runId, agentSessionId)).agent.steer(
+          agentSessionId,
+          commandId,
+          command,
+        );
+      },
+    },
+    tools: store.toolReader,
+    surface: store.surfaceReader,
+    freezeWorkerConfig: freezeWorker,
+    verifyPluginVersions: verifyRunVersions,
+    completionPolicy: createContinuationCompletionPolicy({ semanticJudge }),
+    createCheckpoint: (input, prior) => createRunCheckpoint(store.surfaceReader, input, prior),
+    async onWorkerStart(input) {
+      const { parentAgentSessionId, ...details } = input;
+      const runtime = await workerRuntime(input.runId, input.agentSessionId);
+      const sameParentMode =
+        parentAgentSessionId &&
+        (await environment.load(input.runId, parentAgentSessionId)).config.modeRef ===
+          (await environment.load(input.runId, input.agentSessionId)).config.modeRef;
+      await runtime.start({ ...details, ...(sameParentMode ? { parentAgentSessionId } : {}) });
+    },
+    async onWorkerComplete(input) {
+      try {
+        const { config } = await environment.load(input.runId, input.agentSessionId);
+        const runtime = matchesModeSelector(config.modeRef, activeMode.ref, availableModes)
+          ? worker
+          : workers.find(input.runId, input.agentSessionId);
+        await runtime?.complete(input);
+      } finally {
+        await workers.release(input.runId, input.agentSessionId);
+      }
+    },
   });
   steerMemberImpl = loop.steerMember;
   stopMemberImpl = loop.stopMember;
@@ -641,7 +782,9 @@ async function assembleRuntime(
     await journal.append(`team:${runId}:notify:${messageId}`, [
       journal.event('run.team.message.sent', scope, { messageId, from, to, text }),
     ]);
-    void loop.wakeTeam(runId);
+    void workers
+      .wake(runId)
+      .catch((error) => reportDiagnostic(logger, error, randomUUID(), 'TEAM_WAKE_FAILED', { runId }));
   };
   syncWorkspaceSubpathsImpl = async ({ runId, sessionId }, subpaths) => {
     if (!saturnSandbox || !subpaths.length) return { synced: [], skipped: [], partial: false };
@@ -657,6 +800,7 @@ async function assembleRuntime(
   let closing = false;
   let closeTask: Promise<void> | undefined;
   async function cleanupRunProcesses(runId: string, terminalStatus?: string) {
+    await workers.release(runId as RunId);
     executor.clearFileSnapshots(runId as RunId);
     const processes = await processManager?.stopRun(runId);
     for (const process of processes ?? []) {
@@ -789,7 +933,14 @@ async function assembleRuntime(
         state: store.stateReader,
         environment,
         tools: store.toolReader,
-        executor,
+        executor: {
+          async executeBatch(input) {
+            return (await workerRuntime(input.runId, input.agentSessionId)).executor.executeBatch(input);
+          },
+          async recover(input) {
+            return (await workerRuntime(input.runId, input.agentSessionId)).executor.recover(input);
+          },
+        },
         clock,
         hash,
         loop,
@@ -799,13 +950,15 @@ async function assembleRuntime(
       runIds,
     );
   }
+  let stopRunsTask: Promise<void> | undefined;
+  const stopRuns = () => (stopRunsTask ??= loop.stop());
   async function shutdown() {
     closing = true;
     const stopLifecycle = lifecycle.stop();
     for (const timer of deadlines.values()) clearTimeout(timer);
     deadlines.clear();
     try {
-      await loop.stop();
+      await stopRuns();
     } finally {
       stop.abort();
       try {
@@ -898,6 +1051,9 @@ async function assembleRuntime(
       };
     },
     recoverRuns,
+    stopRuns,
+    wakeTeam: loop.wakeTeam,
+    worker,
     activePlugins: () => lifecycle.activePlugins(),
     handle(request: HostProtocolRequest, requestSignal?: AbortSignal): Promise<JsonValue> {
       if (closing) return Promise.reject(new RuntimeError('HOST_CLOSING', 'Host is shutting down'));
@@ -946,12 +1102,17 @@ async function assembleRuntime(
           const defaults = catalog?.runDefaults;
           const defaultToolSet = tools.defaultVersion(resolvedModel.capabilities);
           let team: TeamConfig | undefined = input.config?.team;
-          if (input.teamPreset !== undefined) {
+          const presetName =
+            input.teamPreset ?? (team === undefined ? activeMode.team?.defaultPreset : undefined);
+          if (presetName !== undefined) {
             if (input.config?.team !== undefined)
               throw new RuntimeError('INVALID_CONFIG', 'teamPreset and config.team are mutually exclusive');
-            if (!catalog?.teamPresets || !Object.hasOwn(catalog.teamPresets, input.teamPreset))
-              throw new RuntimeError('INVALID_CONFIG', 'Unknown team preset');
-            const preset = catalog.teamPresets[input.teamPreset]!;
+            if (!catalog?.teamPresets || !Object.hasOwn(catalog.teamPresets, presetName))
+              throw new RuntimeError(
+                'INVALID_CONFIG',
+                `Unknown team preset "${presetName}"${input.teamPreset === undefined ? ` configured as team.default_preset for Mode ${activeMode.ref}` : ''}`,
+              );
+            const preset = catalog.teamPresets[presetName]!;
             const userPrompt = input.content
               .flatMap((part) => (part.type === 'text' ? [part.text] : []))
               .join('\n')
@@ -975,6 +1136,8 @@ async function assembleRuntime(
               team,
               activeMode.team?.maxDepth !== undefined ? { maxDepth: activeMode.team.maxDepth } : undefined,
             );
+            if (team.members.some(({ modeRef }) => modeRef !== undefined))
+              throw new RuntimeError('INVALID_TEAM_CONFIG', 'Team member modeRef is supported by spawn_team');
             if (activeMode.ref === 'ctf@1' || activeMode.ref.startsWith('ctf@')) {
               for (const member of team.members) {
                 if (member.parent !== 'main') continue;
@@ -1219,7 +1382,8 @@ async function assembleRuntime(
       case 'tool.reconcile': {
         const call = await store.toolReader.read(command.toolCallId);
         return withRun(call.runId, async () => {
-          await executor.reconcile(command.toolCallId, command.decision, commandId);
+          const runtime = await workerRuntime(call.runId, call.agentSessionId);
+          await runtime.executor.reconcile(command.toolCallId, command.decision, commandId);
           await maybeResume(call.runId, `reconcile:${commandId}:resume`);
           return {
             toolCallId: command.toolCallId,
@@ -1375,7 +1539,14 @@ async function assembleRuntime(
         return runTimeline(store, command);
       case 'surface.compact':
         return compactSurface(
-          { ...dependencies, environment, surfaceReader: store.surfaceReader, gateway, logger },
+          {
+            ...dependencies,
+            environment,
+            stateReader: store.stateReader,
+            surfaceReader: store.surfaceReader,
+            gateway,
+            logger,
+          },
           commandId,
           command,
         );

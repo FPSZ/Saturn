@@ -4,6 +4,7 @@ import {
   teamNotifyMessagePrefix,
   validateTeamConfig,
   teamMemberIdPattern,
+  teamModeSelectorPattern,
   teamRootId,
 } from '@saturn-universe/core';
 import type {
@@ -33,6 +34,7 @@ export interface CreateSpawnTeamToolOptions {
   readonly includeSandboxProfile?: boolean;
   readonly includeWorkSubpath?: boolean;
   readonly resolveCaller?: (ctx: ToolContext) => Promise<SpawnTeamCallerContext>;
+  readonly resolveModeRef?: (selector: string) => string | undefined;
 }
 
 interface SpawnTeamInput {
@@ -44,6 +46,7 @@ interface SpawnTeamInput {
     readonly task: string;
     readonly sandboxProfile?: 'default' | 'readonly' | 'build';
     readonly workSubpath?: string;
+    readonly modeRef?: string;
   }[];
 }
 
@@ -56,11 +59,12 @@ function isCtfModeRef(modeRef?: string): boolean {
 export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolBinding {
   const includeSandboxProfile = options?.includeSandboxProfile === true;
   const includeWorkSubpath = options?.includeWorkSubpath === true;
+  const resolveModeRef = options?.resolveModeRef;
   const isV2 = includeSandboxProfile || includeWorkSubpath;
   return {
     definition: {
       name: spawnTeamToolName,
-      version: isV2 ? '2' : '1',
+      version: resolveModeRef ? '3' : isV2 ? '2' : '1',
       description: isV2
         ? "Default to handling single-file, single-binary, simple linear verification, or short-command tasks directly as a single agent; do NOT spawn workers for simple static checks, a single debugging session, or short validation scripts. Call spawn_team only when the task genuinely contains 2+ time-consuming, independent modules or subsystems (e.g., separate services, frontend/backend splits, or parallel multi-module analysis in a large codebase) where you need parallel coverage while occupied elsewhere. Give each worker a strictly non-overlapping scope and concrete deliverable so teammates do not repeat identical baseline checks. members[].parent is optional and defaults to the current caller ('main' for the main session, or your own member ID for a Depth-1 worker; main-session aliases 'coordinator', 'root', and 'self' automatically normalize to 'main'). End your turn immediately with NO further tool calls after calling this tool so the runtime executes the team workers and returns their reports in the next turn."
         : 'Default to handling single-file, single-binary, simple linear verification, or short-command tasks directly as a single agent; do NOT spawn workers for simple static checks, a single debugging session, or short validation scripts. Call spawn_team only when the task genuinely contains 2+ time-consuming, independent modules or subsystems (e.g., separate services, frontend/backend splits, or parallel multi-module analysis in a large codebase) where you need parallel coverage while occupied elsewhere. Give each worker a strictly non-overlapping scope and concrete deliverable so teammates do not repeat identical baseline checks. End your turn immediately with NO further tool calls after calling this tool so the runtime executes the team workers and returns their reports in the next turn.',
@@ -87,6 +91,16 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
                     }
                   : { type: 'string', minLength: 1, maxLength: 64 },
                 task: { type: 'string', minLength: 1, maxLength: isV2 ? 8000 : 4000 },
+                ...(resolveModeRef
+                  ? {
+                      modeRef: {
+                        type: 'string',
+                        pattern: teamModeSelectorPattern.source,
+                        description:
+                          'Optional Mode name or versioned reference. Defaults to the parent Mode.',
+                      },
+                    }
+                  : {}),
                 ...(includeSandboxProfile
                   ? { sandboxProfile: { type: 'string', enum: ['default', 'readonly', 'build'] } }
                   : {}),
@@ -146,7 +160,8 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
             .map((member) => (typeof member?.id === 'string' ? member.id.trim() : ''))
             .filter(Boolean),
         );
-        const members = parsed.members.map((member) => {
+        const members: TeamConfig['members'][number][] = [];
+        for (const member of parsed.members) {
           const rawParent = typeof member.parent === 'string' ? member.parent.trim() : '';
           let resolvedParent = rawParent || caller.memberId;
           if (
@@ -156,14 +171,21 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
           ) {
             resolvedParent = 'main';
           }
-          return {
+          const modeRef =
+            typeof member.modeRef === 'string' && teamModeSelectorPattern.test(member.modeRef)
+              ? resolveModeRef?.(member.modeRef)
+              : undefined;
+          if (member.modeRef !== undefined && !modeRef)
+            return invalidTeam(`Invalid or unknown modeRef for team member ${member.id}: ${member.modeRef}`);
+          members.push({
             id: member.id,
             parent: resolvedParent,
             task: member.task,
             ...(member.sandboxProfile !== undefined ? { sandboxProfile: member.sandboxProfile } : {}),
             ...(member.workSubpath !== undefined ? { workSubpath: member.workSubpath } : {}),
-          };
-        });
+            ...(modeRef !== undefined ? { modeRef } : {}),
+          });
+        }
         if (includeWorkSubpath && isCtfModeRef(caller.modeRef) && caller.depth === 0) {
           for (const member of members) {
             if (member.parent !== 'main') continue;

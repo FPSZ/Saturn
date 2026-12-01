@@ -27,6 +27,7 @@ export interface HostToolOptions {
   steerMember?: TeamMemberAction;
   stopMember?: TeamMemberAction;
   notifyParent?: (delivery: TeamNotifyParentDelivery) => Promise<void>;
+  resolveWorkerModeRef?: (selector: string) => string | undefined;
 }
 
 export function createToolPlugins(
@@ -48,6 +49,7 @@ export function createToolPlugins(
     notifyParent,
     steerMember,
     stopMember,
+    resolveWorkerModeRef,
   } = options;
   const effectiveWorkspaceTools = Boolean(config.workspaceTools);
   const effectiveProcessManager = config.processManager ?? effectiveWorkspaceTools;
@@ -86,6 +88,7 @@ export function createToolPlugins(
               notifyParent,
               steerMember,
               stopMember,
+              resolveWorkerModeRef,
             ),
           ),
         ]
