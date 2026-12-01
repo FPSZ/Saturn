@@ -1,6 +1,6 @@
 # Contributing to Saturn
 
-Thank you for your interest in contributing to Saturn (`mick0960/Saturn`)!
+Thank you for your interest in contributing to Saturn (`Saturn-Universe/Saturn`)!
 
 ## Prerequisites & Local Setup
 

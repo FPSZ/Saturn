@@ -28,7 +28,7 @@ Only the latest `main` branch and latest tagged release receive security updates
 If you discover a security vulnerability in Saturn (including sandbox escapes, plugin/MCP trust bypasses, path traversal, or credential leakage):
 
 1. Report privately via **GitHub Security Advisories**:
-   <https://github.com/mick0960/Saturn/security/advisories/new>
+   <https://github.com/Saturn-Universe/Saturn/security/advisories/new>
 2. Or email the maintainer directly at `mmmick0960@gmail.com`.
 
 Please include:
