@@ -1,0 +1,13 @@
+title = "Saturn Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allowlist synthetic unit-test credential fixtures only"
+paths = [
+  '''^apps/cli/src/auth\.test\.ts$''',
+]
+regexes = [
+  '''sk-fixture-credential-keep-private''',
+]

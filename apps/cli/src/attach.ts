@@ -1,0 +1,92 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { isTerminalRunStatus } from '@saturn-universe/protocol';
+import type { TerminalRunStatus } from '@saturn-universe/protocol';
+import { MAX_HOST_REQUEST_TIMEOUT_MS } from './client.js';
+import { CliError, isHostConnectionError } from './cli-diagnostics.js';
+import { integer, runProgressCommand } from './commands.js';
+import type { RunProgressArguments } from './commands.js';
+import { sendHostCommand } from './host-command.js';
+import type { CliOutput } from './results.js';
+
+export async function attach(
+  root: string,
+  args: RunProgressArguments,
+  output: (frame: CliOutput) => void,
+  signal: AbortSignal,
+): Promise<{
+  cursor: string;
+  status?: TerminalRunStatus | 'paused';
+  pauseReason?: string;
+  detached?: boolean;
+}> {
+  const pollMs = integer(args.values['poll-ms'], 250, 60000);
+  const rawTimeout = args.values['timeout-ms'];
+  const unlimited = rawTimeout === '0';
+  const timeoutMs = unlimited ? Infinity : integer(rawTimeout, 300000, 2147483647);
+  const deadline = unlimited ? Infinity : performance.now() + timeoutMs;
+  const observation = unlimited ? signal : AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+  const finished = () => observation.aborted || performance.now() >= deadline;
+  let cursor = String(args.values.after ?? '0');
+  let last = '';
+  while (!finished()) {
+    const requestTimeout = Math.min(
+      MAX_HOST_REQUEST_TIMEOUT_MS,
+      Math.max(1, Math.ceil(deadline - performance.now())),
+    );
+    try {
+      const page = await sendHostCommand(root, runProgressCommand(args, cursor), {
+        commandId: args.commandId,
+        timeoutMs: requestTimeout,
+        signal: observation,
+      });
+      if (finished()) break;
+      cursor = page.cursor;
+      const marker = JSON.stringify([
+        cursor,
+        page.status,
+        page.pauseReason,
+        page.pluginBlock?.code,
+        page.pluginBlock?.message,
+        page.draft?.requestId,
+        page.draft?.revision,
+        page.pendingApprovals?.map(({ approvalId }) => approvalId),
+        ...(args.interactiveProgress ? [page.liveAgents ?? {}, page.telemetry ?? {}] : []),
+      ]);
+      if (page.events.length || marker !== last) output({ ok: true, type: 'progress', result: page });
+      last = marker;
+      if (!page.hasMore && page.pluginBlock)
+        return { cursor, status: 'paused', pauseReason: page.pluginBlock.code };
+      if (!page.hasMore && (page.status === 'paused' || isTerminalRunStatus(page.status)))
+        return {
+          cursor,
+          status: page.status,
+          ...(page.pauseReason ? { pauseReason: page.pauseReason } : {}),
+        };
+      if (page.hasMore) continue;
+    } catch (error) {
+      if (finished()) break;
+      if (!(args.values.reconnect && reconnectable(error))) throw error;
+      if (last !== error.code)
+        output({
+          ok: false,
+          type: 'reconnecting',
+          cursor,
+          error: { code: error.code, diagnosticId: error.diagnosticId, retryable: error.retryable },
+        });
+      last = error.code;
+    }
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) break;
+    await delay(Math.min(pollMs, remaining), undefined, { signal: observation }).catch(() => {});
+  }
+  if (!signal.aborted) throw new CliError('HOST_TIMEOUT');
+  return { cursor, detached: true };
+}
+
+function reconnectable(error: unknown): error is CliError {
+  return (
+    error instanceof CliError &&
+    (isHostConnectionError(error.code) ||
+      (error.retryable && ['HOST_BUSY', 'STORAGE_BUSY'].includes(error.code)))
+  );
+}

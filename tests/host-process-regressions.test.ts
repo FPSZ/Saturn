@@ -1,0 +1,805 @@
+import path from 'node:path';
+import { it, expect, describe } from 'vitest';
+import { spawn, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { mkdtemp, writeFile, readFile, mkdir } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
+import { randomUUID } from 'node:crypto';
+import {
+  modelFixture,
+  nativeResponse,
+  textItem,
+  callItem,
+  reasoningItem,
+} from './fixtures/responses-fixtures.js';
+import { config } from './fixtures/event-fixtures.js';
+import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
+import { openSqliteStore } from '@saturn-universe/storage';
+import { request } from '../apps/cli/dist/client.js';
+import { parseProviderCatalog, formatProviderCatalog } from '../apps/runtime-host/src/provider-catalog.js';
+
+const { invokeCli } = await import(
+  pathToFileURL(path.resolve('tests/fixtures/cli-process-fixture.mjs')).href
+);
+const { hostCommand } = await import(
+  pathToFileURL(path.resolve('tests/fixtures/host-process-fixture.mjs')).href
+);
+
+describe('Host restart and recovery', () => {
+  const execute = promisify(execFile);
+  // Leave time to observe the recovered Run before its real deadline on slower Windows hosts.
+  const restartTimeScale = process.platform === 'win32' ? 3 : 1;
+  function startHost(root: string, configPath: string) {
+    const child = spawn(process.execPath, ['apps/runtime-host/dist/index.js', root, '--config', configPath], {
+      cwd: path.resolve('.'),
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...fixtureProcessEnvironment(),
+        SATURN_FIXTURE_KEY: 'fixture-test-key',
+      },
+    });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => (stderr += String(chunk)));
+    const exited = new Promise<number | null>((resolve) => child.once('exit', resolve));
+    const ready = new Promise<{ epoch: number }>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        child.kill();
+        reject(new Error('Host timeout: ' + stderr));
+      }, 15000);
+      child.once('error', (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+      child.once('exit', () => {
+        clearTimeout(timer);
+        reject(new Error(stderr));
+      });
+      let output = '';
+      child.stdout.on('data', (chunk) => {
+        output += String(chunk);
+        if (output.includes('\n')) {
+          clearTimeout(timer);
+          resolve(JSON.parse(output.split('\n')[0]!));
+        }
+      });
+    });
+    return {
+      child,
+      ready,
+      exited,
+      get stderr() {
+        return stderr;
+      },
+    };
+  }
+  async function ipc(root: string, command: unknown, commandId = randomUUID()) {
+    const reply = await request(root, command, commandId, 15000);
+    if (!reply.ok) throw reply.error;
+    return { ...reply, result: reply.result as Record<string, unknown> };
+  }
+  async function until<T>(read: () => Promise<T>, predicate: (value: T) => boolean): Promise<T> {
+    const end = Date.now() + 15000;
+    let value: T;
+    do {
+      value = await read();
+      if (predicate(value)) return value;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    } while (Date.now() < end);
+    throw new Error('Timed out: ' + JSON.stringify(value));
+  }
+  async function untilWithin<T>(
+    read: () => Promise<T>,
+    predicate: (value: T) => boolean,
+    timeoutMs: number,
+  ): Promise<T> {
+    const end = Date.now() + timeoutMs;
+    let value: T;
+    do {
+      value = await read();
+      if (predicate(value)) return value;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    } while (Date.now() < end);
+    throw new Error('Timed out after ' + timeoutMs + 'ms: ' + JSON.stringify(value));
+  }
+  async function harness(
+    model?: Parameters<typeof modelFixture>[0],
+    counter: { approval: 'ask' | 'allow' | 'deny'; holdAfterApply?: boolean } = { approval: 'ask' },
+    limits: { wallTimeMs?: number } = {},
+  ) {
+    const root = await mkdtemp(path.resolve('.tmp/m2-host-'));
+    const fixture = await modelFixture(model);
+    const configPath = path.join(root, 'runtime-config.toml');
+    await writeFile(
+      configPath,
+      formatProviderCatalog(
+        parseProviderCatalog({
+          version: 1,
+          default_profile: 'fixture',
+          profiles: {
+            fixture: {
+              provider_id: 'fixture',
+              revision: '1',
+              codec_version: 1,
+              base_url: fixture.baseURL,
+              model_id: 'fixed',
+              credential_ref: 'env:SATURN_FIXTURE_KEY',
+              capabilities: fixture.profile.models.fixed,
+            },
+          },
+          counter,
+        }),
+      ),
+      'utf8',
+    );
+    let owner = startHost(root, configPath);
+    await owner.ready;
+    const w = await ipc(root, { type: 'workspace.create', rootUri: pathToFileURL(root).href });
+    const s = await ipc(root, {
+      type: 'session.create',
+      workspaceId: w.result.workspaceId,
+      title: 'M2 subprocess',
+    });
+    const submit = () =>
+      ipc(root, {
+        type: 'run.submit',
+        input: {
+          workspaceId: w.result.workspaceId,
+          sessionId: s.result.sessionId,
+          content: [{ type: 'text', text: 'task' }],
+          config: {
+            ...config,
+            limits: { ...config.limits, maxTotalTokens: 1000000, modelTimeoutMs: 5000, ...limits },
+            retry: { ...config.retry, baseDelayMs: 1, maxDelayMs: 2 },
+          },
+        },
+      });
+    return {
+      root,
+      fixture,
+      submit,
+      get owner() {
+        return owner;
+      },
+      query: (runId: unknown) => ipc(root, { type: 'run.query', runId }),
+      async crash() {
+        owner.child.kill('SIGKILL');
+        await owner.exited;
+      },
+      async restart() {
+        owner = startHost(root, configPath);
+        return owner.ready;
+      },
+      async shutdown() {
+        const status = await ipc(root, { type: 'host.status' });
+        expect(status.result.driverFailures).toEqual([]);
+        await ipc(root, { type: 'host.shutdown' });
+        expect(await owner.exited).toBe(0);
+        expect(owner.stderr).toBe('');
+      },
+      async close() {
+        if (owner.child.exitCode === null && owner.child.signalCode === null) {
+          owner.child.kill('SIGKILL');
+          await owner.exited;
+        }
+        await fixture.close();
+      },
+    };
+  }
+
+  it('executes final model output in the built Host and exposes run/surface/context queries', async () => {
+    const f = await harness();
+    try {
+      const task = await f.submit();
+      const state = await until(
+        () => f.query(task.result.runId),
+        (reply) => reply.result.status === 'completed',
+      );
+      expect(state.result).toMatchObject({ status: 'completed', modelAttempts: 1 });
+      expect(f.fixture.requests).toHaveLength(1);
+      expect(f.fixture.requests[0]!.headers.authorization).toBe('Bearer fixture-test-key');
+      const turn = (state.result.turns as { agentSessionId: string }[])[0]!;
+      const surface = await ipc(f.root, { type: 'surface.query', agentSessionId: turn.agentSessionId });
+      expect(surface).toMatchObject({
+        ok: true,
+        result: {
+          agentSessionId: turn.agentSessionId,
+          items: [
+            { message: { role: 'user', agentSessionId: turn.agentSessionId, runId: task.result.runId } },
+            { message: { role: 'assistant', agentSessionId: turn.agentSessionId, runId: task.result.runId } },
+          ],
+          groups: [],
+        },
+      });
+      const context = await ipc(f.root, { type: 'context.query', runId: task.result.runId });
+      expect(context).toMatchObject({
+        ok: true,
+        result: {
+          surfaceSeq: surface.result.lastStreamSeq,
+          pendingRequestIds: [],
+          runState: { runId: task.result.runId, status: 'completed', modelAttempts: 1 },
+        },
+      });
+
+      const piped = execute(process.execPath, ['apps/cli/dist/index.js', '--workspace', f.root], {
+        cwd: path.resolve('.'),
+        env: fixtureProcessEnvironment(),
+        windowsHide: true,
+        timeout: 15000,
+      });
+      piped.child.stdin!.end('Summarize the saved note\n/exit\n');
+      const pipedResult = await piped;
+      expect(pipedResult.stderr).toBe('');
+      // EOF detaches the REPL while the submitted run remains scheduled on the Host.
+      await until(
+        async () => f.fixture.requests.length,
+        (count) => count === 2,
+      );
+      expect(JSON.stringify(f.fixture.requests[1]!.body.input)).toContain('Summarize the saved note');
+      await f.shutdown();
+      const bytes = await readFile(path.join(f.root, '.saturn/runtime.sqlite'));
+      expect(bytes.includes(Buffer.from('fixture-test-key'))).toBe(false);
+      await writeFile(
+        path.join(f.root, 'fixture-evidence.json'),
+        JSON.stringify(
+          {
+            requests: f.fixture.requests.map((r) => ({ method: r.method, url: r.url, body: r.body })),
+            state: state.result,
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+    } finally {
+      await f.close();
+    }
+  }, 30000);
+
+  it('persists approval through graceful restart, rejects changed duplicate decisions and performs a multi-model tool Run', async () => {
+    const f = await harness((body) => ({
+      response: nativeResponse(
+        (body.input as { type: string }[]).some((item) => item.type === 'function_call_output')
+          ? [textItem()]
+          : [reasoningItem(), callItem('counter', '{"delta":1}')],
+      ),
+    }));
+    try {
+      const task = await f.submit();
+      let state = await until(
+        () => f.query(task.result.runId),
+        (reply) => reply.result.status === 'paused',
+      );
+      const call = (
+        state.result.tools as { call: { id: string }; approval: { request: { approvalId: string } } }[]
+      )[0]!;
+      expect(f.fixture.requests).toHaveLength(1);
+      await f.shutdown();
+      expect((await f.restart()).epoch).toBe(2);
+      state = await f.query(task.result.runId);
+      expect((state.result.tools as { approval: unknown }[])[0]!.approval).toEqual(call.approval);
+      const commandId = randomUUID();
+      const decision = {
+        approvalId: call.approval.request.approvalId,
+        toolCallId: call.call.id,
+        approved: true,
+        decidedBy: 'test',
+        decidedAt: new Date().toISOString(),
+        reason: 'Approve controlled local write',
+      };
+      expect((await ipc(f.root, { type: 'tool.approval.resolve', decision }, commandId)).ok).toBe(true);
+      const completed = await until(
+        () => f.query(task.result.runId),
+        (reply) => reply.result.status === 'completed',
+      );
+      expect(completed.result).toMatchObject({ modelAttempts: 2, toolCallsStarted: 1 });
+      expect(f.fixture.requests).toHaveLength(2);
+      expect((await ipc(f.root, { type: 'tool.approval.resolve', decision }, commandId)).ok).toBe(true);
+      expect(
+        await request(
+          f.root,
+          { type: 'tool.approval.resolve', decision: { ...decision, approved: false } },
+          commandId,
+        ),
+      ).toMatchObject({ ok: false, error: { code: 'IDEMPOTENCY_CONFLICT' } });
+      expect(
+        (await readFile(path.join(f.root, '.saturn/counter/effects.jsonl'), 'utf8')).trim().split('\n'),
+      ).toHaveLength(1);
+      expect((f.fixture.requests[1]!.body.input as { type: string }[]).map((item) => item.type)).toEqual([
+        'message',
+        'reasoning',
+        'function_call',
+        'function_call_output',
+      ]);
+      await f.shutdown();
+    } finally {
+      await f.close();
+    }
+  }, 30000);
+
+  it('rebuilds the paused deadline timer after restart and expires approval without new work', async () => {
+    const f = await harness(
+      () => ({ response: nativeResponse([callItem('counter', '{"delta":1}')]) }),
+      { approval: 'ask' },
+      { wallTimeMs: 10_000 * restartTimeScale },
+    );
+    try {
+      const task = await f.submit();
+      const paused = await until(
+        () => f.query(task.result.runId),
+        (reply) => reply.result.status === 'paused',
+      );
+      const deadline = Date.parse(String(paused.result.deadlineAt));
+      expect(deadline - Date.now()).toBeGreaterThan(3000);
+      expect(f.fixture.requests).toHaveLength(1);
+      await f.shutdown();
+      expect((await f.restart()).epoch).toBe(2);
+      const restarted = await f.query(task.result.runId);
+      expect(restarted.result.status).toBe('paused');
+      const expired = await untilWithin(
+        () => f.query(task.result.runId),
+        (reply) => reply.result.status === 'failed',
+        Math.max(0, deadline - Date.now()) + 10_000,
+      );
+      expect(expired.result).toMatchObject({ status: 'failed', toolCallsStarted: 0 });
+      expect(f.fixture.requests).toHaveLength(1);
+      const call = (
+        expired.result.tools as {
+          status: string;
+          approval: { status: string };
+          result: { outcome: { status: string; error: { code: string } } };
+        }[]
+      )[0]!;
+      expect(call).toMatchObject({
+        status: 'settled',
+        approval: { status: 'denied' },
+        result: { outcome: { status: 'denied', error: { code: 'APPROVAL_EXPIRED' } } },
+      });
+      await f.shutdown();
+    } finally {
+      await f.close();
+    }
+  }, 80_000);
+
+  it('keeps the persisted deadline across multiple crashes and expires an already overdue Run on startup', async () => {
+    const f = await harness(
+      () => ({ response: nativeResponse([callItem('counter', '{"delta":1}')]) }),
+      { approval: 'ask' },
+      { wallTimeMs: 12_000 * restartTimeScale },
+    );
+    try {
+      const task = await f.submit();
+      const paused = await until(
+        () => f.query(task.result.runId),
+        (reply) => reply.result.status === 'paused',
+      );
+      const deadline = String(paused.result.deadlineAt);
+      expect(Date.parse(deadline) - Date.now()).toBeGreaterThan(5000);
+      await f.crash();
+      expect((await f.restart()).epoch).toBe(2);
+      expect((await f.query(task.result.runId)).result.deadlineAt).toBe(deadline);
+      expect(Date.parse(deadline) - Date.now()).toBeGreaterThan(2500);
+      await f.crash();
+      expect((await f.restart()).epoch).toBe(3);
+      expect((await f.query(task.result.runId)).result.deadlineAt).toBe(deadline);
+      await f.crash();
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.max(0, Date.parse(deadline) - Date.now() + 300)),
+      );
+      expect((await f.restart()).epoch).toBe(4);
+      await untilWithin(
+        () => f.query(task.result.runId),
+        (reply) => reply.result.status === 'failed',
+        5000,
+      );
+      expect(f.fixture.requests).toHaveLength(1);
+      await f.shutdown();
+    } finally {
+      await f.close();
+    }
+  }, 80_000);
+
+  it('preserves an unknown counter outcome through the deadline without repeating the side effect', async () => {
+    const f = await harness(
+      (body) => ({
+        response: nativeResponse(
+          (body.input as { type: string }[]).some((item) => item.type === 'function_call_output')
+            ? [textItem()]
+            : [callItem('counter', '{"delta":1}')],
+        ),
+      }),
+      { approval: 'allow', holdAfterApply: true },
+      { wallTimeMs: 7_000 * restartTimeScale },
+    );
+    try {
+      const task = await f.submit();
+      const ledger = path.join(f.root, '.saturn/counter/effects.jsonl');
+      await until(
+        () => readFile(ledger, 'utf8').catch(() => ''),
+        (text) => text.includes('executionKey'),
+      );
+      await f.crash();
+      expect((await f.restart()).epoch).toBe(2);
+      const unknown = await until(
+        () => f.query(task.result.runId),
+        (reply) =>
+          reply.result.status === 'paused' &&
+          (reply.result.tools as { status: string }[])[0]?.status === 'outcome_unknown',
+      );
+      const call = (unknown.result.tools as { call: { id: string }; attempts: { id: string }[] }[])[0]!;
+      expect(call.attempts).toHaveLength(1);
+      expect(f.fixture.requests).toHaveLength(1);
+      expect((await readFile(ledger, 'utf8')).trim().split('\n')).toHaveLength(1);
+      const failed = await untilWithin(
+        () => f.query(task.result.runId),
+        (reply) => reply.result.status === 'failed',
+        Math.max(0, Date.parse(String(unknown.result.deadlineAt)) - Date.now()) + 10_000,
+      );
+      expect(failed.result.unresolvedCallIds).toContain(call.call.id);
+      expect((failed.result.tools as { status: string }[])[0]!.status).toBe('outcome_unknown');
+      expect(f.fixture.requests).toHaveLength(1);
+      expect((await readFile(ledger, 'utf8')).trim().split('\n')).toHaveLength(1);
+      await f.shutdown();
+    } finally {
+      await f.close();
+    }
+  }, 80_000);
+
+  it('survives a real Host crash after a non-idempotent side effect, pauses unknown, and reconciles without repeating it', async () => {
+    const f = await harness(
+      (body) => ({
+        response: nativeResponse(
+          (body.input as { type: string }[]).some((item) => item.type === 'function_call_output')
+            ? [textItem()]
+            : [callItem('counter', '{"delta":1}')],
+        ),
+      }),
+      { approval: 'allow', holdAfterApply: true },
+    );
+    try {
+      const task = await f.submit();
+      const ledger = path.join(f.root, '.saturn/counter/effects.jsonl');
+      await until(
+        () => readFile(ledger, 'utf8').catch(() => ''),
+        (text) => text.includes('executionKey'),
+      );
+      await f.crash();
+      expect((await f.restart()).epoch).toBe(2);
+      const state = await until(
+        () => f.query(task.result.runId),
+        (reply) =>
+          reply.result.status === 'paused' &&
+          (reply.result.tools as { status: string }[])[0]?.status === 'outcome_unknown',
+      );
+      const call = (state.result.tools as { call: { id: string }; attempts: { id: string }[] }[])[0]!;
+      expect(call.attempts).toHaveLength(1);
+      expect(f.fixture.requests).toHaveLength(1);
+      await ipc(f.root, {
+        type: 'tool.reconcile',
+        toolCallId: call.call.id,
+        decision: {
+          kind: 'completed',
+          evidenceRef: ledger,
+          result: {
+            toolCallId: call.call.id,
+            outcome: {
+              status: 'success',
+              content: [{ type: 'text', text: 'Incremented by 1' }],
+              data: { delta: 1 },
+            },
+            effect: 'applied',
+            evidenceRef: ledger,
+          },
+        },
+      });
+      const complete = await until(
+        () => f.query(task.result.runId),
+        (reply) => reply.result.status === 'completed',
+      );
+      expect(complete.result.toolCallsStarted).toBe(1);
+      expect((await readFile(ledger, 'utf8')).trim().split('\n')).toHaveLength(1);
+      expect(f.fixture.requests).toHaveLength(2);
+      await f.shutdown();
+      await writeFile(
+        path.join(f.root, 'crash-evidence.json'),
+        JSON.stringify(
+          {
+            unknown: state.result,
+            completed: complete.result,
+            ledgerBytes: (await readFile(ledger)).byteLength,
+            modelPosts: f.fixture.requests.length,
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+    } finally {
+      await f.close();
+    }
+  }, 30000);
+
+  it('recovers a pending model POST after a real Host crash as a new accounted attempt', async () => {
+    const f = await harness((_body, index) => ({
+      response: nativeResponse(),
+      delayMs: index === 0 ? 1000 : 0,
+    }));
+    try {
+      const task = await f.submit();
+      await until(
+        async () => f.fixture.requests.length,
+        (count) => count === 1,
+      );
+      await f.crash();
+      await f.restart();
+      const state = await until(
+        () => f.query(task.result.runId),
+        (reply) => reply.result.status === 'completed',
+      );
+      expect(state.result).toMatchObject({
+        modelAttempts: 2,
+        stepsStarted: 2,
+        chargedUsage: { inputTokens: 20, outputTokens: 10, accuracy: 'reported' },
+        reservedTokens: 0,
+        unknownUsageRequests: 1,
+      });
+      expect(f.fixture.requests).toHaveLength(2);
+      await f.shutdown();
+    } finally {
+      await f.close();
+    }
+  }, 30000);
+
+  it('cancels a paused Run through protocol without executing the unstarted tool', async () => {
+    const f = await harness(() => ({ response: nativeResponse([callItem('counter', '{"delta":1}')]) }));
+    try {
+      const task = await f.submit();
+      await until(
+        () => f.query(task.result.runId),
+        (reply) => reply.result.status === 'paused',
+      );
+      const commandId = randomUUID();
+      await ipc(f.root, { type: 'run.cancel', runId: task.result.runId, reason: 'test' }, commandId);
+      const state = await until(
+        () => f.query(task.result.runId),
+        ({ result }) => result.status === 'cancelled',
+      );
+      expect(state.result).toMatchObject({ status: 'cancelled', toolCallsStarted: 0 });
+      await ipc(f.root, { type: 'run.cancel', runId: task.result.runId, reason: 'test' }, commandId);
+      expect(
+        (state.result.tools as { result: { outcome: { status: string } } }[])[0]!.result.outcome.status,
+      ).toBe('cancelled');
+      await f.shutdown();
+    } finally {
+      await f.close();
+    }
+  }, 30000);
+
+  it('expires approval at the persisted Run deadline while the Host stays alive', async () => {
+    const f = await harness(
+      () => ({ response: nativeResponse([callItem('counter', '{"delta":1}')]) }),
+      { approval: 'ask' },
+      { wallTimeMs: 5000 },
+    );
+    try {
+      const task = await f.submit();
+      await until(
+        () => f.query(task.result.runId),
+        (reply) => reply.result.status === 'paused',
+      );
+      const state = await until(
+        () => f.query(task.result.runId),
+        (reply) => reply.result.status === 'failed',
+      );
+      expect(state.result.toolCallsStarted).toBe(0);
+      const call = (
+        state.result.tools as {
+          approval: { status: string };
+          result: { outcome: { status: string; error: { code: string } } };
+        }[]
+      )[0]!;
+      expect(call).toMatchObject({
+        approval: { status: 'denied' },
+        result: { outcome: { status: 'denied', error: { code: 'APPROVAL_EXPIRED' } } },
+      });
+      await f.shutdown();
+    } finally {
+      await f.close();
+    }
+  }, 30000);
+});
+
+describe('Frozen Provider profiles across restart', () => {
+  const env = { ...fixtureProcessEnvironment(), M4C_PROCESS_KEY: 'process-fixture-only' };
+  function start(root: string, args: string[] = []) {
+    const child = spawn(process.execPath, ['apps/runtime-host/dist/index.js', root, ...args], {
+      env,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', (v) => {
+      stderr += String(v);
+    });
+    const exited = new Promise<number | null>((resolve) => child.once('exit', resolve));
+    const ready = new Promise<{ endpoint: string }>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        child.kill();
+        reject(new Error('Host startup timed out'));
+      }, 15000);
+      child.once('error', (e) => {
+        clearTimeout(timer);
+        reject(e);
+      });
+      child.once('exit', () => {
+        clearTimeout(timer);
+        reject(new Error(stderr));
+      });
+      child.stdout.once('data', (v) => {
+        clearTimeout(timer);
+        resolve(JSON.parse(String(v)));
+      });
+    });
+    return { child, exited, ready, stderr: () => stderr };
+  }
+  async function cli(root: string, ...args: string[]) {
+    const { frames } = await invokeCli(root, args, env);
+    expect(frames[0]).toMatchObject({ ok: true });
+    return frames[0].result;
+  }
+  async function until(read: () => Promise<Record<string, unknown>>, status: string) {
+    for (let i = 0; i < 200; i++) {
+      const value = await read();
+      if (value.status === status) return value;
+      if (value.status === 'failed' && status !== 'failed') throw new Error(JSON.stringify(value));
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    throw new Error('Run status timed out');
+  }
+
+  it('uses built Host/CLI profiles, freezes a paused Run across default changes and restart, and rejects binding drift', async () => {
+    const f = await modelFixture((body) => ({
+      response: nativeResponse(
+        (body.input as { type: string }[]).some((p) => p.type === 'function_call_output')
+          ? [textItem()]
+          : [callItem('counter', '{"delta":1}', 'profile-call')],
+      ),
+    }));
+    const root = await mkdtemp(path.resolve('.tmp/m4c-ipc-'));
+    await mkdir(path.join(root, '.saturn'));
+    const file = path.join(root, '.saturn/config.toml');
+    const p = {
+      provider_id: 'fixture',
+      revision: '1',
+      codec_version: 1,
+      base_url: f.baseURL,
+      model_id: 'fixed',
+      credential_ref: 'env:M4C_PROCESS_KEY',
+      capabilities: f.profile.models.fixed,
+    };
+    const catalog = parseProviderCatalog({
+      version: 1,
+      default_profile: 'one',
+      profiles: { one: p, two: { ...p, provider_id: 'second' } },
+      task_profiles: { test: 'two' },
+      counter: { approval: 'ask' },
+    });
+    await writeFile(file, formatProviderCatalog(catalog));
+    let host = start(root);
+    const shutdown = async () => {
+      await cli(root, 'shutdown');
+      expect(await host.exited).toBe(0);
+    };
+    try {
+      const ready = await host.ready;
+      expect(ready.endpoint).toContain(
+        process.platform === 'win32' ? '\\pipe\\saturn-' : '/.saturn/runtime.sock',
+      );
+      expect(await cli(root, 'status')).toMatchObject({
+        configuredProfiles: 2,
+        defaultProfile: 'one',
+        profiles: [
+          { name: 'one', codecVersion: 1 },
+          { name: 'two', codecVersion: 1 },
+        ],
+      });
+      const submit = async (args: string[] = []) => {
+        const s = await cli(root, 'session', '--title', 'freeze');
+        const r = await cli(root, 'submit', '--session', s.sessionId, '--text', 'counter once', ...args);
+        const query = () => cli(root, 'query', r.runId);
+        const state = await until(query, 'paused');
+        return { r, query, state };
+      };
+      const first = await submit();
+      await shutdown();
+      await writeFile(file, formatProviderCatalog({ ...catalog, defaultProfile: 'two' }));
+      host = start(root);
+      await host.ready;
+      const state = await first.query();
+      const call = state.tools[0];
+      await hostCommand(root, {
+        type: 'tool.approval.resolve',
+        decision: {
+          approvalId: call.approval.request.approvalId,
+          toolCallId: call.call.id,
+          approved: true,
+          decidedBy: 'fixture',
+          decidedAt: new Date().toISOString(),
+          reason: 'controlled fixture',
+        },
+      });
+      await until(first.query, 'completed');
+      const second = await submit(['--profile', 'one']);
+      await shutdown();
+      const changed = {
+        ...catalog,
+        profiles: catalog.profiles.map((v) =>
+          v.name === 'one'
+            ? {
+                ...v,
+                capabilities: { ...v.capabilities!, maxOutputTokens: v.capabilities!.maxOutputTokens - 1 },
+              }
+            : v,
+        ),
+      };
+      await writeFile(file, formatProviderCatalog(changed));
+      host = start(root);
+      await host.ready;
+      const current = await second.query();
+      const pending = current.tools[0];
+      const before = f.requests.length;
+      await hostCommand(root, {
+        type: 'tool.approval.resolve',
+        decision: {
+          approvalId: pending.approval.request.approvalId,
+          toolCallId: pending.call.id,
+          approved: true,
+          decidedBy: 'fixture',
+          decidedAt: new Date().toISOString(),
+          reason: 'controlled drift fixture',
+        },
+      });
+      await expect.poll(second.query, { timeout: 5000 }).toMatchObject({
+        status: 'paused',
+        toolCallsStarted: 0,
+        pluginBlock: { code: 'PLUGIN_VERSION_UNAVAILABLE' },
+      });
+      expect(await invokeCli(root, ['resume', second.r.runId], env)).toMatchObject({
+        exitCode: 1,
+        frames: [{ ok: false, error: { code: 'PLUGIN_VERSION_UNAVAILABLE' } }],
+      });
+      expect(f.requests.length).toBe(before);
+      expect((await cli(root, 'status')).driverFailures).toEqual([]);
+      await shutdown();
+      await writeFile(file, formatProviderCatalog(catalog));
+      host = start(root);
+      await host.ready;
+      await until(second.query, 'completed');
+      await shutdown();
+      const store = await openSqliteStore({
+        filename: path.join(root, '.saturn/runtime.sqlite'),
+        instanceId: 'm4c-audit',
+      });
+      try {
+        const original = await store.environmentReader.load(first.r.runId);
+        expect(original.config.model.providerId).toBe('fixture');
+        expect(original.config.providerBinding?.codecVersion).toBe(1);
+        const snapshot = await store.snapshot();
+        await store.rebuild();
+        expect((await store.snapshot()).state).toEqual(snapshot.state);
+      } finally {
+        await store.close();
+      }
+      expect(
+        (await readFile(path.join(root, '.saturn/counter/effects.jsonl'), 'utf8')).trim().split('\n'),
+      ).toHaveLength(2);
+      expect(host.stderr()).not.toContain(env.M4C_PROCESS_KEY);
+    } finally {
+      if (host.child.exitCode === null) {
+        host.child.kill('SIGKILL');
+        await host.exited;
+      }
+      await f.close();
+    }
+  }, 60000);
+});

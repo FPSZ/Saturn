@@ -1,0 +1,51 @@
+{
+  "name": "@saturn-universe/core-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "packageManager": "pnpm@12.18.0",
+  "engines": {
+    "node": ">=26.0.0",
+    "pnpm": ">=12.18.0 <13"
+  },
+  "scripts": {
+    "typecheck": "node scripts/verify-all.mjs typecheck",
+    "boundaries": "node scripts/verify-all.mjs boundaries",
+    "build": "node scripts/verify-all.mjs build",
+    "lint": "node scripts/verify-all.mjs lint",
+    "generate": "node scripts/generate-validation.mjs",
+    "test": "node scripts/verify-all.mjs test",
+    "native-smoke": "node scripts/verify-all.mjs native-smoke",
+    "verify": "node scripts/verify-all.mjs",
+    "acceptance": "python -B scripts/verify.py",
+    "clean:test-artifacts": "node scripts/clean-test-artifacts.mjs",
+    "link:cli": "node scripts/link-cli.mjs",
+    "package:npm": "pnpm build && python scripts/package-npm.py --output dist/npm --force",
+    "publish:npm": "pnpm build && pnpm -r publish --access public --no-git-checks",
+    "mode:create": "node scripts/create-mode.mjs",
+    "format": "node scripts/lint.mjs --write"
+  },
+  "devDependencies": {
+    "@ai-sdk/openai": "4.0.111",
+    "@saturn-universe/context": "workspace:*",
+    "@saturn-universe/core": "workspace:*",
+    "@saturn-universe/model": "workspace:*",
+    "@saturn-universe/plugin-sdk": "workspace:*",
+    "@saturn-universe/projections": "workspace:*",
+    "@saturn-universe/protocol": "workspace:*",
+    "@saturn-universe/runtime": "workspace:*",
+    "@saturn-universe/storage": "workspace:*",
+    "@saturn-universe/tools": "workspace:*",
+    "@types/node": "24.10.1",
+    "ai": "7.0.165",
+    "better-sqlite3": "13.0.3",
+    "pino": "10.4.0",
+    "prettier": "3.6.2",
+    "tinyglobby": "0.2.17",
+    "typescript": "6.0.3",
+    "vite": "6.4.0",
+    "vitest": "5.1.0",
+    "zod": "4.6.0"
+  }
+}

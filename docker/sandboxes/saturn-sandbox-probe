@@ -1,0 +1,55 @@
+#!/usr/bin/env sh
+set -eu
+
+json_str() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+has_cmd() {
+  command -v "$1" >/dev/null 2>&1 && printf 'true' || printf 'false'
+}
+
+OS_NAME="$(uname -s 2>/dev/null || echo unknown)"
+KERNEL_REL="$(uname -r 2>/dev/null || echo unknown)"
+ARCH_NAME="$(uname -m 2>/dev/null || echo unknown)"
+UID_VAL="$(id -u 2>/dev/null || echo 0)"
+GID_VAL="$(id -g 2>/dev/null || echo 0)"
+WS_WRITABLE="false"
+if [ -d /workspace ] && [ -w /workspace ]; then
+  WS_WRITABLE="true"
+fi
+NET_DISABLED="true"
+if [ -r /proc/net/route ]; then
+  ROUTE_COUNT="$(awk 'NR>1 && $1 != "lo" {c++} END {print c+0}' /proc/net/route 2>/dev/null || echo 0)"
+  if [ "$ROUTE_COUNT" -gt 0 ]; then
+    NET_DISABLED="false"
+  fi
+fi
+
+printf '{'
+printf '"os":"%s",' "$(json_str "$OS_NAME")"
+printf '"kernel":"%s",' "$(json_str "$KERNEL_REL")"
+printf '"arch":"%s",' "$(json_str "$ARCH_NAME")"
+printf '"uid":%s,' "$UID_VAL"
+printf '"gid":%s,' "$GID_VAL"
+printf '"workspaceWritable":%s,' "$WS_WRITABLE"
+printf '"networkDisabled":%s,' "$NET_DISABLED"
+printf '"tools":{'
+printf '"rg":%s,' "$(has_cmd rg)"
+printf '"fd":%s,' "$(has_cmd fd)"
+printf '"jq":%s,' "$(has_cmd jq)"
+printf '"yq":%s,' "$(has_cmd yq)"
+printf '"git":%s,' "$(has_cmd git)"
+printf '"python3":%s,' "$(has_cmd python3)"
+printf '"uv":%s,' "$(has_cmd uv)"
+printf '"node":%s,' "$(has_cmd node)"
+printf '"gdb":%s,' "$(has_cmd gdb)"
+printf '"strace":%s,' "$(has_cmd strace)"
+printf '"r2":%s,' "$(has_cmd r2)"
+printf '"checksec":%s,' "$(has_cmd checksec)"
+printf '"nmap":%s,' "$(has_cmd nmap)"
+printf '"nuclei":%s,' "$(has_cmd nuclei)"
+printf '"semgrep":%s,' "$(has_cmd semgrep)"
+printf '"docker":%s,' "$(has_cmd docker)"
+printf '"playwright":%s' "$(has_cmd playwright)"
+printf '}}\n'

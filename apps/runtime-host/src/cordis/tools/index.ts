@@ -1,0 +1,84 @@
+import type { RunId, ToolBinding } from '@saturn-universe/core';
+import type { ProcessManagerOptions, TeamNotifyParentDelivery } from '@saturn-universe/tools';
+import type { SkillRegistryService } from '../../skills-runtime.js';
+import type { RequiredHostPlugin } from '../required-host-plugin.js';
+import { createBuiltinAgentToolsPlugin } from './builtin-agent-tools-plugin.js';
+import { createMcpToolsPlugin } from './mcp-tools-plugin.js';
+import { createProcessManagerPlugin } from './process-manager-plugin.js';
+import { createToolsCorePlugin } from './tools-core-plugin.js';
+import type { ToolConfiguration } from './tools-core-plugin.js';
+import { createWorkspaceToolsPlugin } from './workspace-tools-plugin.js';
+
+export interface HostToolOptions {
+  config: ToolConfiguration;
+  trustedConfig: boolean;
+  hash: (value: unknown) => string;
+  resultReader?: ToolBinding;
+  processManager?: Omit<ProcessManagerOptions, 'directory'>;
+  previousDataReview?: (runId: RunId) => Promise<boolean>;
+  suppressedGuidanceRoles?: ReadonlySet<'main' | 'worker'>;
+  skillService?: SkillRegistryService;
+  notifyParent?: (delivery: TeamNotifyParentDelivery) => Promise<void>;
+}
+
+export function createToolPlugins(
+  root: string,
+  options: HostToolOptions,
+  startupDependencies: string[] = [],
+  withContext = false,
+): RequiredHostPlugin[] {
+  const {
+    config,
+    trustedConfig,
+    hash,
+    resultReader,
+    processManager,
+    previousDataReview,
+    suppressedGuidanceRoles,
+    skillService,
+    notifyParent,
+  } = options;
+  const effectiveWorkspaceTools = Boolean(config.workspaceTools);
+  const effectiveProcessManager = config.processManager ?? effectiveWorkspaceTools;
+  const effectiveBuiltinAgentTools = config.builtinAgentTools !== false;
+  const guidanceOwner = (plugin: RequiredHostPlugin, dependencies: string[] = []): RequiredHostPlugin =>
+    withContext
+      ? { ...plugin, inject: [...(plugin.inject ?? []), 'saturnContext', ...dependencies] }
+      : plugin;
+  return [
+    { ...createToolsCorePlugin(config, trustedConfig, hash), inject: startupDependencies },
+    ...(effectiveProcessManager
+      ? [
+          guidanceOwner({
+            ...createProcessManagerPlugin(root, processManager ?? {}),
+            inject: [...startupDependencies, 'saturnTools'],
+          }),
+        ]
+      : []),
+    ...(effectiveWorkspaceTools
+      ? [
+          guidanceOwner(createWorkspaceToolsPlugin(root, { withProcessManager: effectiveProcessManager }), [
+            'saturnEnvProbe',
+          ]),
+        ]
+      : []),
+    ...(effectiveBuiltinAgentTools
+      ? [
+          guidanceOwner(
+            createBuiltinAgentToolsPlugin(
+              root,
+              config.counter,
+              resultReader,
+              previousDataReview,
+              suppressedGuidanceRoles,
+              skillService,
+              notifyParent,
+            ),
+          ),
+        ]
+      : []),
+    ...(Object.keys(config.mcpServers ?? {}).length
+      ? [createMcpToolsPlugin(root, config, trustedConfig)]
+      : []),
+  ];
+}

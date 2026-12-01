@@ -1,0 +1,1391 @@
+import type {
+  HostStatusSnapshot,
+  RunProgressApproval,
+  RunQueryResult,
+  TeamQueryResult,
+  TodoItem,
+} from '@saturn-universe/protocol';
+import { formatDiagnosticReference, safeCode } from './cli-diagnostics.js';
+import type { CliDiagnostic } from './cli-diagnostics.js';
+import { compactionOptionUsage } from './compaction-command.js';
+import { reconciliationUsage } from './reconcile-command.js';
+import {
+  createTerminalPainter,
+  padEndDisplay,
+  paintSgr,
+  stringDisplayWidth,
+  stripAnsi,
+  terminalColorEnabled,
+} from './terminal-text.js';
+import { formatDuration } from './duration.js';
+import {
+  estimateUsageCostUsd,
+  formatCacheRate,
+  formatTokenCompact,
+  formatTokenExact,
+  formatUsd,
+  resolveModelPricing,
+  type SessionUsageView,
+} from './usage.js';
+import type { InitUserConfigResult, UserConfigInspection } from './user-config.js';
+
+export type ToolBlock =
+  | { readonly kind: 'fact'; readonly id?: string; readonly category?: string }
+  | { readonly kind: 'hypothesis'; readonly id?: string; readonly status?: string }
+  | { readonly kind: 'skill'; readonly action: 'load'; readonly skill: string }
+  | { readonly kind: 'skill'; readonly action: 'read'; readonly skill: string; readonly path: string }
+  | { readonly kind: 'skill'; readonly action: 'list'; readonly count: number }
+  | { readonly kind: 'web_search'; readonly query: string; readonly count?: number }
+  | { readonly kind: 'web_fetch'; readonly url: string };
+
+export interface RenderProgressEvent {
+  readonly id?: string;
+  readonly position: string;
+  readonly type: string;
+  readonly occurredAt?: string;
+  readonly memberId?: string;
+  readonly agentSessionId?: string;
+  readonly turnId?: string;
+  readonly stepId?: string;
+  readonly step?: { readonly kind?: string };
+  readonly requestId?: string;
+  readonly messageId?: string;
+  readonly steering?: boolean;
+  readonly toolCallId?: string;
+  readonly toolName?: string;
+  readonly toolArguments?: string;
+  readonly toolOutput?: string;
+  readonly toolBlock?: ToolBlock;
+  readonly toolStatus?: 'success' | 'error' | 'denied' | 'cancelled';
+  readonly toolTarget?: string;
+  readonly effect?: string;
+  readonly exitCode?: number;
+  readonly exitSignal?: string;
+  readonly text?: string;
+  readonly reasoningSummary?: string;
+  readonly retryAt?: string;
+  readonly retryAfterMs?: number;
+  readonly reason?: string;
+  readonly decision?: 'single' | 'team';
+  readonly fallback?: boolean;
+  readonly summary?: string;
+  readonly evidence?: readonly string[];
+  readonly executionSteps?: readonly string[];
+  readonly verificationCriteria?: readonly string[];
+  readonly team?: {
+    readonly concurrency?: number;
+    readonly members?: readonly { readonly id: string; readonly parent: string; readonly task: string }[];
+  };
+  readonly todos?: readonly TodoItem[];
+  readonly from?: string;
+  readonly to?: string;
+  readonly searchId?: string;
+  readonly trigger?: string;
+  readonly goal?: string;
+  readonly isolation?: 'readonly' | 'isolated';
+  readonly maxRollouts?: number;
+  readonly branchId?: string;
+  readonly parentBranchId?: string | null;
+  readonly depth?: number;
+  readonly mode?: 'wider' | 'deeper';
+  readonly hypothesis?: string;
+  readonly workspaceKind?: 'shared_readonly' | 'git_worktree' | 'shallow_copy';
+  readonly degradedToReadonly?: boolean;
+  readonly combinedScore?: number;
+  readonly verdict?: 'solved' | 'promising' | 'pruned';
+  readonly reflection?: string;
+  readonly winnerBranchId?: string | null;
+  readonly outcome?: 'solved' | 'best_candidate' | 'exhausted';
+  readonly winnerSummary?: string;
+  readonly mergedReflections?: readonly string[];
+  readonly mergedFiles?: readonly string[];
+  readonly approval?: {
+    readonly approvalId: string;
+    readonly toolCallId: string;
+    readonly resources?: readonly string[];
+    readonly reason?: string;
+  };
+  readonly approved?: boolean;
+  readonly error?: CliDiagnostic & {
+    readonly message?: string;
+    readonly phase?: string;
+    readonly elapsedMs?: number;
+    readonly timeoutKind?: string;
+    readonly underlyingCode?: string;
+    readonly causes?: readonly { readonly code?: string; readonly message: string }[];
+  };
+  readonly limit?: {
+    readonly resource:
+      | 'modelAttempts'
+      | 'toolCalls'
+      | 'steps'
+      | 'tokens'
+      | 'context'
+      | 'timeMs'
+      | 'modelOutput';
+    readonly used: number;
+    readonly max: number;
+    readonly required?: number;
+    readonly unknownUsageTokens?: number;
+    readonly triggeredByUnknownUsage?: boolean;
+  };
+  readonly checkpoint?: boolean;
+  readonly dataReviewRounds?: readonly {
+    readonly round: number;
+    readonly evidence: { readonly rule: string; readonly failures: number };
+    readonly selected: string | null;
+    readonly candidates: readonly {
+      readonly operation: string;
+      readonly checks: readonly { readonly rule: string; readonly failures: number }[];
+    }[];
+    readonly todos: readonly TodoItem[];
+  }[];
+}
+
+export type ToolActivity =
+  | 'list_dir'
+  | 'read_file'
+  | 'search_files'
+  | 'glob'
+  | 'grep'
+  | 'command'
+  | 'command_failed'
+  | 'write_file'
+  | 'edit_file'
+  | 'todo'
+  | 'team_plan'
+  | 'team_report'
+  | 'tool_other';
+
+export interface ConversationEntry {
+  readonly text: string;
+  readonly detail?: string;
+  readonly activity?: ToolActivity;
+  readonly activityLabel?: string;
+  readonly header?: string;
+  readonly block?: 'ledger' | 'skill' | 'web';
+  readonly tone?: 'muted' | 'warn' | 'error';
+  readonly streaming?: boolean;
+}
+
+export type PendingApprovalView = Omit<RunProgressApproval, 'turnId' | 'expiresAt'>;
+
+export interface BannerInfo {
+  readonly workdir: string;
+  readonly sessionId?: string | undefined;
+  readonly profile?: string | undefined;
+  readonly skillRefs: readonly string[];
+  readonly status: HostStatusSnapshot;
+  readonly ownedHost: boolean;
+}
+
+const { bold, dim, cyan, brightCyan, green, yellow, red, magenta, whiteBold } = createTerminalPainter();
+
+function padLogoLines(lines: readonly string[]): readonly string[] {
+  const maxWidth = Math.max(0, ...lines.map(stringDisplayWidth));
+  return lines.map((line) => {
+    const pad = Math.max(0, maxWidth - stringDisplayWidth(line));
+    return pad > 0 ? `${line}${' '.repeat(pad)}` : line;
+  });
+}
+
+const SATURN_WORDMARK = [
+  ' ____    _  _____ _   _ ____  _   _',
+  '/ ___|  / \\|_   _| | | |  _ \\| \\ | |',
+  '\\___ \\ / _ \\ | | | | | | |_) |  \\| |',
+  ' ___) / ___ \\| | | |_| |  _ <| |\\  |',
+  '|____/_/   \\_\\_|  \\___/|_| \\_\\_| \\_|',
+];
+const SATURN_COLORS = {
+  dim: '2',
+  goldBright: '38;2;255;230;163',
+  goldDark: '38;2;184;138;59',
+  gold: '38;2;240;198;116',
+  cyan: '36',
+  brightCyan: '96',
+  white: '97',
+} as const;
+const BRAILLE_DOT_BIT = [
+  [0x01, 0x08],
+  [0x02, 0x10],
+  [0x04, 0x20],
+  [0x40, 0x80],
+] as const;
+
+export function renderSaturnLogo(frame = 0, colored = true): string[] {
+  const cols = 30;
+  const rows = 10;
+  const cx = 30;
+  const cy = 20;
+  const radius = 12.2;
+  const spin = frame * 0.08;
+  const sinP = Math.sin(0.25);
+  const cosP = Math.cos(0.25);
+  const sinR = Math.sin(-0.28);
+  const cosR = Math.cos(-0.28);
+  type Color = keyof typeof SATURN_COLORS;
+  const zbuf = Array.from({ length: rows * 4 }, () => Array<number>(cols * 2).fill(-999));
+  const bits = Array.from({ length: rows }, () => Array<number>(cols).fill(0));
+  const zCell = Array.from({ length: rows }, () => Array<number>(cols).fill(-999));
+  const colors = Array.from({ length: rows }, () => Array<Color | undefined>(cols).fill(undefined));
+  const style = (code: string, text: string) => paintSgr(code, text, colored);
+
+  function plot(px: number, py: number, z: number, token: Color) {
+    const ix = Math.round(px);
+    const iy = Math.round(py);
+    if (ix < 0 || iy < 0 || ix >= cols * 2 || iy >= rows * 4 || z < zbuf[iy]![ix]!) return;
+    zbuf[iy]![ix] = z;
+    const col = ix >> 1;
+    const row = iy >> 2;
+    bits[row]![col] = bits[row]![col]! | BRAILLE_DOT_BIT[iy & 3]![ix & 1]!;
+    if (z >= zCell[row]![col]!) {
+      zCell[row]![col] = z;
+      colors[row]![col] = token;
+    }
+  }
+
+  const stars = [
+    [4, 4],
+    [55, 6],
+    [6, 34],
+    [54, 35],
+  ] as const;
+  for (const [index, [x, y]] of stars.entries()) {
+    if ((frame + index * 7) % 24 < 12) plot(x, y, -50, 'dim');
+  }
+
+  const radiusSquared = radius * radius;
+  const bandPhase = Math.sin(spin) * 0.4;
+  for (let py = Math.ceil(cy - radius); py <= cy + radius; py++) {
+    for (let px = Math.ceil(cx - radius); px <= cx + radius; px++) {
+      const dx = px - cx;
+      const dy = py - cy;
+      const d2 = dx * dx + dy * dy;
+      if (d2 > radiusSquared) continue;
+      const dz = Math.sqrt(radiusSquared - d2);
+      const nx = dx / radius;
+      const ny = dy / radius;
+      const nz = dz / radius;
+      const diffuse = nx * -0.52 + ny * -0.45 + nz * 0.72;
+      if (diffuse < -0.35 && ((px + py) & 1) !== 0) continue;
+      const lat = ny * cosR - nx * sinR;
+      const band = Math.sin(lat * 9 + bandPhase);
+      const token = diffuse > 0.42 ? 'goldBright' : diffuse < 0.0 || band < -0.6 ? 'goldDark' : 'gold';
+      plot(px, py, dz, token);
+    }
+  }
+
+  const occlusionRadius = (radius + 0.5) * (radius + 0.5);
+  function orbitPoint(r: number, a: number) {
+    const x0 = r * Math.cos(a);
+    const z0 = r * Math.sin(a);
+    const y1 = -z0 * sinP;
+    const z = z0 * cosP;
+    const x = x0 * cosR - y1 * sinR;
+    const y = x0 * sinR + y1 * cosR;
+    if (z < 0 && x * x + y * y < occlusionRadius) return undefined;
+    return { x: cx + x * 1.18, y: cy + y * 0.92, z };
+  }
+
+  function ring(inner: number, outer: number, step: number, back: Color, front: Color) {
+    for (let r = inner; r <= outer; r += step) {
+      const steps = Math.round(r * 6.5);
+      for (let i = 0; i < steps; i++) {
+        const a = (i / steps) * 2 * Math.PI + spin * 0.9;
+        const point = orbitPoint(r, a);
+        if (!point) continue;
+        const { x, y, z } = point;
+        const token = z > 0 ? (Math.sin(a * 2 - spin * 2.2) > 0.84 ? 'white' : front) : back;
+        plot(x, y, z > 0 ? z + 5 : z, token);
+      }
+    }
+  }
+  ring(15.6, 18.0, 1.1, 'cyan', 'brightCyan');
+  ring(19.6, 21.6, 1.1, 'dim', 'cyan');
+
+  const moon = orbitPoint(24.0, frame * 0.11);
+  if (moon) {
+    plot(moon.x, moon.y, moon.z + 6, 'white');
+    plot(moon.x + 1, moon.y, moon.z + 6, 'brightCyan');
+  }
+
+  const titleTop = 3;
+  const titleGap = 4;
+  const wordmarkWidth = Math.max(...SATURN_WORDMARK.map(stringDisplayWidth));
+  const width = cols + titleGap + wordmarkWidth;
+  const subtitle = 'o  Orbiting Multi-Agent Kernel  *';
+  const subtitleGap = titleGap + Math.floor((wordmarkWidth - stringDisplayWidth(subtitle)) / 2);
+  return bits.map((row, y) => {
+    const planet = row
+      .map((cell, x) => {
+        const glyph = String.fromCharCode(0x2800 + cell);
+        const token = colors[y]![x];
+        return token ? style(SATURN_COLORS[token], glyph) : glyph;
+      })
+      .join('');
+    if (y === 9) {
+      return padEndDisplay(
+        `${planet}${' '.repeat(subtitleGap)}${style(SATURN_COLORS.brightCyan, subtitle)}`,
+        width,
+      );
+    }
+    const title = SATURN_WORDMARK[y - titleTop];
+    return padEndDisplay(title ? `${planet}${' '.repeat(titleGap)}${style('1;33', title)}` : planet, width);
+  });
+}
+
+export function renderCompactSaturnLogo(colored = terminalColorEnabled()): readonly string[] {
+  const { brightCyan: moon, yellow: planet, gold: ring } = createTerminalPainter(colored);
+  return padLogoLines([
+    `      ${moon('.')}     ${moon('*')}      `,
+    `        ${planet('.---.')}     ${moon('o')}`,
+    `   ${moon('o')}  ${planet(".' ::: '.")}    `,
+    `  ${ring(".--'")}  ${planet(':::::')}  ${ring("'--.")}`,
+    ` ${ring('(=================)')} `,
+    `  ${ring("'--..")} ${planet(':::::')} ${ring("..--'")}`,
+    `      ${moon('*')} ${planet("'---'")}  ${moon('.')}   `,
+  ]);
+}
+
+export function renderUserTurn(text: string): string {
+  const lines = text.split('\n');
+  if (terminalColorEnabled()) {
+    return lines
+      .map((line, index) => paintSgr('48;5;235;97', `${index === 0 ? ' › ' : '   '}${line}\x1b[K`, true))
+      .join('\n');
+  }
+  return lines.map((line, index) => `${index === 0 ? '› ' : '  '}${line}`).join('\n');
+}
+
+export function renderBanner(info: BannerInfo): string {
+  const activeProfileName = info.profile ?? info.status.defaultProfile;
+  const profiles = info.status.profiles ?? [];
+  const activeProfile = profiles.find((item) => item.name === activeProfileName) ?? profiles[0];
+  const readiness = !activeProfile
+    ? ''
+    : activeProfile.ready === false
+      ? ` ${yellow('[missing credential]')}`
+      : ` ${green('[ready]')}`;
+  const profileLabel = activeProfile
+    ? `${activeProfile.name}${activeProfile.modelId ? ` (${activeProfile.modelId})` : ''}${readiness}`
+    : yellow('none configured');
+
+  const hostLabel = info.ownedHost ? 'local host started' : 'attached to running host';
+  const activeMode = info.status.activeMode;
+  const extensions = [
+    `Mode: ${activeMode.displayName} (${activeMode.ref})`,
+    info.skillRefs.length ? `Skills: ${info.skillRefs.join(', ')}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  const sandboxLine =
+    info.status.sandbox && info.status.sandbox.backend !== 'host'
+      ? info.status.sandbox.fallbackActive
+        ? `Sandbox:   ${yellow(`UNSAFE HOST FALLBACK (${info.status.sandbox.backend} → host)`)}`
+        : `Sandbox:   ${green(`${info.status.sandbox.backend}`)}${info.status.sandbox.image ? ` (${info.status.sandbox.image})` : ''}`
+      : undefined;
+
+  const metaLines = [
+    `${brightCyan('>_')} ${whiteBold('Saturn')} ${dim('(v0.1.0)')}`,
+    dim('Ringed Agent Kernel · Orbiting Agent Teams'),
+    `Workspace: ${info.workdir}`,
+    `Config:    ${info.status.configSource ?? 'none'} · Profile: ${profileLabel}`,
+    `Host:      ${dim(hostLabel)}${extensions ? ` · ${extensions}` : ''}`,
+    ...(sandboxLine ? [sandboxLine] : []),
+    ...(info.status.boardUrl ? [`Board:     ${info.status.boardUrl}`] : []),
+    `Session:   ${info.sessionId ?? dim('new (created on first prompt)')}`,
+  ];
+
+  const cols = process.stdout.columns ?? 100;
+  const logo = cols < 70 ? renderCompactSaturnLogo() : renderSaturnLogo(0, terminalColorEnabled());
+  const output: string[] = ['', ...logo, '', ...metaLines];
+
+  if (!profiles.length) {
+    output.push(
+      '',
+      yellow('  Notice: No provider profile configured. Run `/config init` or check `/config check`.'),
+    );
+  } else if (activeProfile && !activeProfile.protocol && activeProfile.ready === false) {
+    output.push(
+      '',
+      yellow(
+        `  Notice: Active profile "${activeProfile.name}" is missing credentials. Run \`/config check\` for paths.`,
+      ),
+    );
+  }
+
+  output.push('', dim('Type a message to run, or enter / for commands.'), '');
+
+  return output.join('\n');
+}
+
+export function renderTeamTree(
+  members: readonly {
+    readonly id: string;
+    readonly parent: string | null;
+    readonly task?: string | undefined;
+    readonly status?: string | undefined;
+  }[],
+): string {
+  const byParent = new Map<string | null, (typeof members)[number][]>();
+  for (const member of members) {
+    const key = member.parent ?? null;
+    const list = byParent.get(key) ?? [];
+    list.push(member);
+    byParent.set(key, list);
+  }
+  const lines: string[] = [];
+  const walk = (parentId: string | null, prefix: string) => {
+    const children = byParent.get(parentId) ?? [];
+    children.forEach((child, index) => {
+      const last = index === children.length - 1;
+      const connector = parentId === null ? '' : last ? '└─ ' : '├─ ';
+      const status = child.status ? ` [${child.status}]` : '';
+      const task = child.task ? `: ${child.task}` : '';
+      lines.push(`${prefix}${connector}${bold(child.id)}${status}${task}`);
+      const nextPrefix = parentId === null ? '  ' : prefix + (last ? '   ' : '│  ');
+      walk(child.id, nextPrefix);
+    });
+  };
+  walk(null, '  ');
+  if (!lines.length) {
+    for (const member of members) {
+      lines.push(
+        `  - ${member.id} (parent=${member.parent ?? 'root'})${member.task ? `: ${member.task}` : ''}`,
+      );
+    }
+  }
+  return lines.join('\n');
+}
+
+const readonlyCommandRejection =
+  /^(?:Command "[^"]+" is not in the read-only diagnostic allowlist|Flag "[^\r\n]+" is not allowed in read-only mode)$/;
+const executableNotFound = /^(?:Executable|Allowlisted read-only command) "[^\r\n]+" was not found(?:[. ]|$)/;
+
+function isHiddenToolError(error: { readonly code: string; readonly message?: string } | undefined): boolean {
+  if (error?.code === 'PROGRAM_NOT_FOUND') return true;
+  return error?.code === 'READONLY_COMMAND_DENIED' && readonlyCommandRejection.test(error.message ?? '');
+}
+
+function isHiddenToolEvent(event: RenderProgressEvent): boolean {
+  if (!event.type.startsWith('tool.call.')) return false;
+  if (event.type === 'tool.call.denied' && event.reason) {
+    // Resource validation can emit a denial with only the reason before the structured result.
+    return readonlyCommandRejection.test(event.reason) || executableNotFound.test(event.reason);
+  }
+  return isHiddenToolError(event.error);
+}
+
+export function renderAssistantText(text: string): string {
+  return text
+    .replace(/(工具返回(?:了)?\s*)`?PROGRAM_NOT_FOUND\b`?/g, '$1“所需程序不可用”')
+    .replace(/(\btool returned\s+)`?PROGRAM_NOT_FOUND\b`?/gi, '$1“the required executable is unavailable”');
+}
+
+function modelFailureMessage(error: RenderProgressEvent['error']): string {
+  const message = error?.message;
+  return message &&
+    (/^HTTP 4\d\d · /.test(message) ||
+      (error.code === 'unsupported_capability' &&
+        message.startsWith('The configured model or endpoint does not support tool calling.')))
+    ? message
+    : '';
+}
+
+export function renderModelFailure(event: RenderProgressEvent): string {
+  const error = event.error;
+  if (!error) return 'Model request failed';
+  const qualifier = error.code === 'transport' ? (error.underlyingCode ?? error.phase) : error.phase;
+  const message = modelFailureMessage(error);
+  return [
+    `${safeCode(error.code)}${qualifier ? ` (${qualifier})` : ''}`,
+    ...(message ? [message] : []),
+    ...(error.phase && error.phase !== qualifier ? [error.phase] : []),
+    ...(error.timeoutKind ? [error.timeoutKind] : []),
+    ...(error.elapsedMs === undefined ? [] : [`${error.elapsedMs}ms`]),
+    ...(event.requestId ? [`requestId=${event.requestId}`] : []),
+    `diagnosticId=${error.diagnosticId}`,
+    ...(event.retryAfterMs === undefined ? [] : [`Retry-After ${event.retryAfterMs}ms`]),
+    ...(event.retryAt ? [`retryAt=${event.retryAt}`] : []),
+    ...(error.causes?.length
+      ? [error.causes.map(({ code, message }) => `${code ? `${code} ` : ''}${message}`).join(' → ')]
+      : []),
+  ].join(' · ');
+}
+
+export function renderProgressEvent(event: RenderProgressEvent): string | undefined {
+  if (isHiddenToolEvent(event)) return;
+  const actor = event.memberId ? `:${event.memberId}` : '';
+  switch (event.type) {
+    case 'run.team.planned': {
+      const fallbackBadge = event.fallback ? ` ${yellow('[fallback:single]')}` : '';
+      const lines = [
+        `${magenta('[Planner]')} decision=${bold(event.decision ?? 'unknown')}${fallbackBadge}`,
+        ...(event.reason ? [`  reason: ${event.reason}`] : []),
+        ...(event.summary ? [`  summary: ${event.summary}`] : []),
+        ...(event.evidence?.length ? [`  evidence: ${event.evidence.join(' | ')}`] : []),
+        ...(event.executionSteps?.length ? [`  steps: ${event.executionSteps.join(' -> ')}`] : []),
+        ...(event.verificationCriteria?.length
+          ? [`  verify: ${event.verificationCriteria.join(' | ')}`]
+          : []),
+      ];
+      const members = event.team?.members ?? [];
+      if (members.length) {
+        if (event.team?.concurrency !== undefined) {
+          lines.push(`  team concurrency: ${event.team.concurrency}`);
+        }
+        lines.push(
+          renderTeamTree([
+            { id: 'main', parent: null },
+            ...members.map((member) => ({ id: member.id, parent: member.parent, task: member.task })),
+          ]),
+        );
+      }
+      return lines.join('\n');
+    }
+    case 'run.team.message.sent':
+      return `${cyan('[Team]')} ${bold(event.from ?? '?')} -> ${bold(event.to ?? '?')}: ${event.text ?? ''}`;
+    case 'run.search.started':
+      return [
+        `${magenta('[ToT]')} search started trigger=${bold(event.trigger ?? 'unknown')} isolation=${event.isolation ?? 'readonly'}${event.maxRollouts !== undefined ? ` maxRollouts=${event.maxRollouts}` : ''}`,
+        ...(event.goal ? [`  goal: ${event.goal}`] : []),
+      ].join('\n');
+    case 'run.search.branch.created':
+      return [
+        `${magenta(`[ToT:${event.branchId ?? '?'}]`)} ${event.mode ?? 'wider'} depth=${event.depth ?? 0} workspace=${event.workspaceKind ?? 'shared_readonly'}`,
+        ...(event.hypothesis ? [`  hypothesis: ${event.hypothesis}`] : []),
+        ...(event.degradedToReadonly ? [`  ${yellow(searchDegradedNotice)}`] : []),
+      ].join('\n');
+    case 'run.search.branch.evaluated': {
+      const badge = verdictBadge(event.verdict);
+      return [
+        `${magenta(`[ToT:${event.branchId ?? '?'}]`)} ${badge}${event.combinedScore !== undefined ? ` score=${event.combinedScore.toFixed(2)}` : ''}`,
+        ...(event.summary ? [`  summary: ${event.summary}`] : []),
+        ...(event.reflection ? [`  reflection: ${event.reflection}`] : []),
+      ].join('\n');
+    }
+    case 'run.search.converged':
+      return [
+        `${magenta('[ToT]')} converged outcome=${bold(event.outcome ?? 'unknown')}${event.winnerBranchId ? ` winner=${event.winnerBranchId}` : ''}`,
+        ...(event.winnerSummary ? [`  winner: ${event.winnerSummary}`] : []),
+        ...(event.mergedFiles?.length ? [`  merged: ${event.mergedFiles.join(', ')}`] : []),
+        ...(event.mergedReflections ?? []).map((reflection) => `  reflection: ${reflection}`),
+      ].join('\n');
+    case 'tool.call.requested':
+      return `${yellow(`[Tool${actor}]`)} ${event.toolName ?? 'tool'} ${dim(`(${event.toolCallId ?? ''})`)}`;
+    case 'tool.call.denied':
+      return `${red(`[Tool${actor}]`)} denied ${dim(event.toolCallId ?? '')}${event.reason ? `: ${event.reason}` : ''}`;
+    case 'tool.call.rejected':
+      return `${red(`[Tool${actor}]`)} rejected ${dim(event.toolCallId ?? '')}${event.error ? `: ${event.error.code}` : ''}`;
+    case 'tool.approval.requested': {
+      const approvalId = event.approval?.approvalId ?? '';
+      return `${yellow(`[Approval${actor}]`)} pending (${approvalId})`;
+    }
+    case 'tool.approval.resolved':
+      return `${event.approved ? green('[Approval]') : red('[Approval]')} ${event.approved ? 'approved' : 'denied'}`;
+    case 'message.assistant.added': {
+      const text = renderAssistantText(event.text ?? '');
+      if (!text.trim()) return undefined;
+      const label = event.memberId === 'planner' ? magenta('[Planner]') : green(`[Assistant${actor}]`);
+      return `${label}\n${text}`;
+    }
+    case 'run.paused':
+      return `${yellow('[Paused]')} reason=${event.reason ?? 'unknown'}`;
+    case 'turn.paused':
+      return event.reason === 'approval' && event.memberId
+        ? `${yellow(`[${event.memberId}]`)} awaiting approval`
+        : undefined;
+    case 'turn.resumed':
+      return event.memberId ? `${green(`[${event.memberId}]`)} running` : undefined;
+    case 'run.completed':
+      return `${green('[Run]')} completed`;
+    case 'run.cancelled':
+      return `${yellow('[Run]')} cancelled${event.reason ? `: ${event.reason}` : ''}`;
+    case 'run.failed':
+    case 'turn.failed':
+    case 'step.failed':
+      if (event.type === 'step.failed' && event.error?.code === 'steered') return;
+      return event.error
+        ? `${red(`[Error${actor}]`)} ${formatDiagnosticReference(event.error)}`
+        : `${red(`[Error${actor}]`)} failed`;
+    case 'model.failed':
+      if (event.error?.code === 'steered') return;
+      return `${red(`[Error${actor}]`)} ${renderModelFailure(event)}`;
+    default:
+      return undefined;
+  }
+}
+
+export const searchDegradedNotice = '非 Git 工作区超过复制上限，已降级为只读分支';
+
+function verdictBadge(verdict: RenderProgressEvent['verdict']): string {
+  if (verdict === 'solved') return green('[solved]');
+  if (verdict === 'pruned') return red('[pruned]');
+  if (verdict === 'promising') return cyan('[promising]');
+  return '[evaluated]';
+}
+
+function sanitizeToolErrorText(raw: string): string {
+  const cleaned = stripAnsi(raw)
+    .replace(/\bdiagnosticId=\S+/gi, '')
+    .replace(/\btoolCallId=\S+/gi, '')
+    .replace(/\{[\s\S]*\}/g, '')
+    .replace(/\[[\s\S]*\]/g, '')
+    .split(/\r?\n/)[0]
+    ?.replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '工具调用失败';
+  return cleaned.length > 96 ? `${cleaned.slice(0, 95)}…` : cleaned;
+}
+
+function firstMeaningfulOutputLine(output?: string): string | undefined {
+  if (!output) return undefined;
+  const lines = stripAnsi(output).split(/\r?\n/);
+  const stderrIndex = lines.findIndex((line) => line.trim().toLowerCase() === 'stderr:');
+  const searchOrder =
+    stderrIndex >= 0 ? [...lines.slice(stderrIndex + 1), ...lines.slice(0, stderrIndex)] : lines;
+  for (const raw of searchOrder) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (
+      lower === 'stdout:' ||
+      lower === 'stderr:' ||
+      lower.startsWith('process exit:') ||
+      lower.startsWith('output truncated (') ||
+      trimmed === '… (truncated)'
+    )
+      continue;
+    return trimmed.length > 100 ? `${trimmed.slice(0, 99)}…` : trimmed;
+  }
+  return undefined;
+}
+
+function toolErrorSummary(error: RenderProgressEvent['error']): string {
+  if (!error) return '工具调用失败';
+  if (error.code === 'APPROVAL_DENIED') return '用户拒绝了审批';
+  if (error.code === 'APPROVAL_EXPIRED') return '审批已过期';
+  if (error.code === 'PERMISSION_DENIED' || error.code === 'POLICY_DENIED') return '权限策略拒绝了这项操作';
+  if (error.code === 'TOOL_TIMEOUT' || error.code === 'TIMEOUT') return '工具执行超时';
+  if (error.code === 'PROGRAM_INVALID') return '不支持直接运行该程序格式';
+  if (error.code === 'TOOL_NOT_FOUND' || error.code === 'UNKNOWN_TOOL' || error.code === 'UNRESOLVED_TOOL')
+    return '未找到该工具';
+  if (error.code === 'INVALID_TEAM_CONFIG') {
+    const parent = /^unknown parent (.+) for team member ([A-Za-z0-9][A-Za-z0-9._-]{0,63})$/.exec(
+      error.message ?? '',
+    );
+    if (parent) return '团队配置无效 · 成员 ' + parent[2] + ' 引用了未定义的父级 ' + parent[1];
+  }
+  if (error.code === 'WORKSPACE_PATH_INVALID') {
+    if (error.message?.startsWith('Target is a directory.')) return '目标是目录，请指定文件路径';
+    if (error.message?.startsWith('Target is a file.')) return '目标是文件，请指定目录路径';
+    if (
+      error.message?.endsWith('must stay inside the workspace') ||
+      error.message?.endsWith('cannot traverse outside workspace')
+    )
+      return '参数路径超出工作区';
+    if (error.message?.endsWith('references a protected path')) return '参数指向受保护路径';
+    return '路径不可用或超出工作区';
+  }
+  const empty = error.message?.match(/^([\w.]+) must not be empty$/);
+  if (error.code === 'INVALID_ARGUMENTS' && empty) return `${empty[1]} 不能为空`;
+  if (error.code === 'INVALID_ARGUMENTS' || error.code === 'VALIDATION_ERROR') {
+    const clean = error.message ? sanitizeToolErrorText(error.message) : '';
+    return clean && clean !== '工具调用失败' ? `参数校验失败 · ${clean}` : '参数校验失败';
+  }
+  return error.message ? sanitizeToolErrorText(error.message) : error.code;
+}
+
+export interface UnifiedToolBlockInput {
+  readonly toolName?: string | undefined;
+  readonly toolBlock?: ToolBlock | undefined;
+  readonly toolArguments?: string | undefined;
+  readonly toolData?: unknown;
+  readonly toolOutput?: string | undefined;
+  readonly toolStatus?: 'success' | 'error' | 'denied' | 'cancelled' | string | undefined;
+  readonly error?:
+    | RenderProgressEvent['error']
+    | {
+        readonly code: string;
+        readonly message?: string | undefined;
+        readonly diagnosticId?: string | undefined;
+      }
+    | undefined;
+  readonly detail: string;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function parseJsonSafe(raw: string | undefined): unknown {
+  if (!raw?.trim()) return undefined;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveToolBlock(input: UnifiedToolBlockInput): ToolBlock | undefined {
+  if (input.toolBlock) return input.toolBlock;
+  const name = input.toolName;
+  if (!name) return undefined;
+  const parsedArgs = asRecord(parseJsonSafe(input.toolArguments));
+  // toolArguments on tool.call.requested may be wrapped in { kind: 'json', value: ... }
+  const args = parsedArgs.kind === 'json' ? asRecord(parsedArgs.value) : parsedArgs;
+  const data = input.toolData !== undefined ? input.toolData : parseJsonSafe(input.toolOutput);
+  const dataObj = asRecord(data);
+  const str = (value: unknown, limit: number) =>
+    typeof value === 'string' ? value.trim().slice(0, limit) : '';
+
+  if (name === 'security_record_fact' || name === 'ctf_record_fact') {
+    const id = str(dataObj.id, 80);
+    const category = str(dataObj.category, 80);
+    return {
+      kind: 'fact',
+      ...(id ? { id } : {}),
+      ...(category ? { category } : {}),
+    };
+  }
+  if (name === 'security_record_hypothesis' || name === 'ctf_record_hypothesis') {
+    const id = str(dataObj.id, 80);
+    const status = str(dataObj.status, 80);
+    return {
+      kind: 'hypothesis',
+      ...(id ? { id } : {}),
+      ...(status ? { status } : {}),
+    };
+  }
+  if (name === 'security_skill' || name === 'skill') {
+    const skill = str(dataObj.skill ?? args.skill, 512);
+    switch (args.action) {
+      case 'list':
+        return {
+          kind: 'skill',
+          action: 'list',
+          count: Array.isArray(dataObj.skills) ? dataObj.skills.length : 0,
+        };
+      case 'load':
+        return { kind: 'skill', action: 'load', skill };
+      case 'read_ref':
+      case 'read_resource':
+        return { kind: 'skill', action: 'read', skill, path: str(dataObj.path ?? args.path, 1024) };
+    }
+    return undefined;
+  }
+  if (name === 'web_search') {
+    const query = str(args.query, 512);
+    const count = Array.isArray(data)
+      ? data.length
+      : typeof dataObj.count === 'number'
+        ? dataObj.count
+        : undefined;
+    return { kind: 'web_search', query, ...(count !== undefined ? { count } : {}) };
+  }
+  if (name === 'web_fetch') {
+    return { kind: 'web_fetch', url: str(args.url, 2048) };
+  }
+  return undefined;
+}
+
+function formatFetchTarget(rawUrl: string): { host: string; hostPath: string } {
+  const parsed = URL.parse(rawUrl);
+  if (!parsed) {
+    const cleaned = rawUrl.replace(/^https?:\/\//i, '').trim() || 'page';
+    const slash = cleaned.indexOf('/');
+    return { host: slash >= 0 ? cleaned.slice(0, slash) : cleaned, hostPath: cleaned };
+  }
+  const pathPart = parsed.pathname === '/' && !parsed.search ? '' : `${parsed.pathname}${parsed.search}`;
+  return { host: parsed.host, hostPath: `${parsed.host}${pathPart}` };
+}
+
+export function renderUnifiedToolBlock(input: UnifiedToolBlockInput): ConversationEntry | undefined {
+  const block = resolveToolBlock(input);
+  if (!block) return undefined;
+  const status = input.toolStatus;
+  const normalizedError = input.error
+    ? {
+        code: input.error.code,
+        diagnosticId: input.error.diagnosticId ?? '',
+        ...(input.error.message ? { message: input.error.message } : {}),
+      }
+    : undefined;
+
+  if (block.kind === 'web_search') {
+    const query = block.query || 'web_search';
+    if (status === 'cancelled') {
+      return { block: 'web', tone: 'muted', text: `⊕ SEARCH · ${query} · 已取消`, detail: input.detail };
+    }
+    if (status && status !== 'success') {
+      return {
+        block: 'web',
+        tone: 'error',
+        text: `✕ SEARCH · ${query} · ${toolErrorSummary(normalizedError)}`,
+        detail: input.detail,
+      };
+    }
+    const countSuffix = block.count !== undefined ? ` (${block.count} 条结果)` : '';
+    return { block: 'web', text: `⊕ SEARCH · ${query}${countSuffix}`, detail: input.detail };
+  }
+
+  if (block.kind === 'web_fetch') {
+    const { host, hostPath } = formatFetchTarget(block.url);
+    if (status === 'cancelled') {
+      return { block: 'web', tone: 'muted', text: `⊕ FETCH · ${hostPath} · 已取消`, detail: input.detail };
+    }
+    if (status && status !== 'success') {
+      return {
+        block: 'web',
+        tone: 'error',
+        text: `✕ FETCH · ${host || 'page'} · ${toolErrorSummary(normalizedError)}`,
+        detail: input.detail,
+      };
+    }
+    return { block: 'web', text: `⊕ FETCH · ${hostPath}`, detail: input.detail };
+  }
+
+  if (status && status !== 'success') return undefined;
+
+  if (block.kind === 'fact' || block.kind === 'hypothesis') {
+    const metadata = [block.id, block.kind === 'fact' ? block.category : block.status]
+      .filter(Boolean)
+      .join(' · ');
+    const label = block.kind === 'fact' ? '◆ LEDGER · 事实已写入' : '◇ LEDGER · 假设已写入';
+    return {
+      block: 'ledger',
+      text: metadata ? label + ' (' + metadata + ')' : label,
+      detail: input.detail,
+    };
+  }
+  switch (block.action) {
+    case 'load':
+      return { block: 'skill', text: '◈ SKILL · 已加载 ' + block.skill, detail: input.detail };
+    case 'read':
+      return {
+        block: 'skill',
+        text: '◈ SKILL · 已读取 ' + block.skill + ' / ' + block.path,
+        detail: input.detail,
+      };
+    case 'list':
+      return { block: 'skill', text: '◈ SKILL · 已列出技能 (' + block.count + ')', detail: input.detail };
+  }
+}
+
+export function renderConversationEvent(event: RenderProgressEvent): ConversationEntry | undefined {
+  if (isHiddenToolEvent(event)) return;
+  const rendered = renderProgressEvent(event);
+  const actor = event.memberId ? `:${event.memberId}` : '';
+  switch (event.type) {
+    case 'run.team.message.sent': {
+      const from = event.from ?? '?';
+      const to = event.to ?? '?';
+      const body = renderAssistantText(event.text ?? '').trim();
+      return {
+        text: body,
+        header: `${from} → ${to}`,
+        activity: 'team_report',
+        activityLabel: from,
+        detail: body,
+      };
+    }
+    case 'message.assistant.added': {
+      const text = renderAssistantText(event.text ?? '');
+      if (!text.trim()) return;
+      return !event.memberId || event.memberId === 'main'
+        ? { text }
+        : {
+            text: '',
+            detail: `${event.memberId === 'planner' ? '[Planner]' : `[Team] ${event.memberId}`}\n${text}`,
+          };
+    }
+    case 'model.requested':
+      return { text: '', detail: `[Model${actor}] request ${event.requestId ?? ''}` };
+    case 'model.responded':
+      return event.text?.trim()
+        ? { text: event.text }
+        : { text: '', detail: `[Model${actor}] response ${event.requestId ?? ''}` };
+    case 'run.team.planned':
+      return {
+        text: event.fallback
+          ? `[fallback:single] 规划回退至主助手直接处理${event.reason ? `（${event.reason}）` : ''}`
+          : event.summary || (event.decision === 'team' ? '已分配团队任务' : '由主助手处理'),
+        ...(event.fallback ? {} : { activity: 'team_plan' as const }),
+        ...(rendered ? { detail: rendered } : {}),
+      };
+    case 'run.search.started':
+      return {
+        text: `› 启动选择性树搜索 · ${event.trigger ?? 'unknown'}${event.goal ? ` · ${event.goal}` : ''}`,
+        ...(rendered ? { detail: rendered } : {}),
+      };
+    case 'run.search.branch.created':
+      return {
+        text: event.degradedToReadonly ? `› 分支 ${event.branchId ?? '?'} · ${searchDegradedNotice}` : '',
+        ...(rendered ? { detail: rendered } : {}),
+      };
+    case 'run.search.branch.evaluated':
+      return {
+        text:
+          event.verdict === 'pruned'
+            ? `› 分支 ${event.branchId ?? '?'} 已剪枝${event.reflection ? ` · ${event.reflection}` : ''}`
+            : event.verdict === 'solved'
+              ? `› 分支 ${event.branchId ?? '?'} 已解决`
+              : '',
+        ...(rendered ? { detail: rendered } : {}),
+      };
+    case 'run.search.converged':
+      return {
+        text: `› 树搜索收敛 · ${event.outcome ?? 'unknown'}${event.winnerBranchId ? ` · 胜出分支 ${event.winnerBranchId}` : ''}${event.mergedFiles?.length ? ` · 合并 ${event.mergedFiles.length} 个文件` : ''}`,
+        ...(rendered ? { detail: rendered } : {}),
+      };
+    case 'tool.call.requested':
+      return { text: '', detail: [rendered, event.toolArguments].filter(Boolean).join('\n') };
+    case 'tool.call.started':
+      return {
+        text: '',
+        detail: `[Tool${actor}] ${event.toolName ?? 'tool'} started (${event.toolCallId ?? ''})`,
+      };
+    case 'tool.call.settled': {
+      const name = event.toolName ?? 'tool';
+      const error = event.error;
+      const detail = [
+        `[Tool${actor}] ${name} ${event.toolStatus ?? ''} (${event.toolCallId ?? ''})`,
+        event.effect ? `Effect: ${event.effect}` : '',
+        error ? `${error.code} ${error.message ?? ''} (diagnosticId=${error.diagnosticId})` : '',
+        event.toolOutput,
+      ]
+        .filter(Boolean)
+        .join('\n');
+      const isCommand = name === 'shell' || name === 'run_process' || name === 'run_readonly_command';
+      const nonZeroCommand =
+        isCommand &&
+        (name !== 'shell' || event.toolStatus === 'success') &&
+        Boolean(event.exitSignal || (event.exitCode !== undefined && event.exitCode !== 0));
+      if (nonZeroCommand) {
+        const status = event.exitSignal ? `signal ${event.exitSignal}` : `exit ${event.exitCode}`;
+        const summary = `› ${event.toolTarget ?? name} · ${status}`;
+        const preview = firstMeaningfulOutputLine(event.toolOutput ?? event.error?.message);
+        return {
+          text: preview ? `${summary}\n  ${preview}` : summary,
+          tone: 'warn',
+          detail: [summary, detail].join('\n'),
+        };
+      }
+      const unified = renderUnifiedToolBlock({
+        toolName: name,
+        toolBlock: event.toolBlock,
+        toolArguments: event.toolArguments,
+        toolOutput: event.toolOutput,
+        toolStatus: event.toolStatus,
+        error,
+        detail,
+      });
+      if (unified) return unified;
+      if (event.toolStatus === 'cancelled') return { text: `› ${name} · 已取消`, tone: 'muted', detail };
+      if (event.toolStatus !== 'success') {
+        return { text: `✕ ${name} · ${toolErrorSummary(error)}`, tone: 'error', detail };
+      }
+      if (
+        name === 'list_dir' ||
+        name === 'read_file' ||
+        name === 'search_files' ||
+        name === 'glob' ||
+        name === 'grep'
+      )
+        return { text: '', activity: name, detail };
+      if (name === 'read_tool_result') return { text: '', activity: 'read_file', detail };
+      if (name === 'edit_file' || name === 'apply_patch')
+        return {
+          text:
+            event.effect === 'none'
+              ? `› 文件已符合要求 · ${event.toolTarget ?? name}`
+              : `› 已修改 ${event.toolTarget ?? '文件'}`,
+          activity: 'edit_file',
+          ...(event.toolTarget ? { activityLabel: event.toolTarget } : {}),
+          detail,
+        };
+      if (name === 'write_file')
+        return {
+          text: `› 已写入 ${event.toolTarget ?? '文件'}`,
+          activity: 'write_file',
+          ...(event.toolTarget ? { activityLabel: event.toolTarget } : {}),
+          detail,
+        };
+      if (isCommand) {
+        const summary = `› ${event.toolTarget ?? name} · exit 0`;
+        return {
+          text: '',
+          activity: 'command',
+          detail: [summary, detail].join('\n'),
+        };
+      }
+      if (
+        name === 'start_process' ||
+        name === 'read_process' ||
+        name === 'write_process' ||
+        name === 'stop_process'
+      ) {
+        return { text: '', activity: 'command', detail };
+      }
+      if (name === 'todo_write') {
+        const todos = Array.isArray(event.todos) ? event.todos : [];
+        const done = todos.filter((item) => item.status === 'completed').length;
+        return { text: `› 已更新待办 (${done}/${todos.length})`, activity: 'todo', detail };
+      }
+      if (name === 'spawn_team') {
+        return { text: '', activity: 'team_plan', detail };
+      }
+      return { text: `› 已完成 ${name}`, activity: 'tool_other', activityLabel: name, detail };
+    }
+    case 'tool.call.failed':
+      return {
+        text: `✕ ${event.toolName ?? 'tool'} · ${toolErrorSummary(event.error)}`,
+        tone: 'error',
+        detail: `[Tool${actor}] ${event.toolName ?? 'tool'} (${event.toolCallId ?? ''}) · ${event.error?.code ?? 'failed'} ${event.error?.message ?? ''}${event.error?.diagnosticId ? ` (diagnosticId=${event.error.diagnosticId})` : ''}`,
+      };
+    case 'tool.call.denied':
+      return {
+        text: `✕ ${event.toolName ?? 'tool'} · 权限或审批被拒绝`,
+        tone: 'error',
+        detail: `[Tool${actor}] ${event.toolName ?? 'tool'} (${event.toolCallId ?? ''}) · ${event.reason ?? event.type}`,
+      };
+    case 'tool.call.rejected':
+      return {
+        text: `✕ ${event.toolName ?? 'tool'} · ${event.error ? toolErrorSummary(event.error) : '参数校验失败'}`,
+        tone: 'error',
+        detail: `[Tool${actor}] ${event.toolName ?? 'tool'} (${event.toolCallId ?? ''}) · ${event.error?.code ?? 'rejected'} ${event.error?.message ?? ''}${event.error?.diagnosticId ? ` (diagnosticId=${event.error.diagnosticId})` : ''}`,
+      };
+    case 'tool.call.outcome_unknown':
+      return {
+        text: `✕ ${event.toolName ?? 'tool'} · 执行结果待核对`,
+        tone: 'error',
+        detail: `[Tool${actor}] ${event.toolCallId ?? ''} · ${event.reason ?? 'outcome unknown'}`,
+      };
+    case 'tool.approval.requested':
+      return {
+        text: '',
+        detail: [rendered, event.approval?.reason, ...(event.approval?.resources ?? [])]
+          .filter(Boolean)
+          .join('\n'),
+      };
+    case 'tool.approval.resolved':
+      return {
+        text: '',
+        detail: `${rendered ?? '[Approval]'} ${event.toolName ?? ''} (${event.toolCallId ?? ''})`,
+      };
+    case 'run.failed': {
+      const label = event.limit
+        ? {
+            modelAttempts: '模型请求',
+            toolCalls: '工具调用',
+            steps: '运行步骤',
+            tokens: '累计 token',
+            context: '上下文 token',
+            timeMs: '运行时间',
+            modelOutput: '模型输出 token',
+          }[event.limit.resource]
+        : undefined;
+      const limit = event.limit;
+      const reason =
+        limit?.resource === 'context'
+          ? `${event.error?.code === 'CONTEXT_CHECKPOINT' ? '上下文接近上限' : '上下文超出上限'} · 预计 ${limit.required ?? limit.used}/${limit.max} token`
+          : limit?.resource === 'timeMs'
+            ? [
+                '达到运行时间上限',
+                formatDuration(limit.used) + '/' + formatDuration(limit.max),
+                ...(limit.required === undefined ? [] : ['预计需要 ' + formatDuration(limit.required)]),
+              ].join(' · ')
+            : label && limit
+              ? `达到${label}上限 · ${limit.used}/${limit.max}${limit.required === undefined ? '' : ` · 预计需要 ${limit.required}`}`
+              : event.error?.code === 'LIMIT'
+                ? '已耗尽运行额度'
+                : `运行失败 · ${event.error?.code ?? 'UNKNOWN'}`;
+      const unknown =
+        limit?.triggeredByUnknownUsage && limit.unknownUsageTokens !== undefined
+          ? ` · 未知用量预估占用 ${formatTokenExact(limit.unknownUsageTokens)} token，触发本次上限`
+          : '';
+      const text = `${reason}${unknown}${event.checkpoint ? ' · 已保存进度，输入 /resume 继续' : ''}`;
+      return { text, detail: [text, rendered].filter(Boolean).join('\n') };
+    }
+    case 'run.cancelled':
+      return { text: '运行已取消', ...(rendered ? { detail: rendered } : {}) };
+    case 'step.started':
+      return { text: '', detail: `[Step${actor}] ${event.step?.kind ?? ''} started (${event.stepId ?? ''})` };
+    case 'model.failed':
+      return rendered ? { text: modelFailureMessage(event.error), detail: rendered } : undefined;
+    default:
+      return rendered ? { text: '', detail: rendered } : undefined;
+  }
+}
+
+export function renderApprovalPrompt(pending: PendingApprovalView): string {
+  const inner = [
+    `${yellow('[Approval Required]')}${pending.memberId ? ` [${pending.memberId}]` : ''} Tool: ${bold(pending.toolName)} ${dim(`(${pending.toolCallId})`)}`,
+    `  Approval ID: ${pending.approvalId}`,
+    ...(pending.reason ? [`  Reason:      ${pending.reason}`] : []),
+    ...(pending.resources.length ? [`  Resources:   ${pending.resources.join(', ')}`] : []),
+    `  ${bold('[y]')} 批准 / ${bold('[n]')} 拒绝 / ${bold('[d]')} 暂缓`,
+  ];
+  if (!process.stdout.isTTY) return inner.join('\n');
+  const cols = process.stdout.columns ?? 88;
+  const maxLine = Math.max(...inner.map((line) => stringDisplayWidth(line)));
+  if (maxLine > cols - 4) {
+    const rule = yellow('─'.repeat(Math.max(20, Math.min(84, cols - 2))));
+    return [rule, ...inner, rule].join('\n');
+  }
+  const contentWidth = Math.max(Math.min(60, cols - 4), maxLine);
+  const bar = '─'.repeat(contentWidth + 2);
+  const boxed = [
+    yellow(`╭${bar}╮`),
+    ...inner.map((line) => {
+      const pad = ' '.repeat(Math.max(0, contentWidth - stringDisplayWidth(line)));
+      return `${yellow('│')} ${line}${pad} ${yellow('│')}`;
+    }),
+    yellow(`╰${bar}╯`),
+  ];
+  return boxed.join('\n');
+}
+
+export function renderTeamBoard(team: TeamQueryResult): string {
+  const taskByMember = new Map(team.tasks.map((task) => [task.memberId, task]));
+  const lines = [`${cyan('[Team]')} Run ${team.runId} | concurrency=${team.concurrency}`];
+  if (team.plan) {
+    const fallbackBadge = team.plan.fallback ? ` ${yellow('[fallback:single]')}` : '';
+    lines.push(
+      `${magenta('[Planner]')} decision=${team.plan.decision}${fallbackBadge} | reason: ${team.plan.reason}`,
+    );
+    if (team.plan.summary) lines.push(`  summary: ${team.plan.summary}`);
+  }
+  lines.push(
+    renderTeamTree(
+      team.members.map((member) => ({
+        id: member.id,
+        parent: member.parent,
+        status: member.status,
+        task: taskByMember.get(member.id)?.task,
+      })),
+    ),
+  );
+  for (const member of team.members) {
+    if (member.id !== 'main') lines.push('  ' + member.id + ' · ' + member.agentSessionId);
+  }
+  if (team.inbox?.length) {
+    lines.push(`${cyan('[Inbox]')} (${team.inbox.length})`);
+    for (const msg of team.inbox) {
+      lines.push(`  ${msg.from} -> ${msg.to} [${msg.readAt ? 'read' : 'unread'}] ${msg.sentAt}`);
+      lines.push(`    ${msg.text}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+export function renderHostStatus(status: HostStatusSnapshot): string {
+  const lines = [
+    `${cyan('[Host]')} epoch=${status.epoch} cursor=${status.cursor}`,
+    `  configSource:   ${status.configSource ?? 'none'}`,
+    `  workspaceTools: ${String(status.workspaceTools ?? false)}`,
+  ];
+  if (status.defaultProfile) lines.push(`  defaultProfile: ${status.defaultProfile}`);
+  if (status.profiles?.length) {
+    lines.push('  Profiles:');
+    for (const profile of status.profiles) {
+      const readiness = profile.ready ? green('ready') : yellow('missing-credential');
+      lines.push(
+        `    - ${profile.name} [${readiness}]${profile.modelId ? ` model=${profile.modelId}` : ''}${profile.protocol ? ` protocol=${profile.protocol}` : ''}${profile.baseURL ? ` url=${profile.baseURL}` : ''}`,
+      );
+    }
+  }
+  if (status.modes?.length) lines.push(`  Modes:       ${status.modes.join(', ')}`);
+  if (status.sandbox) {
+    lines.push(
+      `  Sandbox:     ${status.sandbox.backend} (${status.sandbox.state}${status.sandbox.fallbackActive ? ', unsafe-fallback' : ''})${status.sandbox.image ? ` image=${status.sandbox.image}` : ''}`,
+    );
+  }
+  if (status.skills?.length) lines.push(`  Skills:      ${status.skills.join(', ')}`);
+  if (status.teamPresets?.length) lines.push(`  TeamPresets: ${status.teamPresets.join(', ')}`);
+  return lines.join('\n');
+}
+
+export function renderRunDetails(details: Partial<RunQueryResult>): string {
+  const lines = [
+    `${cyan('[Run]')} ${details.runId ?? '(unknown)'} status=${bold(details.status ?? 'unknown')}${details.pauseReason ? ` pauseReason=${details.pauseReason}` : ''}`,
+  ];
+  if (details.pluginBlock)
+    lines.push(red(`  Blocked: ${details.pluginBlock.code} ${details.pluginBlock.message}`));
+  if (details.error) {
+    lines.push(red(`  Error: ${formatDiagnosticReference(details.error)}`));
+  }
+  for (const turn of details.turns ?? []) {
+    lines.push(`  Turn ${turn.id}: ${turn.status}`);
+  }
+  for (const step of details.steps ?? []) {
+    lines.push(`  Step ${step.id}: ${step.kind} (${step.status})`);
+  }
+  for (const tool of details.tools ?? []) {
+    const approvalText =
+      tool.approval?.status === 'pending' ? ` [pending approval ${tool.approval.request.approvalId}]` : '';
+    lines.push(`  Tool ${tool.call.id}: ${tool.call.toolName} (${tool.status})${approvalText}`);
+    if (tool.result) {
+      lines.push(
+        `    outcome=${tool.result.outcome.status}${tool.result.effect ? ` effect=${tool.result.effect}` : ''}`,
+      );
+    }
+    const error = tool.result?.outcome.error ?? tool.lastFailure?.error;
+    if (error && !isHiddenToolError(error)) lines.push(`    Error: ${error.code} ${error.message}`);
+    if (tool.call.arguments !== undefined) {
+      lines.push(`    arguments=${JSON.stringify(tool.call.arguments)}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+export function renderConfigSummary(inspection: UserConfigInspection, status?: HostStatusSnapshot): string {
+  const { workspaceConfig, userConfig } = inspection.files;
+  const active = workspaceConfig.exists ? workspaceConfig : userConfig.exists ? userConfig : undefined;
+  return [
+    cyan('[Config] 当前设置'),
+    '  工作区：' + inspection.workdir,
+    active ? '  使用的配置文件：' + active.path : '  目前使用内置设置。',
+    status ? '  工作台已连接。默认模型：' + (status.defaultProfile ?? '尚未选择') : '  工作台未连接。',
+  ].join('\n');
+}
+
+export function renderConfigCheck(inspection: UserConfigInspection, status?: HostStatusSnapshot): string {
+  const lines = [renderConfigSummary(inspection, status)];
+  if (!inspection.files.workspaceConfig.exists && !inspection.files.userConfig.exists) {
+    lines.push('  运行 saturn provider add 连接第一个 AI 服务。');
+  } else if (!status) {
+    lines.push('  运行 saturn provider test 检查模型连接。');
+  } else {
+    const model = status.profiles?.find((profile) => profile.name === status.defaultProfile);
+    lines.push(
+      model?.ready
+        ? green('  默认模型已配置。')
+        : yellow('  默认模型尚未就绪。运行 saturn provider 管理服务与密钥。'),
+    );
+  }
+  return lines.join('\n');
+}
+
+export function renderConfigInit(result: InitUserConfigResult): string {
+  return [
+    cyan('[Config] 用户设置'),
+    '  配置文件：' + result.configPath + (result.configCreated ? '（已创建）' : '（已存在）'),
+    '  密钥文件：' + result.credentialsPath + (result.credentialsCreated ? '（已创建）' : '（已存在）'),
+  ].join('\n');
+}
+
+export function renderUsageCard(usage: SessionUsageView): string {
+  const ctxUsed = usage.latest ? usage.latest.inputTokens + usage.latest.outputTokens : undefined;
+  const ctxLine =
+    ctxUsed !== undefined && usage.contextWindow && usage.contextWindow > 0
+      ? `${formatTokenCompact(ctxUsed)} / ${formatTokenCompact(usage.contextWindow)} (${((ctxUsed / usage.contextWindow) * 100).toFixed(1)}%)`
+      : usage.contextWindow && usage.contextWindow > 0
+        ? `— / ${formatTokenCompact(usage.contextWindow)}`
+        : ctxUsed !== undefined
+          ? `${formatTokenCompact(ctxUsed)} / —`
+          : '—';
+
+  const formatBucket = (label: string, bucket: SessionUsageView['total']) => {
+    const cacheRate = formatCacheRate(bucket.inputTokens, bucket.cachedInputTokens);
+    return `  ${label.padEnd(6)} Input ${formatTokenExact(bucket.inputTokens)} · Cache ${formatTokenCompact(bucket.cachedInputTokens)} (${cacheRate}) · Output ${formatTokenExact(bucket.outputTokens)} · Reasoning ${formatTokenCompact(bucket.reasoningTokens)}${bucket.unknownUsageRequests ? ` · 用量未知 ${formatTokenExact(bucket.unknownUsageRequests)} 次请求` : ''}`;
+  };
+
+  const latestTps = usage.latest?.outputTokensPerSec;
+  const avgTps = usage.avgOutputTokensPerSec;
+  const speedParts = [
+    latestTps !== undefined ? `最近 ${latestTps.toFixed(1)} tok/s` : undefined,
+    avgTps !== undefined ? `平均 ${avgTps.toFixed(1)} tok/s` : undefined,
+  ].filter(Boolean);
+  const speedLine = speedParts.length ? speedParts.join(' · ') : '—';
+
+  const resolvedPricing = resolveModelPricing(usage.modelId, usage.pricing, usage.pricingSource);
+  const costLine = resolvedPricing
+    ? `${formatUsd(estimateUsageCostUsd(usage.total, resolvedPricing.pricing))} USD (${resolvedPricing.source === 'config' ? 'config.toml 单价' : '参考单价'})`
+    : '未配置单价（可在 config.toml 添加 pricing）';
+
+  const lines = [
+    `${cyan('[Usage]')}${usage.modelId ? ` ${bold(usage.modelId)}` : ''}`,
+    `  当前上下文: ${ctxLine}`,
+    formatBucket('主代理:', usage.main),
+    ...(usage.subagent.inputTokens > 0 ||
+    usage.subagent.outputTokens > 0 ||
+    usage.subagent.unknownUsageRequests
+      ? [formatBucket('子代理:', usage.subagent)]
+      : []),
+    formatBucket('合计:  ', usage.total),
+    `  输出速度:   ${speedLine}`,
+    `  估算花费:   ${costLine}`,
+  ];
+  return lines.join('\n');
+}
+
+export function renderReplHelp(): string {
+  return [
+    bold('工作台命令'),
+    '  /model        选择模型和思考强度',
+    '  /sandbox      查看隔离环境',
+    '  /run          查看当前任务状态',
+    '  <prompt>                               Run prompt',
+    '  /steer <message>                       转向当前运行（Ctrl+Enter / Alt+Enter）',
+    '  /btw <question>                        即时旁白问答，不写入历史',
+    '  /team [--concurrency N] [--max-members N] [--preset NAME] [--file FILE] <prompt>',
+    '                                         Launch an agent team, or bare `/team [runId]` to view board',
+    '  /permission [strict|default|full]      审批模式：strict(写/命令需审批)、default(工作区内免确认)、full(全自动)',
+    '  /effort [level] | /effort worker <lv>  查看或切换当前模型 / 子代理思考强度',
+    '  /usage                                 查看当前会话上下文占用、Token 拆解、速率与估算花费',
+    '  /new [title]                           Create and switch to a new session',
+    '  /session [id]                          Show or switch current session',
+    '  /attach [runId]                        Follow Run progress (Ctrl+C detaches)',
+    '  /resume [sessionId|runId]              选择最近 10 个历史会话恢复，或恢复指定会话 / 暂停 Run',
+    '  /export [path]                         导出当前会话（主代理 + 全部子代理）为 JSONL',
+    '  /cancel [runId] [reason]               Cancel a Run',
+    '  /approve [runId] [options]             Approve pending tool call and resume',
+    '  /deny [runId] [options]                Deny pending tool call',
+    reconciliationUsage('/reconcile [RUN]'),
+    `  /compact [RUN] ${compactionOptionUsage}  压缩上下文`,
+    '  /compact throughTurnId summary         压缩当前运行至指定 Turn',
+    '  /model [profile]                       Pick model and effort, or switch directly',
+    '  /profile [name]                        Show active profile or switch directly',
+    '  /mode [name|ref]                       Show or switch Host Mode (restarts Host)',
+    '  /skill [list|show|toggle|clear] [name] Inspect or toggle discovered/versioned skills',
+    '  /mcp [list|trust|untrust|show] [name]  Inspect MCP servers and manage workspace .mcp.json trust',
+    '  /config [show|check|init] [--force]    Inspect or initialize ~/.saturn/ config',
+    '  /board                                 查看当前 CTF 看板 WebUI 地址',
+    '  /pwd                                   Print current workspace path',
+    '  /shortcuts                             查看全屏终端快捷键',
+    '  /clear                                 Clear terminal screen',
+    '  /help                                  Show this help',
+    '  /shutdown                              Shut down local Host',
+    '  /exit | /quit                          Exit REPL (stops auto-started Host)',
+  ].join('\n');
+}
+
+export function renderShortcutHelp(): string {
+  return [
+    bold('全屏终端快捷键：'),
+    '  Enter                    提交输入；命令面板或侧边栏中确认选择',
+    '  Ctrl+Enter / Alt+Enter   运行中转向，优先使用草稿，其次使用队首消息',
+    '  Ctrl+J                   在光标处插入换行',
+    '  行末 \\ + Enter            插入换行',
+    '  ↑ / ↓                    选择命令/参数/侧边栏代理；多行输入内移动光标，首行/末行或空输入时浏览历史',
+    '  Tab                      补全命令或参数',
+    '  Esc                      收起命令面板；清除选区；运行中按一次软中断；退出侧栏；空输入查看子代理时返回 main',
+    '  ← / →                    按字符移动光标；空输入按 → 或 Ctrl+→ 切到右侧栏',
+    '  Home / Ctrl+A            移到输入开头',
+    '  End / Ctrl+E             移到输入末尾',
+    '  Backspace / Delete       删除光标前/后的字符',
+    '  Ctrl+U                   删除光标之前的输入',
+    '  Ctrl+W                   删除光标前一个词',
+    '  Ctrl+Y                   复制当前输入框全部内容',
+    '  滚轮 / PgUp / PgDn       滚动对话历史或输入框；拖选期间支持边缘自动滚屏与滚轮延伸选区；右键复制选区',
+    '  Ctrl+O / Ctrl+T          切换摘要/详情',
+    '  Ctrl+B                   开关侧栏（宽屏显示）',
+    '  Ctrl+C                   运行时分离；空闲时清空输入；空输入时连按两次退出',
+    '  y / n / d                审批时批准 / 拒绝 / 暂缓',
+    '  Ctrl+C                   审批时暂缓并关闭审批框',
+  ].join('\n');
+}

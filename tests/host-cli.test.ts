@@ -1,0 +1,282 @@
+import { it, expect } from 'vitest';
+import { spawn, execFile } from 'node:child_process';
+import { mkdir, mkdtemp, readFile } from 'node:fs/promises';
+import { promisify } from 'node:util';
+import { pathToFileURL } from 'node:url';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:net';
+import { once } from 'node:events';
+import { parseHostStatusResult, resolveHostEndpoint } from '@saturn-universe/protocol';
+import { request } from '../apps/cli/dist/client.js';
+import { stopHost } from '../apps/cli/dist/host-launcher.js';
+import { config } from './fixtures/event-fixtures.js';
+import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
+
+const execute = promisify(execFile);
+
+it('confirms a local Host stop when the listener closes without an acknowledgement', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/host-stop-'));
+  const { endpoint } = resolveHostEndpoint(root);
+  if (process.platform !== 'win32') await mkdir(path.dirname(endpoint), { recursive: true });
+  const server = createServer((socket) => {
+    socket.on('error', () => {});
+    socket.once('data', () => {
+      server.close();
+      socket.end();
+    });
+  });
+  await once(server.listen(endpoint), 'listening');
+  const closed = once(server, 'close');
+  try {
+    await expect(stopHost(root)).resolves.toBeUndefined();
+  } finally {
+    if (server.listening) server.close();
+    await closed;
+  }
+});
+
+function host(root: string) {
+  const child = spawn(process.execPath, ['apps/runtime-host/dist/index.js', root], {
+    cwd: path.resolve('.'),
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: fixtureProcessEnvironment(),
+  });
+  let stderr = '';
+  child.stderr.on('data', (data) => {
+    stderr += String(data);
+  });
+  const exited = new Promise<number | null>((resolve) => child.once('exit', (code) => resolve(code)));
+  const ready = new Promise<{ epoch: number; status?: unknown }>((resolve, reject) => {
+    let output = '';
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error('Host startup timeout: ' + stderr));
+    }, 15000);
+    child.once('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once('exit', () => {
+      clearTimeout(timer);
+      reject(new Error(stderr));
+    });
+    child.stdout.on('data', (data) => {
+      output += String(data);
+      if (output.includes('\n')) {
+        clearTimeout(timer);
+        resolve(JSON.parse(output.split('\n')[0]!));
+      }
+    });
+  });
+  return { child, ready, exited, stderr: () => stderr };
+}
+async function ipc(root: string, command: unknown) {
+  const reply = await request(root, command, randomUUID(), 15000);
+  if (!reply.ok) throw reply.error;
+  return { ...reply, result: reply.result as Record<string, unknown> };
+}
+
+async function cli(root: string, ...args: string[]) {
+  const { stdout } = await execute(process.execPath, ['apps/cli/dist/index.js', root, ...args, '--json'], {
+    windowsHide: true,
+    timeout: 15000,
+  });
+  return JSON.parse(stdout);
+}
+
+async function repl(root: string, line: string, ...args: string[]) {
+  const execution = execute(process.execPath, ['apps/cli/dist/index.js', '--workspace', root, ...args], {
+    cwd: path.resolve('.'),
+    env: fixtureProcessEnvironment(),
+    windowsHide: true,
+    timeout: 15000,
+  });
+  execution.child.stdin!.end(line + '\n');
+  return execution;
+}
+
+it('drains queued pipe commands after EOF and stops at /exit', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/host-pipe-'));
+  const owner = host(root);
+  try {
+    await owner.ready;
+    const session = await cli(root, 'session', '--title', 'Piped session');
+
+    const { stdout } = await repl(
+      root,
+      [
+        `/resume ${session.result.sessionId}`,
+        '',
+        '/export output.jsonl',
+        '/exit',
+        '/export ignored.jsonl',
+      ].join('\r\n'),
+    );
+    expect(stdout).toContain('3 条记录');
+    expect(await readFile(path.join(root, 'output.jsonl'), 'utf8')).toContain('"kind":"session.created"');
+    await expect(readFile(path.join(root, 'ignored.jsonl'))).rejects.toMatchObject({ code: 'ENOENT' });
+
+    const untilEmpty = await repl(root, `/resume ${session.result.sessionId}\n/export final.jsonl`);
+    expect(untilEmpty.stdout).toContain('3 条记录');
+    expect(await readFile(path.join(root, 'final.jsonl'), 'utf8')).toContain('"kind":"session.created"');
+
+    await cli(root, 'shutdown');
+    expect(await owner.exited).toBe(0);
+  } finally {
+    if (owner.child.exitCode === null) {
+      owner.child.kill('SIGKILL');
+      await owner.exited;
+    }
+  }
+}, 45000);
+
+it('runs independent built Host and CLI, excludes a second process, survives crash, fences epochs and closes gracefully', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/host-'));
+  let owner = host(root);
+  let ready = await owner.ready;
+  try {
+    expect(ready.epoch).toBe(1);
+    const second = host(root);
+    await expect(second.ready).rejects.toThrow('WORKSPACE_OWNED');
+    expect(await second.exited).toBe(1);
+    const readinessStatus = parseHostStatusResult(ready.status);
+    expect(readinessStatus).toMatchObject({ epoch: 1, cursor: '0', activeMode: expect.any(Object) });
+    expect(readinessStatus?.availableModes).toContainEqual(readinessStatus?.activeMode);
+    expect((await cli(root, 'status')).result).toMatchObject({
+      epoch: 1,
+      cursor: readinessStatus?.cursor,
+      activeMode: readinessStatus?.activeMode,
+    });
+    expect(await ipc(root, { type: 'workspace.query' })).toMatchObject({ ok: true, result: [] });
+    const w = await cli(root, 'init');
+    expect(w).toMatchObject({
+      ok: true,
+      result: { workspaceId: expect.any(String), cursor: '1' },
+    });
+    expect(await ipc(root, { type: 'workspace.query' })).toMatchObject({
+      ok: true,
+      result: [{ id: w.result.workspaceId, status: 'open', rootUri: pathToFileURL(root).href }],
+    });
+    const s = await cli(root, 'session', '--title', 'Persistent session');
+    const listed = await ipc(root, { type: 'session.list', workspaceId: w.result.workspaceId });
+    expect(listed).toMatchObject({
+      ok: true,
+      result: [
+        {
+          id: s.result.sessionId,
+          workspaceId: w.result.workspaceId,
+          title: 'Persistent session',
+          runCount: 0,
+        },
+      ],
+    });
+    expect(await ipc(root, { type: 'session.list', workspaceId: 'missing-workspace' })).toMatchObject({
+      ok: true,
+      result: [],
+    });
+    expect((await ipc(root, { type: 'session.list' })).result).toEqual(listed.result);
+    expect(s).toMatchObject({
+      ok: true,
+      result: { sessionId: expect.any(String), cursor: expect.any(String) },
+    });
+    const emptyUsage = {
+      inputTokens: 0,
+      cachedInputTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 0,
+      requests: 0,
+    };
+    expect(await ipc(root, { type: 'session.usage', sessionId: s.result.sessionId })).toMatchObject({
+      ok: true,
+      result: { sessionId: s.result.sessionId, main: emptyUsage, subagent: emptyUsage, total: emptyUsage },
+    });
+    const commandId = randomUUID();
+    const submit = {
+      type: 'run.submit',
+      input: {
+        workspaceId: w.result.workspaceId,
+        sessionId: s.result.sessionId,
+        content: [{ type: 'text', text: 'admit only' }],
+        config,
+      },
+    };
+    expect(await request(root, submit, commandId)).toMatchObject({
+      ok: false,
+      error: { code: 'INVALID_CONFIG' },
+    });
+    expect(await request(root, submit, commandId)).toMatchObject({
+      ok: false,
+      error: { code: 'INVALID_CONFIG' },
+    });
+    const query = { type: 'run.query', runId: 'not-admitted' };
+    expect(await request(root, query, randomUUID())).toMatchObject({
+      requestId: expect.any(String),
+      ok: false,
+      error: {
+        code: 'NOT_FOUND',
+        diagnosticId: expect.stringMatching(/^[a-f0-9-]{36}$/),
+        retryable: false,
+      },
+    });
+    owner.child.kill('SIGKILL');
+    await owner.exited;
+    owner = host(root);
+    ready = await owner.ready;
+    expect(ready.epoch).toBe(2);
+    expect(await request(root, query, randomUUID())).toMatchObject({
+      ok: false,
+      error: { code: 'NOT_FOUND' },
+    });
+    expect((await repl(root, '/shutdown')).stdout).toContain('Host stopped.');
+    expect(await owner.exited).toBe(0);
+    owner = host(root);
+    ready = await owner.ready;
+    expect(ready.epoch).toBe(3);
+    expect((await ipc(root, { type: 'session.query', sessionId: s.result.sessionId })).result.title).toBe(
+      'Persistent session',
+    );
+    expect((await repl(root, `/resume ${s.result.sessionId}`)).stdout).toContain(
+      `--session ${s.result.sessionId}`,
+    );
+    const exported = await repl(root, '/export out/session.jsonl', '--session', String(s.result.sessionId));
+    expect(exported.stdout).toContain('3 条记录');
+    const jsonl = await readFile(path.join(root, 'out', 'session.jsonl'), 'utf8');
+    const records = jsonl
+      .trimEnd()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { kind: string });
+    expect(records.map(({ kind }) => kind)).toEqual([
+      'session.created',
+      'agent_session.created',
+      'session.agent.bound',
+    ]);
+    const exportCommand = { type: 'session.export', sessionId: s.result.sessionId };
+    const firstPage = await ipc(root, { ...exportCommand, limit: 1 });
+    expect(firstPage).toMatchObject({
+      ok: true,
+      result: { through: expect.any(String), nextAfter: expect.any(String) },
+    });
+    const continuation = await ipc(root, {
+      ...exportCommand,
+      after: firstPage.result.nextAfter,
+      through: firstPage.result.through,
+    });
+    expect(continuation).toMatchObject({
+      ok: true,
+      result: {
+        sessionId: s.result.sessionId,
+        through: firstPage.result.through,
+        records: [{ kind: 'agent_session.created' }, { kind: 'session.agent.bound' }],
+      },
+    });
+    await cli(root, 'shutdown');
+    expect(await owner.exited).toBe(0);
+  } finally {
+    if (owner.child.exitCode === null) {
+      owner.child.kill('SIGKILL');
+      await owner.exited;
+    }
+  }
+}, 45000);

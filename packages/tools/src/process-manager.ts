@@ -1,0 +1,558 @@
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { link, mkdir, open, readFile, readdir, unlink } from 'node:fs/promises';
+import net from 'node:net';
+import path from 'node:path';
+import { RuntimeError } from '@saturn-universe/core';
+import { isContainedPath } from './path-containment.js';
+import { processWorkerSource } from './process-worker.js';
+
+export interface ProcessScope {
+  readonly workspaceId: string;
+  readonly runId: string;
+  readonly agentId: string;
+}
+export interface ProcessStopCommand {
+  readonly program: string;
+  readonly args: readonly string[];
+  readonly cwd?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly timeoutMs?: number;
+}
+export interface ProcessStartInput {
+  readonly program: string;
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly timeoutMs?: number;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly stopCommand?: ProcessStopCommand;
+}
+export interface ProcessReadOptions {
+  readonly stdoutOffset?: number;
+  readonly stderrOffset?: number;
+  readonly maxBytes?: number;
+  readonly waitMs?: number;
+}
+export interface ProcessSnapshot {
+  readonly processId: string;
+  readonly scope: ProcessScope;
+  readonly status: 'starting' | 'running' | 'exited' | 'unknown';
+  readonly pid?: number;
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly terminationConfirmed: boolean;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly stdoutOffset: number;
+  readonly stderrOffset: number;
+  readonly nextStdoutOffset: number;
+  readonly nextStderrOffset: number;
+  readonly truncated: boolean;
+  readonly deadlineAt: number;
+  readonly stopReason?: string;
+  readonly startError?: string;
+}
+export interface ProcessManagerOptions {
+  readonly directory: string;
+  readonly getRunDeadline?: (runId: string) => number | undefined | Promise<number | undefined>;
+  readonly onRecordError?: (processId: string, message: string) => void;
+}
+export interface ProcessManager {
+  start(
+    input: ProcessStartInput,
+    scope: ProcessScope,
+    executionKey: string,
+    signal?: AbortSignal,
+  ): Promise<ProcessSnapshot>;
+  read(
+    processId: string,
+    scope: ProcessScope,
+    options?: ProcessReadOptions,
+    signal?: AbortSignal,
+  ): Promise<ProcessSnapshot>;
+  write(
+    processId: string,
+    scope: ProcessScope,
+    input: { readonly input?: string; readonly eof?: boolean },
+    executionKey: string,
+  ): Promise<ProcessSnapshot>;
+  stop(processId: string, scope: ProcessScope): Promise<ProcessSnapshot>;
+  reconcile(executionKey: string, scope: ProcessScope): Promise<ProcessSnapshot | undefined>;
+  recover(scope?: Partial<ProcessScope>): Promise<ProcessSnapshot[]>;
+  stopRun(runId: string): Promise<ProcessSnapshot[]>;
+  stopWorkspace(workingDirectory: string, includeDescendants?: boolean): Promise<ProcessSnapshot[]>;
+  close(): Promise<void>;
+}
+
+interface ProcessRecord {
+  version: 1;
+  processId: string;
+  scope: ProcessScope;
+  executionKey: string;
+  fingerprint: string;
+  token: string;
+  program: string;
+  args: readonly string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  stopCommand?: ProcessStopCommand;
+  status: ProcessSnapshot['status'];
+  port?: number;
+  pid?: number;
+  exitCode: number | null;
+  signal: string | null;
+  terminationConfirmed: boolean;
+  stdout: string;
+  stderr: string;
+  stdoutOffset: number;
+  stderrOffset: number;
+  deadlineAt: number;
+  stopReason?: string;
+  startError?: string;
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const matchesScope = (record: ProcessRecord, scope: Partial<ProcessScope>) =>
+  Object.entries(scope).every(([key, value]) => record.scope[key as keyof ProcessScope] === value);
+
+export function processEnvironment(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of ['SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR', 'LANG', 'PATHEXT', 'ComSpec'])
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  const value = process.env.PATH ?? process.env.Path;
+  if (value !== undefined) env.PATH = value;
+  return env;
+}
+
+/** Persisted supervisor instances, rather than PIDs, are the unit of ownership. */
+export function createProcessManager(options: ProcessManagerOptions): ProcessManager {
+  const directory = path.resolve(options.directory);
+  const starts = new Map<string, Promise<ProcessSnapshot>>();
+  const startFingerprints = new Map<string, string>();
+  const stoppedRuns = new Set<string>();
+  let closed = false;
+  const idFor = (scope: ProcessScope, executionKey: string) =>
+    createHash('sha256')
+      .update(JSON.stringify([scope.workspaceId, scope.runId, scope.agentId, executionKey]))
+      .digest('hex');
+  const filename = (id: string) => {
+    if (!/^[a-f0-9]{64}$/.test(id))
+      throw new RuntimeError('PROCESS_NOT_FOUND', 'Process handle is unavailable');
+    return path.join(directory, id + '.json');
+  };
+  const load = async (id: string): Promise<ProcessRecord | undefined> => {
+    try {
+      const value = JSON.parse(await readFile(filename(id), 'utf8')) as ProcessRecord;
+      if (value.version !== 1 || value.processId !== id) throw new Error('Invalid process record');
+      return value;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw new RuntimeError('PROCESS_RECORD_INVALID', 'Process record cannot be read safely');
+    }
+  };
+  const scoped = async (id: string, scope: ProcessScope) => {
+    validateScope(scope, 'handle');
+    const record = await load(id);
+    if (!record || !matchesScope(record, scope))
+      throw new RuntimeError(
+        'PROCESS_NOT_FOUND',
+        'Process handle is unavailable in this workspace, run and agent',
+      );
+    return record;
+  };
+  const refresh = async (record: ProcessRecord): Promise<ProcessRecord> => {
+    if (record.status === 'exited' || record.status === 'unknown') return record;
+    try {
+      return await request(record, 'read');
+    } catch {
+      const latest = (await load(record.processId)) ?? record;
+      return latest.status === 'exited'
+        ? latest
+        : { ...latest, status: 'unknown', terminationConfirmed: false };
+    }
+  };
+  const list = async (scope: Partial<ProcessScope> = {}) => {
+    let entries: string[];
+    try {
+      entries = await readdir(directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
+    }
+    const records: ProcessRecord[] = [];
+    for (const entry of entries) {
+      if (!/^[a-f0-9]{64}\.json$/.test(entry)) continue;
+      try {
+        const record = await load(entry.slice(0, -5));
+        if (record && matchesScope(record, scope)) records.push(record);
+      } catch {
+        options.onRecordError?.(
+          entry.slice(0, -5),
+          'Invalid process record was retained; inspect it before retrying',
+        );
+      }
+    }
+    return records;
+  };
+  const stopRecord = async (record: ProcessRecord) => {
+    if (record.status === 'exited') {
+      if (!record.terminationConfirmed && record.stopCommand) {
+        const cleaned = await runStopCommand(record.stopCommand, record.env);
+        if (cleaned) return snapshot({ ...record, terminationConfirmed: true });
+      }
+      return snapshot(record);
+    }
+    if (record.status === 'unknown') {
+      if (record.stopCommand) await runStopCommand(record.stopCommand, record.env);
+      return snapshot(record);
+    }
+    try {
+      // The stop request authenticates the supervisor itself. A preceding read
+      // adds latency and could suppress cleanup after a transient read timeout.
+      const stopTimeoutMs = record.stopCommand
+        ? Math.max(4000, (record.stopCommand.timeoutMs ?? 5000) + 2000)
+        : 4000;
+      return snapshot(await request(record, 'stop', {}, stopTimeoutMs));
+    } catch {
+      if (record.stopCommand) await runStopCommand(record.stopCommand, record.env);
+      return snapshot(await refresh(record));
+    }
+  };
+  return {
+    start(input, scope, executionKey, signal) {
+      if (closed || stoppedRuns.has(scope.runId))
+        return Promise.reject(new RuntimeError('PROCESS_MANAGER_CLOSED', 'Process manager is closed'));
+      validateScope(scope, executionKey);
+      const id = idFor(scope, executionKey);
+      const fingerprint = createHash('sha256')
+        .update(JSON.stringify([input.program, input.args, input.cwd, input.timeoutMs ?? 900000]))
+        .digest('hex');
+      const pending = starts.get(id);
+      if (pending)
+        return startFingerprints.get(id) === fingerprint
+          ? pending
+          : Promise.reject(new RuntimeError('PROCESS_KEY_CONFLICT', 'Execution key input changed'));
+      const start = async () => {
+        signal?.throwIfAborted();
+        const timeoutMs = input.timeoutMs ?? 900000;
+        if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 86400000)
+          throw new RuntimeError('INVALID_ARGUMENTS', 'Process timeout must be 1..86400000 ms');
+        const existing = await load(id);
+        if (existing) {
+          if (existing.fingerprint !== fingerprint)
+            throw new RuntimeError(
+              'PROCESS_KEY_CONFLICT',
+              'Execution key was already used for another process',
+            );
+          return snapshot(await refresh(existing));
+        }
+        const runDeadline = await options.getRunDeadline?.(scope.runId);
+        const deadlineAt = Math.min(Date.now() + timeoutMs, runDeadline ?? Infinity);
+        if (deadlineAt <= Date.now()) throw new RuntimeError('TIMEOUT', 'Run deadline has already elapsed');
+        const record: ProcessRecord = {
+          version: 1,
+          processId: id,
+          scope,
+          executionKey,
+          fingerprint,
+          token: randomUUID(),
+          program: input.program,
+          args: input.args,
+          cwd: input.cwd,
+          env: input.env ?? processEnvironment(),
+          ...(input.stopCommand ? { stopCommand: input.stopCommand } : {}),
+          status: 'starting',
+          exitCode: null,
+          signal: null,
+          terminationConfirmed: false,
+          stdout: '',
+          stderr: '',
+          stdoutOffset: 0,
+          stderrOffset: 0,
+          deadlineAt,
+        };
+        await mkdir(directory, { recursive: true, mode: 0o700 });
+        signal?.throwIfAborted();
+        if (closed || stoppedRuns.has(scope.runId))
+          throw new RuntimeError('PROCESS_MANAGER_CLOSED', 'Process scope has ended');
+        const temporary = path.join(directory, `.reservation-${randomUUID()}.tmp`);
+        const handle = await open(temporary, 'wx', 0o600);
+        try {
+          await handle.writeFile(JSON.stringify(record));
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+        try {
+          // Atomic exclusive publication prevents partial reservations and double launch.
+          await link(temporary, filename(id));
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+          // A crash between reservation and launch is ambiguous; never repeat it.
+          const prior = await scoped(id, scope);
+          if (prior.fingerprint !== fingerprint)
+            throw new RuntimeError('PROCESS_KEY_CONFLICT', 'Execution key input changed');
+          return snapshot(await refresh(prior));
+        } finally {
+          await unlink(temporary).catch(() => {});
+        }
+        // The durable reservation now exists. Cancellation must not erase it.
+        try {
+          const worker = spawn(process.execPath, ['-e', processWorkerSource, filename(id)], {
+            cwd: process.cwd(),
+            env: processEnvironment(),
+            detached: true,
+            windowsHide: true,
+            stdio: 'ignore',
+          });
+          let launchError = false;
+          worker.once('error', () => {
+            launchError = true;
+          });
+          worker.unref();
+          for (let i = 0; i < 100 && !launchError; i++) {
+            const latest = (await load(id))!;
+            if (latest.status !== 'starting') return snapshot(await refresh(latest));
+            await sleep(20);
+          }
+          return snapshot(await refresh((await load(id))!));
+        } catch {
+          // Once published, local I/O failure cannot establish that launch had
+          // no effect. Leave the reservation for later identity reconciliation.
+          return snapshot({ ...record, status: 'unknown' });
+        }
+      };
+      const result = start().finally(() => {
+        starts.delete(id);
+        startFingerprints.delete(id);
+      });
+      starts.set(id, result);
+      startFingerprints.set(id, fingerprint);
+      return result;
+    },
+    async read(id, scope, input = {}, signal) {
+      const waitMs = input.waitMs ?? 0;
+      if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 30000)
+        throw new RuntimeError('INVALID_ARGUMENTS', 'waitMs must be 0..30000');
+      const deadline = Date.now() + waitMs;
+      for (;;) {
+        signal?.throwIfAborted();
+        const value = snapshot(await refresh(await scoped(id, scope)), input);
+        if (value.status !== 'running' || value.stdout || value.stderr || Date.now() >= deadline)
+          return value;
+        await sleep(Math.min(25, deadline - Date.now()));
+      }
+    },
+    async write(id, scope, input, executionKey) {
+      validateScope(scope, executionKey);
+      if (Buffer.byteLength(input.input ?? '') > 65536 || (input.input === undefined && !input.eof))
+        throw new RuntimeError('INVALID_ARGUMENTS', 'Write requires input up to 64 KiB or explicit EOF');
+      const record = await scoped(id, scope);
+      try {
+        return snapshot(await request(record, 'write', { ...input, executionKey }));
+      } catch {
+        throw new RuntimeError(
+          'PROCESS_INPUT_UNKNOWN',
+          'Input could not be confirmed; reuse the same execution key to reconcile, never repeat with a new key',
+        );
+      }
+    },
+    async stop(id, scope) {
+      return stopRecord(await scoped(id, scope));
+    },
+    async reconcile(key, scope) {
+      validateScope(scope, key);
+      const record = await load(idFor(scope, key));
+      return record ? snapshot(await refresh(record)) : undefined;
+    },
+    async recover(scope = {}) {
+      return Promise.all((await list(scope)).map(async (record) => snapshot(await refresh(record))));
+    },
+    async stopRun(runId) {
+      stoppedRuns.add(runId);
+      await Promise.allSettled([...starts.values()]);
+      return Promise.all((await list({ runId })).map(stopRecord));
+    },
+    async stopWorkspace(workingDirectory, includeDescendants = false) {
+      await Promise.allSettled([...starts.values()]);
+      const normalize = (directory: string) => {
+        const resolved = path.resolve(directory);
+        return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+      };
+      const target = normalize(workingDirectory);
+      return Promise.all(
+        (await list())
+          .filter((record) => {
+            const candidate = normalize(record.cwd);
+            return candidate === target || (includeDescendants && isContainedPath(target, candidate));
+          })
+          .map(stopRecord),
+      );
+    },
+    async close() {
+      closed = true;
+      await Promise.allSettled([...starts.values()]);
+      await Promise.all((await list()).map(stopRecord));
+    },
+  };
+}
+
+function validateScope(scope: ProcessScope, executionKey: string): void {
+  if (
+    ![scope.workspaceId, scope.runId, scope.agentId, executionKey].every(
+      (value) => typeof value === 'string' && value.length > 0,
+    )
+  )
+    throw new RuntimeError(
+      'PROCESS_SCOPE_INVALID',
+      'Process ownership requires workspace, run, agent and execution key',
+    );
+}
+
+function snapshot(record: ProcessRecord, options: ProcessReadOptions = {}): ProcessSnapshot {
+  const maxBytes = options.maxBytes ?? 8192;
+  if (
+    !Number.isInteger(maxBytes) ||
+    maxBytes < 1 ||
+    maxBytes > 65536 ||
+    [options.stdoutOffset, options.stderrOffset].some(
+      (value) => value !== undefined && (!Number.isSafeInteger(value) || value < 0),
+    )
+  )
+    throw new RuntimeError(
+      'INVALID_ARGUMENTS',
+      'Output offsets must be nonnegative integers; maxBytes must be 1..65536',
+    );
+  const stdout = Buffer.from(record.stdout, 'base64'),
+    stderr = Buffer.from(record.stderr, 'base64');
+  const outStart = Math.max(
+    record.stdoutOffset,
+    Math.min(options.stdoutOffset ?? record.stdoutOffset, record.stdoutOffset + stdout.length),
+  );
+  const errStart = Math.max(
+    record.stderrOffset,
+    Math.min(options.stderrOffset ?? record.stderrOffset, record.stderrOffset + stderr.length),
+  );
+  const out = stdout.subarray(outStart - record.stdoutOffset, outStart - record.stdoutOffset + maxBytes);
+  const err = stderr.subarray(
+    errStart - record.stderrOffset,
+    errStart - record.stderrOffset + Math.max(0, maxBytes - out.length),
+  );
+  return {
+    processId: record.processId,
+    scope: record.scope,
+    status: record.status,
+    ...(record.pid === undefined ? {} : { pid: record.pid }),
+    exitCode: record.exitCode,
+    signal: record.signal,
+    terminationConfirmed: record.terminationConfirmed,
+    stdout: out.toString('utf8'),
+    stderr: err.toString('utf8'),
+    stdoutOffset: outStart,
+    stderrOffset: errStart,
+    nextStdoutOffset: outStart + out.length,
+    nextStderrOffset: errStart + err.length,
+    truncated:
+      (options.stdoutOffset ?? 0) < record.stdoutOffset ||
+      (options.stderrOffset ?? 0) < record.stderrOffset ||
+      outStart + out.length < record.stdoutOffset + stdout.length ||
+      errStart + err.length < record.stderrOffset + stderr.length,
+    deadlineAt: record.deadlineAt,
+    ...(record.stopReason ? { stopReason: record.stopReason } : {}),
+    ...(record.startError ? { startError: record.startError } : {}),
+  };
+}
+
+function request(
+  record: ProcessRecord,
+  action: string,
+  input: Record<string, unknown> = {},
+  timeoutMs = 2000,
+): Promise<ProcessRecord> {
+  if (!record.port) return Promise.reject(new Error('Supervisor endpoint unavailable'));
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: '127.0.0.1', port: record.port! });
+    socket.setEncoding('utf8');
+    const timer = setTimeout(() => socket.destroy(new Error('Supervisor timeout')), timeoutMs);
+    let text = '';
+    socket.once('error', reject);
+    socket.once('connect', () =>
+      socket.write(
+        JSON.stringify({ processId: record.processId, token: record.token, action, ...input }) + '\n',
+      ),
+    );
+    socket.on('data', (chunk) => {
+      text += chunk.toString('utf8');
+      if (Buffer.byteLength(text) > 1024 * 1024) {
+        socket.destroy(new Error('Supervisor response too large'));
+        return;
+      }
+      if (!text.includes('\n')) return;
+      try {
+        const response = JSON.parse(text.slice(0, text.indexOf('\n'))) as {
+          token: string;
+          record?: ProcessRecord;
+          error?: string;
+        };
+        if (response.token !== record.token || response.record?.processId !== record.processId)
+          throw new Error(response.error ?? 'Supervisor identity mismatch');
+        resolve(response.record);
+      } catch (error) {
+        reject(error);
+      }
+      socket.destroy();
+    });
+    socket.once('close', () => {
+      clearTimeout(timer);
+      reject(new Error('Supervisor disconnected'));
+    });
+  });
+}
+
+async function runStopCommand(command: ProcessStopCommand, fallbackEnv: NodeJS.ProcessEnv): Promise<boolean> {
+  const timeoutMs = command.timeoutMs ?? 6000;
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(command.program, [...command.args], {
+        cwd: command.cwd ?? process.cwd(),
+        env: command.env ?? fallbackEnv,
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+    } catch {
+      resolve(false);
+      return;
+    }
+    const errChunks: Buffer[] = [];
+    let errBytes = 0;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Ignore kill error on already exited child
+      }
+      finish(false);
+    }, timeoutMs);
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (errBytes < 4096) {
+        const slice = chunk.subarray(0, 4096 - errBytes);
+        errChunks.push(slice);
+        errBytes += slice.length;
+      }
+    });
+    child.once('error', () => finish(false));
+    child.once('close', (code) => {
+      const stderr = Buffer.concat(errChunks).toString('utf8');
+      finish(code === 0 || /no such container|is not running/i.test(stderr));
+    });
+  });
+}

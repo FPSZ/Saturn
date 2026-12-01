@@ -1,0 +1,596 @@
+import { execFile, execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { parse } from 'smol-toml';
+import { providerPresets, resolveCredentialMap } from '@saturn-universe/protocol';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { runProviderCommand, testModel } from './provider.js';
+import type { probeProviderEndpoint } from './provider-discovery.js';
+import { syncUserConfigDefaults } from './user-config.js';
+
+let home: string;
+let root: string;
+let env: NodeJS.ProcessEnv;
+let configPath: string;
+let credentialPath: string;
+const secret = 'sk-fixture-credential-keep-private';
+
+const legacy = `version = 1
+default_profile = "old"
+[profiles.old]
+provider_id = "legacy"
+revision = "1"
+codec_version = 1
+base_url = "https://legacy.example/v1"
+model_id = "old-model"
+credential_ref = "env:LEGACY_KEY"
+[run_defaults]
+max_total_tokens = 123
+[modes."review@1"]
+instructions = "Review the output"
+[modes."review@1".plugins."example.reader"]
+entry = "./reader.mjs"
+[modes."review@1".plugins."example.reader".config]
+details = { labels = ["one", "two"], active = true }
+`;
+
+beforeEach(async () => {
+  home = await mkdtemp(path.join(os.tmpdir(), 'saturn-auth-'));
+  root = path.join(home, 'workspace');
+  await mkdir(root);
+  env = { SATURN_HOME: home };
+  configPath = path.join(home, 'config.toml');
+  credentialPath = path.join(home, 'credentials.env');
+});
+
+afterEach(async () => {
+  await rm(home, { recursive: true, force: true });
+});
+
+function run(...args: string[]) {
+  const lines: string[] = [];
+  return runProviderCommand(args, { env, root, writeLine: (line) => lines.push(line) }).then(() =>
+    lines.join('\n'),
+  );
+}
+
+function loginArgs(id: string, key = secret): string[] {
+  return [
+    'add',
+    '--provider',
+    id,
+    '--base-url',
+    'https://relay.example/v1',
+    '--api-key',
+    key,
+    '--models',
+    'gpt-5.4,custom/model',
+    '--no-probe',
+  ];
+}
+
+describe('saturn provider', () => {
+  it('logs in without a TTY and preserves unrelated TOML and dotenv entries', async () => {
+    await writeFile(configPath, legacy);
+    await writeFile(
+      credentialPath,
+      '# existing entry\r\nexport RETAINED_KEY="another-secret"\r\nSATURN_PROVIDER_OPENAI_API_KEY=stale-secret\r\n',
+    );
+    const probe = vi.fn<typeof probeProviderEndpoint>().mockResolvedValue({
+      protocol: 'openai-responses',
+      confidence: 'detected',
+      models: [
+        { id: 'gpt-5.4', contextWindow: 272000 },
+        { id: 'custom/model', maxOutputTokens: 8000 },
+      ],
+    });
+    const writeLine = vi.fn();
+    await runProviderCommand(
+      [
+        'add',
+        'openai',
+        '--api-key',
+        secret,
+        '--models',
+        'gpt-5.4,custom/model',
+        '--default',
+        'openai/gpt-5.4',
+      ],
+      { env, root, probe, testModel: vi.fn(), prices: async (_, models) => models, writeLine },
+    );
+    expect(probe).not.toHaveBeenCalled();
+    expect(JSON.stringify(writeLine.mock.calls)).not.toContain(secret);
+    const text = await readFile(configPath, 'utf8');
+    expect(text).not.toContain(secret);
+    expect(parse(text)).toEqual({
+      ...parse(legacy),
+      default_profile: 'openai/gpt-5.4',
+      providers: {
+        openai: {
+          base_url: 'https://api.openai.com/v1',
+          protocol: 'openai-responses',
+          credential_ref: 'env:SATURN_PROVIDER_OPENAI_API_KEY',
+          models: ['gpt-5.4', 'custom/model'],
+        },
+      },
+    });
+    expect(await readFile(credentialPath, 'utf8')).toBe(
+      `# existing entry\r\nexport RETAINED_KEY="another-secret"\r\nSATURN_PROVIDER_OPENAI_API_KEY=${secret}\r\n`,
+    );
+    expect(await readdir(home)).toEqual([
+      '.config-write.lock',
+      'config.toml',
+      'credentials.env',
+      'workspace',
+    ]);
+    expect((await stat(path.join(home, '.config-write.lock'))).size).toBe(0);
+    if (process.platform !== 'win32') expect((await stat(credentialPath)).mode & 0o777).toBe(0o600);
+    const credentials = await resolveCredentialMap(root, env);
+    expect(credentials.values.get('SATURN_PROVIDER_OPENAI_API_KEY')).toBe(secret);
+    expect(credentials.secrets).toContain(secret);
+  });
+
+  it('lists layered and legacy configurations and reports credentials without revealing them', async () => {
+    await writeFile(configPath, legacy);
+    await writeFile(
+      path.join(home, 'credentials.toml'),
+      'version = 1\n[credentials]\nLEGACY_KEY = "legacy-secret"\n',
+    );
+    await run(...loginArgs('relay'), '--default', 'gpt-5.4');
+    const output = await run('list');
+    expect(output).toContain('old · 已配置');
+    expect(output).toContain('relay/gpt-5.4 · 当前默认 · 已配置');
+    expect(output).not.toContain(secret);
+    expect(output).not.toContain('legacy-secret');
+    await run('remove', 'relay', '--keep-config');
+    expect(await run('list')).toContain('relay/gpt-5.4 · 当前默认 · 缺少密钥');
+  });
+
+  it('keeps config byte-for-byte with --keep-config and repairs references on removal', async () => {
+    await writeFile(configPath, legacy);
+    await run(...loginArgs('relay'), '--default', 'custom/model');
+    const config =
+      (await readFile(configPath, 'utf8')) +
+      '\n[task_profiles]\nplan = "relay/custom/model"\nreview = "old"\n';
+    await writeFile(configPath, config);
+    const credential = await readFile(credentialPath, 'utf8');
+    await writeFile(credentialPath, `  export   ${credential}`);
+    await run('remove', 'relay', '--keep-config');
+    expect(await readFile(configPath, 'utf8')).toBe(config);
+    expect(await readFile(credentialPath, 'utf8')).toBe('');
+    await run('remove', 'relay');
+    expect(parse(await readFile(configPath, 'utf8'))).toEqual({
+      ...parse(legacy),
+      providers: {},
+      task_profiles: { review: 'old' },
+    });
+  });
+
+  it('retains unrelated sections after removing the last provider', async () => {
+    await run(...loginArgs('relay'));
+    await run('remove', 'relay');
+    expect(parse(await readFile(configPath, 'utf8'))).toEqual({ version: 1, providers: {} });
+    expect(await run('list')).toBe('还没有 AI 服务。运行 saturn provider add 开始设置。');
+  });
+
+  it('preserves existing overrides and the default during subsequent noninteractive logins', async () => {
+    await run(...loginArgs('one'));
+    await writeFile(
+      configPath,
+      (await readFile(configPath, 'utf8')) +
+        '\n[providers.one.model_overrides."gpt-5.4"]\ncontext_window = 42000\n',
+    );
+    await run(...loginArgs('one', 'rotated-fixture'));
+    await run(...loginArgs('two', 'second-fixture'));
+    expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
+      default_profile: 'one/gpt-5.4',
+      providers: { one: { model_overrides: { 'gpt-5.4': { context_window: 42000 } } }, two: {} },
+    });
+    expect(await readFile(credentialPath, 'utf8')).not.toContain(secret);
+  });
+
+  it('serializes concurrent writers without losing another provider or credential', async () => {
+    await Promise.all([run(...loginArgs('one')), run(...loginArgs('two', 'second-fixture'))]);
+    expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({ providers: { one: {}, two: {} } });
+    const credentials = await resolveCredentialMap(root, env);
+    expect(credentials.values.get('SATURN_PROVIDER_ONE_API_KEY')).toBe(secret);
+    expect(credentials.values.get('SATURN_PROVIDER_TWO_API_KEY')).toBe('second-fixture');
+  });
+
+  it('serializes provider login and ordinary settings updates through the same config lock', async () => {
+    await writeFile(configPath, legacy);
+    const lock = new DatabaseSync(path.join(home, '.config-write.lock'));
+    try {
+      lock.exec('BEGIN IMMEDIATE');
+      await expect(run(...loginArgs('relay'))).rejects.toMatchObject({
+        detail: 'Another auth update is in progress in SATURN_HOME.',
+        code: 'INVALID_CONFIG',
+      });
+      expect(await readFile(configPath, 'utf8')).toBe(legacy);
+      await expect(stat(credentialPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      lock.close();
+    }
+
+    await Promise.all([
+      run(...loginArgs('relay')),
+      syncUserConfigDefaults({ reasoningEffort: 'high' }, { env }),
+    ]);
+    expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
+      providers: { relay: {} },
+      run_defaults: { max_total_tokens: 123, reasoning_effort: 'high' },
+    });
+    expect((await resolveCredentialMap(root, env)).values.get('SATURN_PROVIDER_RELAY_API_KEY')).toBe(secret);
+  }, 10_000);
+
+  it('rejects profile collisions before writing either file', async () => {
+    const existing = legacy
+      .replaceAll('"old"', '"relay/gpt-5.4"')
+      .replace('[profiles.old]', '[profiles."relay/gpt-5.4"]');
+    await writeFile(configPath, existing);
+    await expect(run(...loginArgs('relay'))).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
+    expect(await readFile(configPath, 'utf8')).toBe(existing);
+    await expect(stat(credentialPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('saves only the chosen model using a hidden key', async () => {
+    const question = vi
+      .fn()
+      .mockResolvedValueOnce(String(providerPresets.findIndex((preset) => preset.id === 'custom') + 1))
+      .mockResolvedValueOnce('https://relay.example/v1')
+      .mockResolvedValueOnce(secret)
+      .mockResolvedValueOnce('2');
+    const close = vi.fn();
+    const writeLine = vi.fn();
+    const probe = vi.fn<typeof probeProviderEndpoint>().mockResolvedValue({
+      protocol: 'openai-responses',
+      confidence: 'detected',
+      models: [
+        { id: 'doubao-seedream-5-5-261028' },
+        { id: 'gpt-5.4', contextWindow: 1048576, textOutput: true },
+        { id: 'fixture-vector', textOutput: false },
+        {
+          id: 'custom/model',
+          contextWindow: 272000,
+          reasoningModel: true,
+          reasoningEfforts: ['low', 'medium', 'high'],
+          defaultReasoningEffort: 'medium',
+          pricing: { inputPerMillion: 0.3, outputPerMillion: 1.2 },
+          priceSource: 'models.dev-estimate',
+        },
+      ],
+    });
+    await runProviderCommand(['add'], {
+      env,
+      root,
+      probe,
+      prices: async (_, models) => models,
+      testModel: vi.fn(),
+      prompt: { question, close },
+      writeLine,
+    });
+    expect(question).toHaveBeenCalledWith('EndPoint: ');
+    expect(question).toHaveBeenCalledWith('API Key: ', true);
+    expect(close).toHaveBeenCalledOnce();
+    const output = JSON.stringify(writeLine.mock.calls);
+    expect(output).toContain('gpt-5.4');
+    expect(output).toContain('custom/model');
+    expect(output).toContain('1M');
+    expect(output).toContain('272k  ≈$0.3/$1.2');
+    expect(output).not.toMatch(/seedream|fixture-vector|暂不支持|视觉输入/);
+    expect(output).not.toContain(secret);
+    expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
+      default_profile: 'custom-1/custom/model',
+      providers: {
+        'custom-1': {
+          protocol: 'openai-responses',
+          models: ['custom/model'],
+          model_overrides: {
+            'custom/model': {
+              context_window: 272000,
+              reasoning_model: true,
+              reasoning_efforts: ['low', 'medium', 'high'],
+              default_reasoning_effort: 'medium',
+            },
+          },
+        },
+      },
+    });
+    const savedConfig = await readFile(configPath, 'utf8');
+    expect(savedConfig).not.toMatch(/input_per_million|gpt-5\.4/);
+  });
+
+  it('preserves manually configured reasoning options when provider add rediscovers the model', async () => {
+    await run(...loginArgs('relay'));
+    await writeFile(
+      configPath,
+      (await readFile(configPath, 'utf8')) +
+        '\n[providers.relay.model_overrides."gpt-5.4"]\nreasoning_model = true\n' +
+        'reasoning_efforts = ["low", "max"]\ndefault_reasoning_effort = "max"\n',
+    );
+    const probe = vi.fn<typeof probeProviderEndpoint>().mockResolvedValue({
+      protocol: 'openai-responses',
+      confidence: 'detected',
+      models: [
+        {
+          id: 'gpt-5.4',
+          reasoningModel: true,
+          reasoningEfforts: ['low', 'medium', 'high'],
+          defaultReasoningEffort: 'medium',
+        },
+      ],
+    });
+    await runProviderCommand(['add', 'relay', '--base-url', 'https://example.invalid/v1'], {
+      env,
+      root,
+      probe,
+      prices: async (_, models) => models,
+      prompt: { question: vi.fn().mockResolvedValue(secret), chooseMany: async () => [0], close() {} },
+      writeLine: () => {},
+    });
+    expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
+      providers: {
+        relay: {
+          model_overrides: {
+            'gpt-5.4': {
+              reasoning_model: true,
+              reasoning_efforts: ['low', 'max'],
+              default_reasoning_effort: 'max',
+            },
+          },
+        },
+      },
+    });
+  });
+
+  it('writes only checked models and keeps the first checked model as the default', async () => {
+    const probe = vi.fn<typeof probeProviderEndpoint>().mockResolvedValue({
+      protocol: 'openai-responses',
+      confidence: 'detected',
+      models: [
+        { id: 'first', contextWindow: 32000 },
+        { id: 'unselected', contextWindow: 64000 },
+        { id: 'third', contextWindow: 272000 },
+      ],
+    });
+    const chooseMany = vi.fn().mockResolvedValue([2, 0]);
+    const question = vi.fn().mockResolvedValue(secret);
+    const testModel = vi.fn().mockResolvedValue(undefined);
+    await runProviderCommand(['add', 'relay', '--base-url', 'https://example.invalid/v1'], {
+      env,
+      root,
+      probe,
+      prices: async (_, models) => models,
+      testModel,
+      prompt: { question, chooseMany, close() {} },
+      writeLine: () => {},
+    });
+    const config = parse(await readFile(configPath, 'utf8'));
+    expect(config).toMatchObject({
+      default_profile: 'relay/third',
+      providers: {
+        relay: {
+          models: ['third', 'first'],
+          model_overrides: {
+            first: { context_window: 32000 },
+            third: { context_window: 272000 },
+          },
+        },
+      },
+    });
+    expect(JSON.stringify(config)).not.toContain('unselected');
+    expect(testModel).not.toHaveBeenCalled();
+  });
+
+  it('verifies a text reply before reporting that the model works', async () => {
+    const request = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ status: 'completed', output: [] }))
+      .mockResolvedValueOnce(
+        Response.json({
+          status: 'completed',
+          output: [{ type: 'message', content: [{ type: 'output_text', text: 'OK' }] }],
+        }),
+      );
+    vi.stubGlobal('fetch', request);
+    try {
+      await expect(testModel('https://fixture.invalid/v1', secret, 'demo')).rejects.toThrow();
+      await expect(testModel('https://fixture.invalid/v1', secret, 'demo')).resolves.toBeUndefined();
+      expect(request.mock.calls[1]?.[0]).toBe('https://fixture.invalid/v1/responses');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([
+    {
+      protocol: 'openai-chat',
+      path: '/chat/completions',
+      headers: { authorization: 'Bearer ' + secret },
+      body: { model: 'demo', messages: [{ role: 'user', content: 'Reply OK.' }] },
+      interim: { choices: [{ message: { reasoning_content: 'Thinking' } }] },
+      reply: { choices: [{ message: { content: 'OK' } }] },
+    },
+    {
+      protocol: 'anthropic',
+      path: '/messages',
+      headers: { 'x-api-key': secret, 'anthropic-version': '2023-06-01' },
+      body: { model: 'demo', messages: [{ role: 'user', content: 'Reply OK.' }] },
+      interim: { content: [{ type: 'thinking', thinking: 'Thinking' }] },
+      reply: { content: [{ type: 'text', text: 'OK' }] },
+    },
+    {
+      protocol: 'gemini',
+      path: '/models/demo:generateContent',
+      headers: { 'x-goog-api-key': secret },
+      body: { contents: [{ role: 'user', parts: [{ text: 'Reply OK.' }] }] },
+      interim: { candidates: [{ content: { parts: [{ thought: true, text: 'Thinking' }] } }] },
+      reply: { candidates: [{ content: { parts: [{ text: 'OK' }] } }] },
+    },
+  ])(
+    'saves, uses, and tests a configured $protocol provider',
+    async ({ protocol, path, headers, body, interim, reply }) => {
+      await run(
+        'add',
+        'relay',
+        '--base-url',
+        'https://relay.example/v1',
+        '--protocol',
+        protocol,
+        '--models',
+        'demo',
+        '--api-key',
+        secret,
+        '--no-probe',
+      );
+      expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
+        providers: { relay: { protocol } },
+      });
+      expect(await run('list')).toContain('relay/demo · 当前默认 · 已配置');
+      expect(await run('use', 'relay/demo')).toContain('已设置默认模型');
+      const request = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(Response.json(interim))
+        .mockResolvedValueOnce(Response.json(reply));
+      vi.stubGlobal('fetch', request);
+      try {
+        await expect(run('test', 'relay/demo')).rejects.toMatchObject({
+          code: 'INVALID_CONFIG',
+          detail: '模型没有返回有效的对话响应，请更换模型或检查服务地址。',
+        });
+        expect(await run('test', 'relay/demo')).toContain('模型连接测试通过');
+        const [url, sent] = request.mock.calls[1]!;
+        expect(url).toBe('https://relay.example/v1' + path);
+        expect(sent).toMatchObject({ method: 'POST', redirect: 'error' });
+        const actualHeaders = new Headers(sent?.headers);
+        for (const [name, value] of Object.entries(headers)) expect(actualHeaders.get(name)).toBe(value);
+        expect(JSON.parse(String(sent?.body))).toMatchObject(body);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it('retains an environment reference without copying its secret', async () => {
+    env.TENANT_KEY = secret;
+    await run('add', 'openai', '--credential-ref', 'env:TENANT_KEY', '--models', 'demo', '--no-probe');
+    expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
+      providers: { openai: { credential_ref: 'env:TENANT_KEY' } },
+    });
+    await expect(stat(credentialPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it.each([
+    { name: 'uses the proxy', overrides: {}, proxied: true },
+    { name: 'honors NO_PROXY', overrides: { NO_PROXY: '127.0.0.1' }, proxied: false },
+    { name: 'honors explicit opt-out', overrides: { NODE_USE_ENV_PROXY: '0' }, proxied: false },
+  ])(
+    'tests a configured provider when the CLI $name',
+    async ({ overrides, proxied }) => {
+      const requests: string[] = [];
+      const tunneled = new WeakSet();
+      await using server = createServer(async (request, response) => {
+        const target = request.url ?? '/';
+        const viaProxy = !target.startsWith('/') || tunneled.has(request.socket);
+        requests.push(
+          `${viaProxy ? 'proxy' : 'direct'} ${request.method} ${new URL(target, 'http://127.0.0.1').pathname}`,
+        );
+        response.setHeader('Content-Type', 'application/json');
+        response.setHeader('Connection', 'close');
+        response.end(
+          JSON.stringify({
+            status: 'completed',
+            output: [{ type: 'message', content: [{ type: 'output_text', text: 'OK' }] }],
+          }),
+        );
+      });
+      server.on('connect', (_request, socket, head) => {
+        // Answer the tunnel request, then serve the provider on that same connection.
+        tunneled.add(socket);
+        socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        if (head.length) socket.unshift(head);
+        server.emit('connection', socket);
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      const entry = fileURLToPath(new URL('../dist/index.js', import.meta.url));
+      const childEnv = Object.fromEntries(
+        Object.entries(process.env).filter(
+          ([name]) => !/^(?:https?_proxy|no_proxy|node_options|node_use_env_proxy)$/i.test(name),
+        ),
+      );
+      const { stdout } = await promisify(execFile)(
+        process.execPath,
+        [
+          entry,
+          'provider',
+          'add',
+          'relay',
+          '--base-url',
+          endpoint,
+          '--api-key',
+          secret,
+          '--models',
+          'demo',
+          '--json',
+        ],
+        { cwd: root, env: { ...childEnv, ...env, HTTP_PROXY: endpoint, ...overrides }, timeout: 20_000 },
+      );
+      expect(JSON.parse(stdout).result).toMatchObject({ provider: 'relay', models: ['demo'], tested: false });
+      expect(requests).toEqual([]);
+      const tested = await promisify(execFile)(
+        process.execPath,
+        [entry, 'provider', 'test', 'relay/demo', '--json'],
+        { cwd: root, env: { ...childEnv, ...env, HTTP_PROXY: endpoint, ...overrides }, timeout: 20_000 },
+      );
+      expect(JSON.parse(tested.stdout).result).toMatchObject({ tested: true });
+      expect(requests).toEqual([`${proxied ? 'proxy' : 'direct'} POST /responses`]);
+    },
+    25_000,
+  );
+
+  function execute(...args: string[]) {
+    const entry = fileURLToPath(new URL('../dist/index.js', import.meta.url));
+    return execFileSync(process.execPath, [entry, ...args], {
+      env: { ...process.env, ...env },
+      cwd: root,
+      encoding: 'utf8',
+    });
+  }
+
+  it('shares help across aliases and preserves MCP command arguments', () => {
+    const help = execute('--help');
+    expect(help).toContain('saturn mcp');
+    expect(help).toContain('saturn config');
+    expect(help).not.toContain('command-id');
+    expect(execute('help')).toBe(help);
+    expect(execute('-h')).toBe(help);
+    expect(execute('help', 'provider')).toBe(execute('provider', '--help'));
+    expect(execute('help', 'mcp')).toBe(execute('mcp', '--help'));
+    expect(execute('help', 'mcp', 'add')).toBe(execute('-C', root, 'mcp', 'add', '-h'));
+    expect(JSON.parse(execute('--json', 'mcp', 'add', '--help')).result.help).toBe(
+      execute('mcp', 'add', '--help').trimEnd(),
+    );
+    expect(execute('mcp', 'add', 'test-command', 'test-program', '--help')).toContain('Added MCP server');
+    expect(execute('mcp', 'get', 'test-command', '--json')).toContain('--help');
+    expect(execute('--advanced-help')).toContain('--command-id');
+  }, 30_000);
+
+  it('routes provider commands before workspace commands', () => {
+    expect(execute('provider', ...loginArgs('routed'))).toContain('已保存 AI 服务');
+    const list = execute('-C', root, 'provider', 'list');
+    expect(list).toContain('routed');
+    expect(JSON.parse(execute('--json', 'provider', 'list')).result).toHaveLength(2);
+    expect(execute('provider', 'use', 'routed/custom/model')).toContain('已设置默认模型');
+    expect(list).not.toContain(secret);
+    expect(execute('provider', 'remove', 'routed')).toContain('已删除服务');
+  }, 30_000);
+});

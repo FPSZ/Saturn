@@ -1,0 +1,242 @@
+const ANSI_ESCAPE = /\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07]*?(?:\x07|\x1b\\))/g;
+const graphemes = new Intl.Segmenter();
+const emojiPresentation = new RegExp('^\\p{RGI_Emoji}$', 'v');
+const printableAscii = /^[\x20-\x7e]*$/;
+const SGR_RESET = '\x1b[0m';
+
+export function terminalColorEnabled(override?: boolean): boolean {
+  if (override !== undefined) return override;
+  return Boolean(process.stdout.isTTY) && !process.env.NO_COLOR;
+}
+
+export function paintSgr(code: string, text: string, colored: boolean): string {
+  return colored ? `\x1b[${code}m${text}${SGR_RESET}` : text;
+}
+
+export function createTerminalPainter(override?: boolean) {
+  const paint = (code: string, text: string) => paintSgr(code, text, terminalColorEnabled(override));
+  return {
+    get colored() {
+      return terminalColorEnabled(override);
+    },
+    bold: (text: string) => paint('1', text),
+    dim: (text: string) => paint('2', text),
+    dimItalic: (text: string) => paint('2;3', text),
+    thinkingItalic: (text: string) => paint('3;38;2;168;178;195', text),
+    light: (text: string) => paint('38;2;226;232;240', text),
+    cyan: (text: string) => paint('36', text),
+    brightCyan: (text: string) => paint('96', text),
+    green: (text: string) => paint('32', text),
+    yellow: (text: string) => paint('33', text),
+    gold: (text: string) => paint('1;33', text),
+    red: (text: string) => paint('31', text),
+    magenta: (text: string) => paint('35', text),
+    white: (text: string) => paint('97', text),
+    whiteBold: (text: string) => paint('1;97', text),
+  };
+}
+
+export type TerminalPainter = ReturnType<typeof createTerminalPainter>;
+
+export function segmentGraphemes(text: string) {
+  return graphemes.segment(text);
+}
+
+export function stripAnsi(text: string): string {
+  return text.replace(ANSI_ESCAPE, '');
+}
+
+function isZeroWidthCodePoint(cp: number): boolean {
+  return (
+    cp < 0x20 ||
+    (cp >= 0x7f && cp < 0xa0) ||
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x1ab0 && cp <= 0x1aff) ||
+    (cp >= 0x1dc0 && cp <= 0x1dff) ||
+    (cp >= 0x200b && cp <= 0x200f) ||
+    (cp >= 0x2028 && cp <= 0x202e) ||
+    (cp >= 0x2060 && cp <= 0x206f) ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    (cp >= 0xfe20 && cp <= 0xfe2f) ||
+    cp === 0xfeff
+  );
+}
+
+function isWideCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    cp === 0x2329 ||
+    cp === 0x232a ||
+    (cp >= 0x2e80 && cp <= 0x303e) ||
+    (cp >= 0x3040 && cp <= 0x3247) ||
+    (cp >= 0x3250 && cp <= 0x4dbf) ||
+    (cp >= 0x4e00 && cp <= 0xa4c6) ||
+    (cp >= 0xa960 && cp <= 0xa97c) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe19) ||
+    (cp >= 0xfe30 && cp <= 0xfe6b) ||
+    (cp >= 0xff01 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1b000 && cp <= 0x1b001) ||
+    (cp >= 0x1f200 && cp <= 0x1f251) ||
+    (cp >= 0x1f300 && cp <= 0x1f9ff) ||
+    (cp >= 0x1fa00 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x2fffd) ||
+    (cp >= 0x30000 && cp <= 0x3fffd)
+  );
+}
+
+function charDisplayWidth(ch: string): number {
+  const cp = ch.codePointAt(0);
+  if (cp === undefined || isZeroWidthCodePoint(cp)) return 0;
+  return isWideCodePoint(cp) ? 2 : 1;
+}
+
+export function* displayGraphemes(text: string) {
+  if (printableAscii.test(text)) {
+    for (let index = 0; index < text.length; index++) yield { index, segment: text[index]!, width: 1 };
+    return;
+  }
+  for (const { index, segment } of segmentGraphemes(text)) {
+    let width = 0;
+    if (emojiPresentation.test(segment)) width = 2;
+    else for (const ch of segment) width += charDisplayWidth(ch);
+    yield { index, segment, width };
+  }
+}
+
+export function stringDisplayWidth(text: string): number {
+  const visible = stripAnsi(text);
+  if (printableAscii.test(visible)) return visible.length;
+  let width = 0;
+  for (const grapheme of displayGraphemes(visible)) width += grapheme.width;
+  return width;
+}
+
+function* displayTokens(text: string) {
+  const escapes = text.matchAll(ANSI_ESCAPE);
+  let escape = escapes.next().value;
+  const visible = escape ? stripAnsi(text) : text;
+  let hidden = 0;
+  for (const { index, segment, width } of displayGraphemes(visible)) {
+    // Standalone controls keep their original position at a wrapping boundary.
+    while (escape && escape.index === index + hidden) {
+      yield { end: escape.index + escape[0].length, width: 0, hasAnsi: true };
+      hidden += escape[0].length;
+      escape = escapes.next().value;
+    }
+    const hiddenBefore = hidden;
+    const end = index + segment.length;
+    while (escape && escape.index < end + hidden) {
+      hidden += escape[0].length;
+      escape = escapes.next().value;
+    }
+    yield { end: end + hidden, width, hasAnsi: hidden !== hiddenBefore };
+  }
+  while (escape) {
+    yield { end: escape.index + escape[0].length, width: 0, hasAnsi: true };
+    escape = escapes.next().value;
+  }
+}
+
+export function truncateDisplay(text: string, maxWidth: number): string {
+  if (maxWidth <= 0) return '';
+  let width = 0;
+  let end = 0;
+  let hasAnsi = false;
+  for (const token of displayTokens(text)) {
+    if (width + token.width > maxWidth) return text.slice(0, end) + (hasAnsi ? SGR_RESET : '');
+    end = token.end;
+    width += token.width;
+    hasAnsi ||= token.hasAnsi;
+  }
+  return text;
+}
+
+export function truncateMiddle(text: string, maxWidth: number): string {
+  if (stringDisplayWidth(text) <= maxWidth) return text;
+  if (maxWidth <= 3) return truncateDisplay(text, maxWidth);
+  return abbreviateMiddle(stripAnsi(text), maxWidth, '...');
+}
+
+function abbreviateMiddle(text: string, maxWidth: number, marker: string): string {
+  const characters = [...displayGraphemes(text)];
+  const remaining = maxWidth - stringDisplayWidth(marker);
+  const leftBudget = Math.max(1, Math.floor(remaining * 0.4));
+  const rightBudget = Math.max(0, remaining - leftBudget);
+  let left = '';
+  let lw = 0;
+  for (const { segment, width } of characters) {
+    if (lw + width > leftBudget) break;
+    left += segment;
+    lw += width;
+  }
+  let right = '';
+  let rw = 0;
+  for (let i = characters.length - 1; i >= 0; i--) {
+    const { segment, width } = characters[i]!;
+    if (rw + width > rightBudget) break;
+    right = segment + right;
+    rw += width;
+  }
+  return left + marker + right;
+}
+
+export function truncateDisplayPath(text: string, maxWidth: number): string {
+  if (stringDisplayWidth(text) <= maxWidth) return text;
+  if (maxWidth <= 1) return truncateDisplay(text, maxWidth);
+  const lastSeparator = Math.max(text.lastIndexOf('/'), text.lastIndexOf('\\'));
+  if (lastSeparator > 0) {
+    const tail = text.slice(lastSeparator);
+    const tailWidth = stringDisplayWidth(tail);
+    if (tailWidth <= maxWidth - 3) {
+      const leftBudget = maxWidth - 1 - tailWidth;
+      let prefix = truncateDisplay(text.slice(0, lastSeparator), leftBudget);
+      const separator = Math.max(prefix.lastIndexOf('/'), prefix.lastIndexOf('\\'));
+      const parent = prefix.slice(0, separator + 1);
+      if (stringDisplayWidth(parent) >= Math.ceil(leftBudget / 2)) prefix = parent;
+      if (prefix) return `${prefix}…${tail}`;
+    }
+  }
+  return abbreviateMiddle(text, maxWidth, '…');
+}
+
+// Offsets refer to the original string, excluding hard newlines. Soft marks a continuation row.
+export function* wrapDisplayRanges(text: string, maxWidth: number) {
+  const limit = Math.max(1, maxWidth);
+  let paragraphStart = 0;
+  for (const paragraph of text.split('\n')) {
+    let start = paragraphStart;
+    let end = paragraphStart;
+    let lineWidth = 0;
+    for (const { end: tokenEnd, width } of displayTokens(paragraph)) {
+      if (lineWidth > 0 && width > 0 && lineWidth + width > limit) {
+        yield { start, end, soft: start !== paragraphStart };
+        start = end;
+        lineWidth = 0;
+      }
+      end = paragraphStart + tokenEnd;
+      lineWidth += width;
+    }
+    yield { start, end, soft: start !== paragraphStart };
+    paragraphStart = end + 1;
+  }
+}
+
+export function wrapTextByWidth(text: string, maxWidth: number, softWraps?: Set<number>): string[] {
+  const normalized = text.replace(/\r\n?/g, '\n').replace(/\t/g, '  ');
+  const out: string[] = [];
+  for (const { start, end, soft } of wrapDisplayRanges(normalized, maxWidth)) {
+    if (soft) softWraps?.add(out.length);
+    out.push(normalized.slice(start, end));
+  }
+  return out;
+}
+
+export function padEndDisplay(text: string, width: number): string {
+  const current = stringDisplayWidth(text);
+  if (current >= width) return text;
+  return text + ' '.repeat(width - current);
+}

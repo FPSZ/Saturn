@@ -1,0 +1,183 @@
+import {
+  contextExtensionRefPattern,
+  isEventPosition,
+  normalizeProviderProtocol,
+  providerProtocolInputs,
+} from '@saturn-universe/core';
+import type {
+  HostSandboxStatus,
+  ModelPricing,
+  ModeSummary,
+  PermissionMode,
+  ProviderProtocol,
+} from '@saturn-universe/core';
+import { z } from 'zod';
+import type { DiscoveredSkillSummary } from './skills.js';
+import { modelDisplaySchema, modelPricingSchema } from './wire-shapes.js';
+import type { Assert, Equal, ModelDisplay, Wire } from './wire-shapes.js';
+
+interface HostModelDisplay extends Partial<ModelDisplay> {
+  readonly reasoningModel?: boolean;
+  readonly reasoningEfforts?: readonly string[];
+  readonly contextWindow?: number;
+}
+
+export interface HostProfileSummary extends HostModelDisplay {
+  readonly name: string;
+  readonly defaultReasoningEffort?: string | null;
+  readonly providerId?: string;
+  readonly protocol?: ProviderProtocol;
+  readonly pricingSource?: 'builtin';
+  readonly pricing?: ModelPricing;
+  readonly baseURL?: string;
+  readonly ready?: boolean;
+}
+
+export interface HostMcpServerSummary {
+  readonly id: string;
+  readonly scope?: 'user' | 'project' | 'workspace' | 'explicit';
+  readonly transport?: 'stdio' | 'http';
+  readonly discovery: 'ready' | 'unavailable' | 'auth_required' | 'trust_required' | 'pending_trust';
+  readonly toolCount: number;
+  readonly error?: string;
+}
+
+interface HostStatusFields extends HostModelDisplay {
+  readonly epoch: number;
+  readonly cursor: string;
+  readonly configSource?: string;
+  readonly workspaceTools?: boolean;
+  readonly defaultProfile?: string;
+  readonly selectedProfile?: string;
+  readonly taskProfiles?: Readonly<Record<string, string>>;
+  readonly profiles?: readonly HostProfileSummary[];
+  readonly activeMode: ModeSummary;
+  readonly availableModes: readonly ModeSummary[];
+  readonly sandbox?: HostSandboxStatus;
+  readonly boardUrl?: string;
+  readonly modes?: readonly string[];
+  readonly skills?: readonly string[];
+  readonly discoveredSkills?: readonly DiscoveredSkillSummary[];
+  readonly mcpServers?: readonly HostMcpServerSummary[];
+  readonly teamPresets?: readonly string[];
+  readonly runDefaults?: {
+    readonly permissionMode?: PermissionMode;
+    readonly reasoningEffort?: string;
+    readonly workerReasoningEffort?: string;
+    readonly modeRef?: string;
+  };
+}
+
+export type HostStatusSnapshot = HostStatusFields & Readonly<Record<string, unknown>>;
+
+const strings = z.array(z.string());
+const modelDisplay = {
+  ...modelDisplaySchema.partial({ modelId: true }).shape,
+  reasoningModel: z.boolean().optional(),
+  reasoningEfforts: strings.optional(),
+  contextWindow: z.number().optional(),
+};
+const modeSummary = z.object({
+  ref: z.string().regex(contextExtensionRefPattern),
+  displayName: z.string(),
+  description: z.string(),
+});
+const hostStatus = z.object({
+  epoch: z.number().int().positive(),
+  cursor: z.custom<string>(isEventPosition),
+  configSource: z.string().optional(),
+  workspaceTools: z.boolean().optional(),
+  defaultProfile: z.string().optional(),
+  selectedProfile: z.string().optional(),
+  taskProfiles: z.record(z.string(), z.string()).optional(),
+  ...modelDisplay,
+  profiles: z
+    .array(
+      z.object({
+        name: z.string(),
+        providerId: z.string().optional(),
+        protocol: z.enum(providerProtocolInputs).transform(normalizeProviderProtocol).optional(),
+        ...modelDisplay,
+        defaultReasoningEffort: z.string().nullable().optional(),
+        pricingSource: z.literal('builtin').optional(),
+        pricing: modelPricingSchema.optional(),
+        baseURL: z.string().optional(),
+        ready: z.boolean().optional(),
+      }),
+    )
+    .optional(),
+  activeMode: modeSummary,
+  availableModes: z.array(modeSummary),
+  sandbox: z
+    .object({
+      backend: z.enum(['host', 'docker', 'gvisor', 'sysbox']),
+      scope: z.enum(['none', 'per_run_and_worker']),
+      state: z.enum(['disabled', 'ready', 'fallback_host', 'unavailable']),
+      image: z.string().optional(),
+      activeContainers: z.number().int().nonnegative(),
+      fallbackActive: z.boolean(),
+      reason: z.string().optional(),
+    })
+    .optional(),
+  boardUrl: z.string().optional(),
+  modes: strings.optional(),
+  skills: strings.optional(),
+  discoveredSkills: z
+    .array(
+      z.object({
+        name: z.string(),
+        description: z.string(),
+        scope: z.enum(['project', 'user', 'mode', 'config']),
+        source: z.string(),
+        resources: strings,
+        ref: z.string().optional(),
+        license: z.string().optional(),
+        compatibility: z.string().optional(),
+        allowedTools: z.string().optional(),
+        indexedBySecurityPlugin: z.boolean().optional(),
+      }),
+    )
+    .optional(),
+  mcpServers: z
+    .array(
+      z.object({
+        id: z.string(),
+        scope: z.enum(['user', 'project', 'workspace', 'explicit']).optional(),
+        transport: z.enum(['stdio', 'http']).optional(),
+        discovery: z.enum(['ready', 'unavailable', 'auth_required', 'trust_required', 'pending_trust']),
+        toolCount: z.number().int().nonnegative(),
+        error: z.string().optional(),
+      }),
+    )
+    .optional(),
+  teamPresets: strings.optional(),
+  runDefaults: z
+    .object({
+      permissionMode: z.enum(['strict', 'default', 'full']).optional(),
+      reasoningEffort: z.string().optional(),
+      workerReasoningEffort: z.string().optional(),
+      modeRef: z.string().optional(),
+    })
+    .optional(),
+});
+
+export type HostStatusSchemaMatchesFields = Assert<
+  Equal<Wire<z.output<typeof hostStatus>>, Wire<HostStatusFields>>
+>;
+
+export function parseHostStatusResult(value: unknown): HostStatusSnapshot | undefined {
+  const parsed = hostStatus.safeParse(value);
+  if (!parsed.success) return undefined;
+  const { activeMode, availableModes } = parsed.data;
+  const catalog = new Map(availableModes.map((mode) => [mode.ref, mode]));
+  const available = catalog.get(activeMode.ref);
+  if (
+    catalog.size !== availableModes.length ||
+    !available ||
+    available.displayName !== activeMode.displayName ||
+    available.description !== activeMode.description
+  )
+    return undefined;
+  // Retain extension fields for callers that consume the full status object.
+  return value as HostStatusSnapshot;
+}

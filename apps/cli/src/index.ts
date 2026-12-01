@@ -1,0 +1,411 @@
+#!/usr/bin/env node
+import { spawn } from 'node:child_process';
+import http from 'node:http';
+import { parseArgs } from 'node:util';
+import { contextExtensionRefPattern, modeSelectorPattern } from '@saturn-universe/protocol';
+import { workspaceRoot } from './client.js';
+import { AuthError, CliError, UsageError, exitCode, formatDiagnosticReference } from './cli-diagnostics.js';
+import { argumentsFor, execute, knownSubcommands } from './commands.js';
+import { helpTarget, requestedHelp } from './cli-help.js';
+import { attach } from './attach.js';
+import { sendHostCommand } from './host-command.js';
+import { buildHostSpawnEnv, ensureHost, resolveHostEntry, shouldEnableEnvProxy } from './host-launcher.js';
+import { renderModelFailure } from './renderer.js';
+import { runConfigCommand } from './config-cli.js';
+import { startRepl } from './repl.js';
+import type { CliOutput, CliResult } from './results.js';
+import { inspectUserConfig } from './user-config.js';
+
+const argv = process.argv.slice(2);
+if (argv[0] === '--json' && argv.length > 1) argv.push(argv.shift()!);
+const json = argv.includes('--json');
+
+async function executeProvider(args: string[], root?: string): Promise<void> {
+  const { runProviderCommand } = await import('./provider.js');
+  await runProviderCommand(args, root === undefined ? {} : { root });
+}
+
+async function main(): Promise<void> {
+  if (
+    shouldEnableEnvProxy(process.env) &&
+    'setGlobalProxyFromEnv' in http &&
+    typeof http.setGlobalProxyFromEnv === 'function'
+  ) {
+    http.setGlobalProxyFromEnv();
+  }
+
+  const head = argv[0];
+  const help = requestedHelp(stripWorkspaceFlag(argv).rest);
+  if (help !== undefined) {
+    output({ ok: true, result: { help } });
+    return;
+  }
+  if (head === 'auth') throw new AuthError('设置 AI 服务请运行 saturn provider add。', 'USAGE');
+  if (head === 'run' || head === 'session') return runFlagFirst(argv);
+  if (argv[0] === 'host') {
+    await runHostProcess(argv.slice(1));
+    return;
+  }
+
+  if (argv[0] === 'provider') {
+    await executeProvider(argv.slice(1));
+    return;
+  }
+
+  if (argv[0] === 'config') {
+    await runFlagFirst(argv);
+    return;
+  }
+
+  if (argv[0] === 'skill' || argv[0] === 'mcp' || argv[0] === 'sandbox') {
+    await runFlagFirst(argv);
+    return;
+  }
+
+  if (argv.length === 0 || argv[0]!.startsWith('-')) {
+    await runFlagFirst(argv);
+    return;
+  }
+
+  if (knownSubcommands.has(argv[0]!)) {
+    const root = await workspaceRoot(process.cwd());
+    await runSubcommand(root, argv);
+    return;
+  }
+
+  await runSubcommand(await workspaceRoot(argv[0]!), argv.slice(1));
+}
+
+function hasPositionalHostRoot(args: readonly string[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--allow-unsafe-sandbox-fallback') continue;
+    if (['--config', '--profile', '--task-profile', '--mode'].includes(arg)) i++;
+    else if (!arg.startsWith('-')) return true;
+  }
+  return false;
+}
+
+async function runHostProcess(hostArgs: string[]): Promise<void> {
+  const hostEntry = await resolveHostEntry();
+  const resolvedArgs = hasPositionalHostRoot(hostArgs)
+    ? hostArgs
+    : [await workspaceRoot(process.cwd()), ...hostArgs];
+  const child = spawn(process.execPath, [hostEntry, ...resolvedArgs], {
+    stdio: 'inherit',
+    windowsHide: true,
+    env: buildHostSpawnEnv(process.env),
+  });
+  await new Promise<void>((resolve, reject) => {
+    child.once('error', () => reject(new CliError('HOST_UNAVAILABLE')));
+    child.once('close', (code) => {
+      if (code !== null && code !== 0) process.exitCode = code;
+      resolve();
+    });
+  });
+}
+
+function stripWorkspaceFlag(args: readonly string[]): { workspace?: string; rest: string[] } {
+  const rest: string[] = [];
+  let workspace: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--') {
+      rest.push(...args.slice(i));
+      break;
+    }
+    if (arg === '--workspace' || arg === '-C') {
+      const value = args[++i];
+      if (!value || value.startsWith('-')) throw new CliError('USAGE');
+      workspace = value;
+      continue;
+    }
+    if (arg.startsWith('--workspace=')) {
+      workspace = arg.slice('--workspace='.length);
+      if (!workspace) throw new CliError('USAGE');
+      continue;
+    }
+    rest.push(arg);
+  }
+  return { ...(workspace !== undefined ? { workspace } : {}), rest };
+}
+
+async function runFlagFirst(args: string[]): Promise<void> {
+  const stripped = stripWorkspaceFlag(args);
+  const [group, action, ...tail] = stripped.rest;
+  const rootForGroup = () => workspaceRoot(stripped.workspace ?? process.cwd());
+  const tty = process.stdin.isTTY && process.stdout.isTTY && !json;
+  if ((group === 'run' || group === 'session') && (!action || action === 'list' || action === '--json')) {
+    if (tail.some((arg) => arg !== '--json')) throw new CliError('USAGE');
+    const root = await rootForGroup();
+    const workspaces = await sendHostCommand(root, { type: 'workspace.query' });
+    const sessions = workspaces[0]
+      ? await sendHostCommand(root, { type: 'session.list', workspaceId: workspaces[0].id, limit: 50 })
+      : [];
+    const items =
+      group === 'session'
+        ? sessions
+        : sessions
+            .filter((s) => s.latestRunId)
+            .map((s) => ({ id: s.latestRunId, title: s.title, status: s.latestRunStatus }));
+    if (json) process.stdout.write(JSON.stringify({ ok: true, result: items }) + '\n');
+    else {
+      for (const item of items)
+        process.stdout.write(
+          item.title.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ') + ' · ' + item.status + ' · ' + item.id + '\n',
+        );
+      if (!items.length) process.stdout.write('当前工作区还没有记录。\n');
+      if (group === 'session' && tty && !action) {
+        const { pickAction } = await import('./menu.js');
+        const selected = await pickAction('打开对话', ['新建对话', ...sessions.map((s) => s.title), '返回']);
+        if (selected === 0) return startRepl({ workdir: root });
+        const session = sessions[selected - 1];
+        if (session) return startRepl({ workdir: root, sessionId: session.id });
+      }
+    }
+    return;
+  }
+  if (group === 'session' && action === 'new')
+    return runSubcommand(await rootForGroup(), ['session', ...tail]);
+  if (group === 'run' && action && ['show', 'attach', 'cancel', 'wait'].includes(action))
+    return runSubcommand(await rootForGroup(), [action === 'show' ? 'query' : action, ...tail]);
+  if (group && ['config', 'mcp', 'skill', 'sandbox'].includes(group) && !action && tty) {
+    const { manageSettings } = await import('./settings-menu.js');
+    await manageSettings(group, await rootForGroup());
+    return;
+  }
+  if (stripped.rest.length > 0 && knownSubcommands.has(stripped.rest[0]!)) {
+    const root = await workspaceRoot(stripped.workspace ?? process.cwd());
+    await runSubcommand(root, stripped.rest);
+    return;
+  }
+  if (stripped.rest[0] === 'provider') {
+    await executeProvider(stripped.rest.slice(1), stripped.workspace);
+    return;
+  }
+  if (stripped.rest.length > 0 && stripped.rest[0] === 'config') {
+    await runConfigCommand([
+      ...stripped.rest.slice(1),
+      ...(stripped.workspace ? ['--workspace', stripped.workspace] : []),
+    ]);
+    return;
+  }
+  if (stripped.rest[0] === 'skill') {
+    const root = await workspaceRoot(stripped.workspace ?? process.cwd());
+    const { runSkillCommand } = await import('./skill-cli.js');
+    await runSkillCommand(
+      action === '--json' ? ['list', ...stripped.rest.slice(1)] : stripped.rest.slice(1),
+      root,
+    );
+    return;
+  }
+  if (stripped.rest[0] === 'mcp') {
+    const root = await workspaceRoot(stripped.workspace ?? process.cwd());
+    const { runMcpCommand } = await import('./mcp-cli.js');
+    await runMcpCommand(
+      action === '--json' ? ['list', ...stripped.rest.slice(1)] : stripped.rest.slice(1),
+      root,
+    );
+    return;
+  }
+  if (stripped.rest[0] === 'sandbox') {
+    const root = await workspaceRoot(stripped.workspace ?? process.cwd());
+    const { runSandboxCommand } = await import('./sandbox-cli.js');
+    await runSandboxCommand(stripped.rest.slice(1), root);
+    return;
+  }
+
+  let parsed: ReturnType<typeof parseArgs>;
+  try {
+    parsed = parseArgs({
+      args,
+      allowPositionals: true,
+      strict: true,
+      options: {
+        workspace: { type: 'string', short: 'C' },
+        profile: { type: 'string' },
+        'task-profile': { type: 'string' },
+        mode: { type: 'string' },
+        skill: { type: 'string', multiple: true },
+        config: { type: 'string' },
+        session: { type: 'string' },
+        'allow-unsafe-sandbox-fallback': { type: 'boolean' },
+      },
+    });
+  } catch {
+    throw new CliError('USAGE');
+  }
+  if (parsed.positionals.length) throw new CliError('USAGE');
+  const values = parsed.values;
+  const modeRef = typeof values.mode === 'string' ? values.mode : undefined;
+  const skillRefs = Array.isArray(values.skill) ? (values.skill as string[]) : undefined;
+  if (
+    (modeRef !== undefined && !modeSelectorPattern.test(modeRef)) ||
+    skillRefs?.some((ref) => !contextExtensionRefPattern.test(ref))
+  )
+    throw new CliError('USAGE');
+
+  const workdir = await workspaceRoot(
+    typeof values.workspace === 'string' ? values.workspace : process.cwd(),
+  );
+  if (tty && stripped.rest.length === 0) {
+    const inspection = await inspectUserConfig(workdir);
+    if (!inspection.files.workspaceConfig.exists) {
+      const { listProviderLogins } = await import('./auth-config.js');
+      const models = await listProviderLogins(process.env, workdir);
+      if (!models.some((m) => m.selected && m.supported && m.configured)) {
+        const { pickAction } = await import('./menu.js');
+        if ((await pickAction('尚未设置可用的 AI 服务。', ['现在设置', '暂时跳过'])) === 0)
+          await executeProvider(['add'], workdir);
+      }
+    }
+  }
+  await startRepl({
+    workdir,
+    ...(typeof values.config === 'string' ? { config: values.config } : {}),
+    ...(typeof values.profile === 'string' ? { profile: values.profile } : {}),
+    ...(typeof values['task-profile'] === 'string' ? { taskProfile: values['task-profile'] } : {}),
+    ...(modeRef ? { modeRef } : {}),
+    ...(skillRefs ? { skillRefs } : {}),
+    ...(typeof values.session === 'string' ? { sessionId: values.session } : {}),
+    ...(values['allow-unsafe-sandbox-fallback'] ? { allowUnsafeSandboxFallback: true } : {}),
+  });
+}
+
+async function runSubcommand(root: string, subArgv: string[]): Promise<void> {
+  const args = argumentsFor(subArgv);
+  if (args.values['start-host'] && args.name !== 'help' && args.name !== 'shutdown') {
+    await ensureHost(root, {
+      detach: true,
+      ...(args.values.mode ? { mode: String(args.values.mode) } : {}),
+      ...(args.values['allow-unsafe-sandbox-fallback'] ? { allowUnsafeSandboxFallback: true } : {}),
+    });
+  }
+  if (args.name !== 'attach' && args.name !== 'wait') {
+    const result = await execute(root, args);
+    output({ ok: true, commandId: args.commandId, result });
+    if (['query', 'refresh', 'progress'].includes(args.name)) runExit(result);
+    return;
+  }
+  const stop = new AbortController();
+  const detach = () => stop.abort();
+  process.once('SIGINT', detach);
+  process.once('SIGTERM', detach);
+  try {
+    const result = await attach(
+      root,
+      args,
+      (frame) => {
+        if (args.name === 'attach' || !frame.ok) output(frame);
+      },
+      stop.signal,
+    );
+    if (result.detached) {
+      output({ ok: true, type: 'detached', result: { runId: args.runId, cursor: result.cursor } });
+      process.exitCode = 130;
+    } else {
+      if (args.name === 'wait') output({ ok: true, result: { runId: args.runId, ...result } });
+      runExit(result);
+    }
+  } finally {
+    process.off('SIGINT', detach);
+    process.off('SIGTERM', detach);
+  }
+}
+
+function output(value: CliOutput): void {
+  if (json) {
+    process.stdout.write(JSON.stringify(value) + '\n');
+    return;
+  }
+  if (!value.ok) {
+    process.stderr.write(formatDiagnosticReference(value.error) + '\n');
+    return;
+  }
+  const result = value.result;
+  if (result.help) {
+    process.stdout.write(result.help + '\n');
+    return;
+  }
+  if (value.commandId) process.stdout.write('commandId=' + value.commandId + '\n');
+  if (result.runId)
+    process.stdout.write('Run ' + result.runId + (result.status ? ' ' + result.status : '') + '\n');
+  if (result.sessionId) process.stdout.write('Session ' + result.sessionId + '\n');
+  if (result.workspaceId) process.stdout.write('Workspace ' + result.workspaceId + '\n');
+  if (result.cursor !== undefined) process.stdout.write('cursor=' + result.cursor + '\n');
+  if (result.compactionId)
+    process.stdout.write('Compaction ' + result.compactionId + ' replaced=' + result.replacedCount + '\n');
+  if (result.pauseReason) process.stdout.write('Paused: ' + result.pauseReason + '\n');
+  if (result.error) process.stderr.write(formatDiagnosticReference(result.error) + '\n');
+  for (const turn of result.turns ?? []) process.stdout.write('Turn ' + turn.id + ' ' + turn.status + '\n');
+  for (const step of result.steps ?? [])
+    process.stdout.write('Step ' + step.id + ' ' + step.kind + ' ' + step.status + '\n');
+  if (result.plan) {
+    process.stdout.write(`Plan ${result.plan.decision} reason=${result.plan.reason}\n`);
+    if (result.plan.summary) process.stdout.write(`Summary: ${result.plan.summary}\n`);
+  }
+  if (result.concurrency !== undefined) process.stdout.write('Team concurrency=' + result.concurrency + '\n');
+  for (const member of result.members ?? [])
+    process.stdout.write(
+      `Agent ${member.id} ${member.status} session=${member.agentSessionId}${member.parent ? ` parent=${member.parent}` : ''}\n`,
+    );
+  for (const task of result.tasks ?? [])
+    process.stdout.write(`Task ${task.memberId} ${task.status}\n${task.task}\n`);
+  for (const message of result.inbox ?? [])
+    process.stdout.write(
+      `Report ${message.from} -> ${message.to} ${message.readAt ? 'read' : 'unread'} ${message.sentAt}\n${message.text}\n`,
+    );
+  for (const tool of result.tools ?? []) {
+    process.stdout.write('Tool ' + tool.call.id + ' ' + tool.call.toolName + ' ' + tool.status + '\n');
+    if (tool.approval?.status === 'pending')
+      process.stdout.write(
+        'Approval ' + tool.approval.request.approvalId + ' toolCallId=' + tool.call.id + ' pending\n',
+      );
+  }
+  for (const event of result.events ?? []) {
+    if (event.type === 'model.failed' && event.error) {
+      process.stdout.write(`${event.position} ${event.type} ${renderModelFailure(event)}\n`);
+      continue;
+    }
+    process.stdout.write(event.position + ' ' + event.type + (event.text ? '\n' + event.text : '') + '\n');
+    if (event.type === 'run.team.planned' && event.decision)
+      process.stdout.write(`Plan ${event.decision} reason=${event.reason ?? ''}\n`);
+    if (event.type === 'run.team.message.sent' && event.from && event.to)
+      process.stdout.write(`Report ${event.from} -> ${event.to}\n${event.text ?? ''}\n`);
+    if (event.approval)
+      process.stdout.write(
+        'Approval ' + event.approval.approvalId + ' toolCallId=' + event.approval.toolCallId + ' pending\n',
+      );
+    if (event.error) process.stderr.write(formatDiagnosticReference(event.error) + '\n');
+  }
+  if (result.epoch) process.stdout.write('Host epoch=' + result.epoch + '\n');
+  if (result.stopping) process.stdout.write('Host stopping\n');
+}
+
+function runExit(result: Pick<CliResult, 'status'>): void {
+  if (result.status === 'failed') process.exitCode = 4;
+  if (result.status === 'cancelled') process.exitCode = 5;
+}
+
+function errorValue(error: CliError) {
+  return { code: error.code, diagnosticId: error.diagnosticId, retryable: error.retryable };
+}
+
+main().catch((error) => {
+  const safe = error instanceof CliError ? error : new CliError('INVALID_COMMAND');
+  if (json) output({ ok: false, error: errorValue(safe) });
+  else if (error instanceof AuthError || error instanceof UsageError)
+    process.stderr.write(error.detail + '\n');
+  else if (safe.code === 'USAGE') {
+    let target: string[] = [];
+    try {
+      target = helpTarget(stripWorkspaceFlag(argv).rest);
+    } catch {
+      // An invalid workspace argument can prevent command lookup.
+    }
+    process.stderr.write(`参数无法识别。运行 saturn ${[...target, '--help'].join(' ')} 查看用法。\n`);
+  } else if (safe.code === 'HOST_UNAVAILABLE')
+    process.stderr.write('当前工作区尚未连接。运行 saturn 打开工作台后重试。\n');
+  else output({ ok: false, error: errorValue(safe) });
+  process.exitCode = exitCode(safe.code);
+});

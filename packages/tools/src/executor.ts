@@ -1,0 +1,1276 @@
+import {
+  canonicalJson,
+  earlierDeadline,
+  isLimited,
+  reportDiagnostic,
+  resolveSubagentWallTimeMs,
+  RuntimeError,
+  tightenToolPermission,
+  validateArtifactRef,
+  validateStartedRun,
+} from '@saturn-universe/core';
+import { createHash } from 'node:crypto';
+import { z } from 'zod';
+import type {
+  AgentSessionId,
+  ArtifactReader,
+  BudgetUsage,
+  LoggerPort,
+  ToolExecutor,
+  ToolBatchInput,
+  ToolBatchResult,
+  ToolExecution,
+  ToolExecutionReader,
+  ToolPermissionPolicy,
+  ExecutionEnvironmentReader,
+  ExecutionEnvironment,
+  RuntimeStateReader,
+  RuntimeJournal,
+  RuntimeClock,
+  Hash,
+  StepId,
+  AttemptId,
+  ToolContext,
+  ToolResult,
+  ToolOutcome,
+  ToolObservation,
+  ToolAttempt,
+  ToolHandler,
+  ToolCallId,
+  ToolApprovalDecision,
+  ReconciliationDecision,
+  CommandId,
+  EventIntent,
+  ApprovalId,
+  MessageId,
+  RunId,
+  RunConfig,
+  RuntimeHooks,
+  ToolPermissionRequest,
+} from '@saturn-universe/core';
+import type { Registry } from './registry.js';
+import { outsideWorkspacePrefix, processTimeoutMs } from './workspace.js';
+export interface ExecutorDependencies {
+  logger: LoggerPort;
+  registry: Registry;
+  reader: ToolExecutionReader;
+  state: RuntimeStateReader;
+  environment: ExecutionEnvironmentReader;
+  artifactReader?: ArtifactReader;
+  journal: RuntimeJournal;
+  policy: ToolPermissionPolicy;
+  hooks?: (config: RunConfig, environment: ExecutionEnvironment) => RuntimeHooks;
+  isAgentIsolated?: (runId: RunId, agentSessionId: AgentSessionId) => boolean;
+  clock: RuntimeClock;
+  hash: Hash;
+  id(): string;
+  instanceId: string;
+  epoch: number;
+}
+export interface Executor extends ToolExecutor {
+  clearFileSnapshots(runId: RunId): void;
+  resolveApproval(decision: ToolApprovalDecision, commandId: CommandId, resume?: boolean): Promise<void>;
+  reconcile(callId: ToolCallId, decision: ReconciliationDecision, commandId: CommandId): Promise<void>;
+}
+const artifact = z.unknown().refine((value) => value !== undefined, 'artifact is required');
+const toolContent = z.array(
+  z.discriminatedUnion('type', [
+    z.strictObject({ type: z.literal('text'), text: z.string() }),
+    z.strictObject({ type: z.literal('image'), artifact, alt: z.string().optional() }),
+    z.strictObject({ type: z.literal('file'), artifact, name: z.string() }),
+  ]),
+);
+const observationSchema = z.strictObject({
+  effect: z.enum(['none', 'applied', 'unknown']),
+  evidenceRef: z.string().optional(),
+  outcome: z.discriminatedUnion('status', [
+    z.strictObject({ status: z.literal('success'), content: toolContent, data: z.json().optional() }),
+    z.strictObject({
+      status: z.enum(['error', 'denied', 'cancelled']),
+      error: z.strictObject({ code: z.string(), message: z.string(), retryable: z.boolean() }),
+      data: z.json().optional(),
+    }),
+  ]),
+});
+export function createToolExecutor(d: ExecutorDependencies): Executor {
+  const teamPermits = new Map<string, ToolPermits>();
+  const fileSnapshotsByRun = new Map<RunId, Map<string, Map<string, string>>>();
+  function fileSnapshots(input: ToolBatchInput) {
+    let sessions = fileSnapshotsByRun.get(input.runId);
+    if (!sessions) fileSnapshotsByRun.set(input.runId, (sessions = new Map()));
+    let files = sessions.get(input.agentSessionId);
+    if (!files) sessions.set(input.agentSessionId, (files = new Map()));
+    return files;
+  }
+  async function executeBatch(
+    input: ToolBatchInput,
+    stopReason?: 'timeout' | 'limit',
+  ): Promise<ToolBatchResult> {
+    const env = await d.environment.load(input.runId, input.agentSessionId);
+    let calls = (await d.reader.pending(input.turnId))
+      .filter((call) => call.call.assistantMessageId === input.assistantMessageId)
+      .sort((a, b) => a.call.callIndex - b.call.callIndex);
+    if (!input.signal.aborted && (await d.state.run(input.runId)).status !== 'cancelling') {
+      for (const call of calls) {
+        if (
+          call.definition &&
+          call.approval?.status !== 'denied' &&
+          (env.config.pluginBindings ||
+            env.config.toolSnapshot ||
+            call.approval ||
+            call.status === 'running' ||
+            call.status === 'outcome_unknown')
+        )
+          await d.registry.resolveFrozen(call.definition);
+      }
+    }
+    for (const call of calls.filter((call) => call.status === 'running'))
+      await unknown(d, env, call, 'Host lost an in-flight tool attempt');
+    calls = await reload(d, input, calls);
+    if (!stopReason) await reconcileUnknown(input, env, calls);
+    calls = await reload(d, input, calls);
+    const run = await d.state.run(input.runId);
+    const stopped = input.signal.aborted || run.status === 'cancelling' ? 'cancelled' : stopReason;
+    if (stopped) {
+      for (const call of calls.filter(
+        (call) => call.status !== 'outcome_unknown' && call.status !== 'settled',
+      )) {
+        const pending = call.approval?.status === 'pending' ? call.approval.request : undefined;
+        const expired = Boolean(pending && Date.parse(d.clock.now()) >= Date.parse(pending.expiresAt));
+        if (pending)
+          await d.journal.append(`approval:${pending.approvalId}:stopped`, [
+            d.journal.event('tool.approval.resolved', env.route, {
+              decision: {
+                approvalId: pending.approvalId,
+                toolCallId: call.call.id,
+                approved: false,
+                decidedBy: 'runtime',
+                decidedAt: d.clock.now(),
+                reason: expired ? 'Approval expired' : 'Run stopped',
+              },
+            }),
+          ]);
+        if (pending && expired)
+          await reject(d, env, call, 'APPROVAL_EXPIRED', 'Approval expired', true, pending.approvalId);
+        else if (stopped !== 'cancelled') await exhausted(d, env, call);
+        else
+          await settle(
+            d,
+            env,
+            call,
+            {
+              status: 'cancelled',
+              error: {
+                code: 'CANCELLED',
+                message: 'Cancelled before tool execution',
+                retryable: false,
+              },
+            },
+            'none',
+          );
+      }
+      if (stopped !== 'cancelled')
+        return { status: 'interrupted', reason: stopped, callIds: calls.map((call) => call.call.id) };
+      return {
+        status: 'cancelled',
+        unresolvedCallIds: calls
+          .filter((call) => call.status === 'outcome_unknown')
+          .map((call) => call.call.id),
+      };
+    }
+    if (!calls.length) return { status: 'settled', callIds: [] };
+    const startedRun = validateStartedRun(run, env.config.limits);
+    const turn = await d.state.turn(input.turnId);
+    const deadlineAt = earlierDeadline(startedRun.deadlineAt, turn.deadlineAt);
+    const subagentWall = resolveSubagentWallTimeMs(env.config.limits);
+    const limitWallTimeMs =
+      turn.deadlineAt && isLimited(subagentWall)
+        ? subagentWall
+        : isLimited(env.config.limits.wallTimeMs)
+          ? env.config.limits.wallTimeMs
+          : undefined;
+    if (calls.some((call) => call.status === 'outcome_unknown'))
+      return pause(d, env, input, 'tool_outcome_unknown', calls);
+    const validated = new Map<ToolCallId, import('@saturn-universe/core').JsonValue>();
+    const approvals: EventIntent[] = [];
+    for (const call of calls) {
+      if (call.status === 'settled') continue;
+      if (call.approval?.status === 'pending') {
+        if (Date.parse(d.clock.now()) >= Date.parse(call.approval.request.expiresAt))
+          await resolveApproval(
+            {
+              approvalId: call.approval.request.approvalId,
+              toolCallId: call.call.id,
+              approved: false,
+              decidedBy: 'runtime',
+              decidedAt: d.clock.now(),
+              reason: 'Approval expired',
+            },
+            `approval:${call.approval.request.approvalId}:expired` as CommandId,
+            true,
+            true,
+          );
+      }
+      const current = await d.reader.read(call.call.id);
+      if (current.approval?.status === 'pending') continue;
+      if (current.approval?.status === 'denied') {
+        const expired =
+          current.approval.decision.decidedBy === 'runtime' &&
+          current.approval.decision.reason === 'Approval expired';
+        await reject(
+          d,
+          env,
+          current,
+          expired ? 'APPROVAL_EXPIRED' : 'APPROVAL_DENIED',
+          current.approval.decision.reason,
+          true,
+          current.approval.request.approvalId,
+        );
+        continue;
+      }
+      const binding = current.definition
+        ? await d.registry.resolveFrozen(current.definition).catch((error: unknown) => {
+            if (
+              error instanceof RuntimeError &&
+              error.code === 'PLUGIN_VERSION_UNAVAILABLE' &&
+              !env.config.pluginBindings &&
+              !env.config.toolSnapshot &&
+              !current.approval &&
+              !current.attempts.length
+            )
+              return undefined;
+            throw error;
+          })
+        : undefined;
+      if (!binding || !current.definition) {
+        await reject(d, env, current, 'TOOL_UNAVAILABLE', 'Frozen tool version unavailable');
+        continue;
+      }
+      if (
+        current.call.arguments.kind === 'invalid' ||
+        !d.registry.validateInput(
+          current.call.toolName,
+          current.call.toolVersion,
+          current.call.arguments.value,
+          current.definition.scopeKey,
+        )
+      ) {
+        const detail =
+          current.call.arguments.kind === 'invalid'
+            ? 'Tool arguments must be valid JSON'
+            : d.registry.describeInvalidInput(
+                current.call.toolName,
+                current.call.toolVersion,
+                current.call.arguments.value,
+                current.definition.scopeKey,
+              );
+        await reject(d, env, current, 'INVALID_ARGUMENTS', detail ?? 'Tool arguments rejected');
+        continue;
+      }
+      validated.set(current.call.id, current.call.arguments.value);
+      if (!current.attempts.length && !current.approval) {
+        let resources: readonly string[];
+        try {
+          resources = await resolveResources(binding.handler, current.call.arguments.value, env);
+        } catch (error) {
+          if (!(error instanceof RuntimeError)) throw error;
+          await reject(d, env, current, error.code, error.message, true);
+          continue;
+        }
+        const request: ToolPermissionRequest = {
+          toolCallId: current.call.id,
+          definition: current.definition,
+          argumentsHash: d.hash(current.call.arguments),
+          resources,
+          policyVersion: env.config.policyVersion,
+          runId: input.runId,
+        };
+        let permission = await d.policy.evaluate(request);
+        if (
+          env.membership?.searchBranchId &&
+          resources.some((value) => value.startsWith(outsideWorkspacePrefix))
+        )
+          permission = { decision: 'deny', reason: 'Search branches are confined to their workspace' };
+        const hook = d.hooks?.(env.config, env).evaluateToolPermission;
+        if (hook) {
+          try {
+            permission = tightenToolPermission(
+              permission,
+              await hook(structuredClone(request), structuredClone(permission)),
+            );
+          } catch (error) {
+            const diagnosticId = d.id();
+            reportDiagnostic(d.logger, error, diagnosticId, 'TOOL_PERMISSION_HOOK_FAILED', {
+              runId: input.runId,
+              toolCallId: current.call.id,
+            });
+            permission = { decision: 'deny', reason: `Tool permission hook failed (${diagnosticId})` };
+          }
+        }
+        if (permission.decision === 'deny') {
+          const code =
+            env.config.policyVersion === '1' &&
+            resources.some((value) => value.startsWith(outsideWorkspacePrefix))
+              ? 'WORKSPACE_PATH_INVALID'
+              : 'PERMISSION_DENIED';
+          await reject(d, env, current, code, permission.reason, true);
+          continue;
+        }
+        if (permission.decision === 'ask') {
+          const approvalId = d.id() as ApprovalId;
+          const teamWorker = env.membership?.role === 'worker' && env.membership.teamMemberId !== undefined;
+          const approvalDeadline = teamWorker ? startedRun.deadlineAt : deadlineAt;
+          const expiresAt =
+            approvalDeadline ?? new Date(Date.parse(d.clock.now()) + 24 * 60 * 60 * 1000).toISOString();
+          approvals.push(
+            d.journal.event('tool.approval.requested', env.route, {
+              request: {
+                approvalId,
+                toolCallId: current.call.id,
+                argumentsHash: d.hash(current.call.arguments),
+                toolVersion: current.call.toolVersion,
+                policyVersion: env.config.policyVersion,
+                resources,
+                reason: permission.reason,
+                expiresAt,
+              },
+            }),
+          );
+        }
+      }
+    }
+    calls = await reload(d, input, calls);
+    const pending = calls.filter((call) => call.status !== 'settled');
+    const state = await d.state.run(input.runId);
+    const hasPendingApproval = calls.some((call) => call.approval?.status === 'pending');
+    const newCalls = pending.filter((call) => !call.attempts.length).length;
+    const limits = env.config.limits;
+    const budgets: BudgetUsage[] = [
+      ...(deadlineAt && limitWallTimeMs !== undefined
+        ? [
+            {
+              resource: 'timeMs' as const,
+              used: Math.max(0, limitWallTimeMs + Date.parse(d.clock.now()) - Date.parse(deadlineAt)),
+              max: limitWallTimeMs,
+            },
+          ]
+        : []),
+      ...(isLimited(limits.maxToolCalls)
+        ? [
+            {
+              resource: 'toolCalls' as const,
+              used: state.toolCallsStarted,
+              max: limits.maxToolCalls,
+              required: state.toolCallsStarted + newCalls,
+            },
+          ]
+        : []),
+      ...(isLimited(limits.maxSteps)
+        ? [
+            {
+              resource: 'steps' as const,
+              used: state.stepsStarted,
+              max: limits.maxSteps,
+              required: state.stepsStarted + pending.length,
+            },
+          ]
+        : []),
+      ...(isLimited(limits.maxTotalTokens)
+        ? [
+            {
+              resource: 'tokens' as const,
+              used: state.chargedUsage.inputTokens + state.chargedUsage.outputTokens,
+              max: limits.maxTotalTokens,
+            },
+          ]
+        : []),
+    ];
+    const exhaustedBudget = budgets.find(({ used, max, required }) =>
+      required === undefined ? used >= max : required > max,
+    );
+    if (!hasPendingApproval && exhaustedBudget) {
+      for (const call of pending) await exhausted(d, env, call);
+      return {
+        status: 'interrupted',
+        reason: exhaustedBudget.resource === 'timeMs' ? 'timeout' : 'limit',
+        budget: exhaustedBudget,
+        callIds: calls.map((call) => call.call.id),
+      };
+    }
+    if (approvals.length || hasPendingApproval) return pause(d, env, input, 'approval', calls, approvals);
+    if (state.status === 'paused')
+      return { status: 'paused', reason: state.pauseReason!, callIds: pending.map((call) => call.call.id) };
+    let cursor = 0;
+    let blocked = false;
+    let serial = Promise.resolve();
+    const snapshots = fileSnapshots(input);
+    const isolated = Boolean(d.isAgentIsolated?.(input.runId, input.agentSessionId));
+    const permitKey = isolated ? `${input.runId}:${input.agentSessionId}` : input.runId;
+    const workers = Array.from(
+      { length: Math.min(env.config.limits.maxParallelTools, pending.length) },
+      async () => {
+        while (cursor < pending.length && !blocked) {
+          const call = pending[cursor++]!;
+          const serialCall = call.definition!.concurrency === 'serial_per_run';
+          if (env.config.team) {
+            let permits = teamPermits.get(permitKey);
+            if (!permits) {
+              permits = new ToolPermits(env.config.limits.maxParallelTools);
+              teamPermits.set(permitKey, permits);
+            }
+            if (permits.wouldWait(serialCall)) {
+              input.onToolWaiting?.(call.call.toolName, d.clock.now());
+            }
+            const release = await permits.acquire(serialCall);
+            try {
+              await invoke(d, env, input, call, validated.get(call.call.id)!, deadlineAt, snapshots);
+            } finally {
+              release();
+              if (permits.idle) teamPermits.delete(permitKey);
+            }
+          } else if (serialCall) {
+            const work = serial.then(() =>
+              invoke(d, env, input, call, validated.get(call.call.id)!, deadlineAt, snapshots),
+            );
+            serial = work;
+            await work;
+          } else await invoke(d, env, input, call, validated.get(call.call.id)!, deadlineAt, snapshots);
+          if ((await d.reader.read(call.call.id)).status === 'outcome_unknown') blocked = true;
+        }
+      },
+    );
+    if (env.config.team) {
+      for (const result of await Promise.allSettled(workers))
+        if (result.status === 'rejected') throw result.reason;
+    } else await Promise.all(workers);
+    calls = await reload(d, input, calls);
+    if (input.signal.aborted || (await d.state.run(input.runId)).status === 'cancelling')
+      return {
+        status: 'cancelled',
+        unresolvedCallIds: calls
+          .filter((call) => call.status === 'outcome_unknown')
+          .map((call) => call.call.id),
+      };
+    if (calls.some((call) => call.status === 'outcome_unknown')) {
+      await reconcileUnknown(input, env, calls);
+      calls = await reload(d, input, calls);
+      if (calls.some((call) => call.status === 'outcome_unknown'))
+        return pause(d, env, input, 'tool_outcome_unknown', calls);
+      return executeBatch(input);
+    }
+    if (deadlineAt && Date.parse(d.clock.now()) >= Date.parse(deadlineAt))
+      return { status: 'interrupted', reason: 'timeout', callIds: calls.map((call) => call.call.id) };
+    return { status: 'settled', callIds: calls.map((call) => call.call.id) };
+  }
+  async function reconcileUnknown(
+    input: ToolBatchInput,
+    env: ExecutionEnvironment,
+    calls: readonly ToolExecution[],
+  ): Promise<void> {
+    for (const call of calls.filter((call) => call.status === 'outcome_unknown')) {
+      if (input.signal.aborted || (await d.state.run(input.runId)).status === 'cancelling') return;
+      try {
+        if (!call.definition) continue;
+        const binding = await d.registry.resolveFrozen(call.definition);
+        let decision: ReconciliationDecision | undefined;
+        if (call.definition?.effects === 'read')
+          decision = { kind: 'not_applied', evidenceRef: 'read-only:no-write-side-effect' };
+        else if (call.definition?.supportsReconcile && binding.handler.reconcile)
+          decision = await abortable(
+            binding.handler.reconcile(call.executionKey, context(d, env, call, input.signal)),
+            input.signal,
+          );
+        if (decision)
+          await reconcile(
+            call.call.id,
+            decision,
+            `recover:${call.attempts.at(-1)!.id}:reconcile` as CommandId,
+          );
+      } catch (error) {
+        if (input.signal.aborted) return;
+        if (error instanceof RuntimeError && error.code === 'PLUGIN_VERSION_UNAVAILABLE') throw error;
+        reportDiagnostic(d.logger, error, d.id(), 'TOOL_RECONCILIATION_FAILED', {
+          toolCallId: call.call.id,
+          runId: call.runId,
+        });
+      }
+    }
+  }
+  async function resolveApproval(
+    decision: ToolApprovalDecision,
+    commandId: CommandId,
+    resume = true,
+    automatic = false,
+  ): Promise<void> {
+    const { decidedAt: _, ...identity } = decision;
+    const command = {
+      type: 'tool.approval.resolve',
+      decision: automatic ? identity : decision,
+      ...(resume ? {} : { resume: false }),
+    };
+    if (await d.journal.receipt(commandId, command)) return;
+    const approval = await d.reader.approval(decision.approvalId);
+    const call = await d.reader.read(decision.toolCallId);
+    const turn = await d.state.turn(call.turnId);
+    const env = await d.environment.load(turn.runId, turn.agentSessionId);
+    const run = await d.state.run(turn.runId);
+    if (
+      approval.request.toolCallId !== call.call.id ||
+      ['cancelling', 'cancelled', 'completed', 'failed'].includes(run.status)
+    )
+      throw new RuntimeError('APPROVAL_CONFLICT', 'Approval is no longer actionable');
+    if (approval.status !== 'pending')
+      throw new RuntimeError('APPROVAL_CONFLICT', 'Approval already resolved');
+    if (decision.approved && Date.parse(d.clock.now()) >= Date.parse(approval.request.expiresAt))
+      throw new RuntimeError('APPROVAL_EXPIRED', 'Approval expired');
+    await d.journal.append(
+      commandId,
+      [
+        d.journal.event('tool.approval.resolved', env.route, {
+          decision,
+          ...(resume ? {} : { deferResume: true }),
+        }),
+      ],
+      undefined,
+      command,
+    );
+  }
+  async function reconcile(
+    callId: ToolCallId,
+    decision: ReconciliationDecision,
+    commandId: CommandId,
+  ): Promise<void> {
+    const command = { type: 'tool.reconcile', toolCallId: callId, decision };
+    if (await d.journal.receipt(commandId, command)) return;
+    const call = await d.reader.read(callId);
+    const turn = await d.state.turn(call.turnId);
+    const env = await d.environment.load(turn.runId, turn.agentSessionId);
+    if (call.status !== 'outcome_unknown')
+      throw new RuntimeError('RECONCILE_CONFLICT', 'Tool is not awaiting reconciliation');
+    if (
+      decision.kind === 'completed' &&
+      (decision.result.toolCallId !== callId || decision.result.effect === 'unknown')
+    )
+      throw new RuntimeError(
+        'RECONCILE_CONFLICT',
+        'Reconciliation must describe a known result for the same call',
+      );
+    if (decision.kind === 'completed') await verifySuccessfulResult(d, call, decision.result);
+    const events = [
+      d.journal.event('tool.call.reconciled', env.route, {
+        toolCallId: callId,
+        attemptId: call.attempts.at(-1)!.id,
+        decision,
+      }),
+    ];
+    const run = await d.state.run(env.route.runId);
+    if (
+      decision.kind === 'not_applied' &&
+      ['cancelling', 'cancelled', 'failed', 'completed'].includes(run.status)
+    )
+      events.push(
+        settlement(d, env, call, {
+          toolCallId: callId,
+          outcome: {
+            status: 'cancelled',
+            error: {
+              code: 'CANCELLED',
+              message: 'Reconciled as not applied after the Run stopped',
+              retryable: false,
+            },
+          },
+          effect: 'none',
+        }),
+      );
+    else if (decision.kind !== 'not_applied') {
+      const result: ToolResult =
+        decision.kind === 'completed'
+          ? decision.result
+          : {
+              toolCallId: callId,
+              outcome: {
+                status: 'error',
+                error: { code: 'ABANDONED_UNKNOWN', message: decision.reason, retryable: false },
+              },
+              effect: 'unknown',
+            };
+      events.push(settlement(d, env, call, result));
+    }
+    await d.journal.append(commandId, events, undefined, command);
+  }
+  async function recover(input: ToolBatchInput): Promise<ToolBatchResult> {
+    // Recovery cancellation stops the recovery coordinator; persistent Run cancellation is state-driven.
+    return executeBatch({ ...input, signal: new AbortController().signal });
+  }
+  return {
+    executeBatch,
+    recover,
+    resolveApproval,
+    reconcile,
+    clearFileSnapshots: (runId) => fileSnapshotsByRun.delete(runId),
+  };
+}
+
+class ToolPermits {
+  private active = 0;
+  private runningSerial = false;
+  private readonly pending: { serial: boolean; resolve(release: () => void): void }[] = [];
+
+  constructor(private readonly limit: number) {}
+
+  get idle(): boolean {
+    return !this.active && !this.pending.length;
+  }
+
+  wouldWait(serial: boolean): boolean {
+    return this.active >= this.limit || (serial && this.runningSerial);
+  }
+
+  acquire(serial: boolean): Promise<() => void> {
+    return new Promise((resolve) => {
+      this.pending.push({ serial, resolve });
+      this.dispatch();
+    });
+  }
+
+  private dispatch(): void {
+    while (this.active < this.limit) {
+      const index = this.pending.findIndex(({ serial }) => !serial || !this.runningSerial);
+      if (index < 0) return;
+      const { serial, resolve } = this.pending.splice(index, 1)[0]!;
+      this.active++;
+      if (serial) this.runningSerial = true;
+      resolve(() => {
+        this.active--;
+        if (serial) this.runningSerial = false;
+        this.dispatch();
+      });
+    }
+  }
+}
+
+async function invoke(
+  d: ExecutorDependencies,
+  env: ExecutionEnvironment,
+  input: ToolBatchInput,
+  original: ToolExecution,
+  value: import('@saturn-universe/core').JsonValue,
+  deadlineAt: string | undefined,
+  fileSnapshots: Map<string, string>,
+): Promise<void> {
+  let call = original;
+  const { handler } = await d.registry.resolveFrozen(call.definition!);
+  while (true) {
+    const run = await d.state.run(input.runId);
+    if ((await d.state.pendingTools(input.turnId)).some((item) => item.status === 'outcome_unknown')) return;
+    if (input.signal.aborted || run.status === 'cancelling') {
+      await settle(
+        d,
+        env,
+        call,
+        {
+          status: 'cancelled',
+          error: { code: 'CANCELLED', message: 'Cancelled before execution', retryable: false },
+        },
+        'none',
+      );
+      return;
+    }
+    if (
+      call.attempts.length >= env.config.retry.toolMaxAttemptsPerCall ||
+      (!call.attempts.length &&
+        isLimited(env.config.limits.maxToolCalls) &&
+        run.toolCallsStarted >= env.config.limits.maxToolCalls) ||
+      (isLimited(env.config.limits.maxSteps) && run.stepsStarted >= env.config.limits.maxSteps) ||
+      (deadlineAt !== undefined && Date.parse(d.clock.now()) >= Date.parse(deadlineAt)) ||
+      (isLimited(env.config.limits.maxTotalTokens) &&
+        run.chargedUsage.inputTokens + run.chargedUsage.outputTokens >= env.config.limits.maxTotalTokens)
+    ) {
+      await exhausted(d, env, call);
+      return;
+    }
+    if (!(await waitForRetry(d, env, input, call, deadlineAt))) return;
+    let resources: readonly string[] | undefined;
+    if (handler.resolveResources) {
+      try {
+        resources = await resolveResources(handler, value, env);
+        const approved = call.approval?.request;
+        if (
+          resources.some((resource) => resource.startsWith(outsideWorkspacePrefix)) &&
+          (env.membership?.searchBranchId ||
+            env.config.policyVersion === '1' ||
+            (env.config.policyVersion !== 'interactive-full-v2' && call.approval?.status !== 'approved'))
+        )
+          throw new RuntimeError('APPROVAL_SCOPE_CHANGED', 'Outside workspace access requires approval');
+        if (
+          approved &&
+          (approved.argumentsHash !== d.hash(call.call.arguments) ||
+            approved.policyVersion !== env.config.policyVersion ||
+            approved.toolVersion !== call.call.toolVersion ||
+            canonicalJson(approved.resources) !== canonicalJson(resources))
+        )
+          throw new RuntimeError('APPROVAL_SCOPE_CHANGED', 'Approved tool resources have changed');
+      } catch (error) {
+        if (!(error instanceof RuntimeError)) throw error;
+        if (!call.attempts.length) await reject(d, env, call, error.code, error.message);
+        else
+          await settle(
+            d,
+            env,
+            call,
+            {
+              status: 'error',
+              error: { code: error.code, message: error.message, retryable: false },
+            },
+            'none',
+          );
+        return;
+      }
+    }
+    const attempt = await startToolAttempt(d, env, input, call, deadlineAt);
+    if (!attempt) return;
+    const { id: attemptId } = attempt;
+    call = await d.reader.read(call.call.id);
+    const observation = await invokeObservation(
+      d,
+      env,
+      input,
+      call,
+      value,
+      deadlineAt,
+      handler,
+      attemptId,
+      fileSnapshots,
+      resources,
+    );
+    if (!observation) return;
+    if (!(await commitToolObservation(d, env, input, call, attempt, observation))) return;
+    call = await d.reader.read(call.call.id);
+  }
+}
+
+async function resolveResources(
+  handler: ToolHandler,
+  value: import('@saturn-universe/core').JsonValue,
+  env: ExecutionEnvironment,
+): Promise<readonly string[]> {
+  return handler.resolveResources
+    ? handler.resolveResources(value, env.workingDirectory, {
+        runId: env.route.runId,
+        agentSessionId: env.route.agentSessionId,
+      })
+    : [env.workingDirectory];
+}
+
+async function waitForRetry(
+  d: ExecutorDependencies,
+  env: ExecutionEnvironment,
+  input: ToolBatchInput,
+  call: ToolExecution,
+  deadlineAt: string | undefined,
+): Promise<boolean> {
+  if (call.retryAt) {
+    const delay = Math.max(0, Date.parse(call.retryAt) - Date.parse(d.clock.now()));
+    if (deadlineAt !== undefined && delay >= Date.parse(deadlineAt) - Date.parse(d.clock.now())) {
+      await exhausted(d, env, call);
+      return false;
+    }
+    try {
+      await d.clock.delay(delay, input.signal);
+    } catch {
+      await settle(
+        d,
+        env,
+        call,
+        {
+          status: 'cancelled',
+          error: { code: 'CANCELLED', message: 'Cancelled during retry wait', retryable: false },
+        },
+        'none',
+      );
+      return false;
+    }
+  }
+  return true;
+}
+
+async function startToolAttempt(
+  d: ExecutorDependencies,
+  env: ExecutionEnvironment,
+  input: ToolBatchInput,
+  call: ToolExecution,
+  deadlineAt: string | undefined,
+): Promise<ToolAttempt | undefined> {
+  const stepId = d.id() as StepId;
+  const attemptId = d.id() as AttemptId;
+  const attempt = {
+    id: attemptId,
+    toolCallId: call.call.id,
+    stepId,
+    number: call.attempts.length + 1,
+    executionKey: call.executionKey,
+    executorInstanceId: d.instanceId,
+    hostEpoch: d.epoch,
+    startedAt: d.clock.now(),
+  };
+  try {
+    const receipt = await d.journal.append(
+      `attempt:${attemptId}:start`,
+      (ordinal) => [
+        d.journal.event('step.started', env.route, {
+          step: { id: stepId, turnId: input.turnId, ordinal, kind: 'tool', status: 'running' },
+        }),
+        d.journal.event('tool.call.started', env.route, { attempt }),
+      ],
+      input.turnId,
+    );
+    const step = receipt.events[0];
+    if (step?.type === 'step.started')
+      input.onToolStarted?.(call.call.toolName, step.payload.step.ordinal, attempt.startedAt);
+  } catch (error) {
+    const current = await d.state.run(input.runId);
+    if (current.status === 'cancelling') {
+      await settle(
+        d,
+        env,
+        call,
+        {
+          status: 'cancelled',
+          error: { code: 'CANCELLED', message: 'Tool scheduling stopped', retryable: false },
+        },
+        'none',
+      );
+      return;
+    }
+    if (
+      current.status === 'paused' ||
+      (env.config.team
+        ? (await d.state.pendingTools(input.turnId)).some((item) => item.status === 'outcome_unknown')
+        : current.unresolvedCallIds.length)
+    )
+      return;
+    if (
+      (!call.attempts.length &&
+        isLimited(env.config.limits.maxToolCalls) &&
+        current.toolCallsStarted >= env.config.limits.maxToolCalls) ||
+      (isLimited(env.config.limits.maxSteps) && current.stepsStarted >= env.config.limits.maxSteps) ||
+      (deadlineAt !== undefined && Date.parse(d.clock.now()) >= Date.parse(deadlineAt)) ||
+      (isLimited(env.config.limits.maxTotalTokens) &&
+        current.chargedUsage.inputTokens + current.chargedUsage.outputTokens >=
+          env.config.limits.maxTotalTokens)
+    ) {
+      await exhausted(d, env, call);
+      return;
+    }
+    throw error;
+  }
+  return attempt;
+}
+
+async function invokeObservation(
+  d: ExecutorDependencies,
+  env: ExecutionEnvironment,
+  input: ToolBatchInput,
+  call: ToolExecution,
+  value: import('@saturn-universe/core').JsonValue,
+  deadlineAt: string | undefined,
+  handler: ToolHandler,
+  attemptId: AttemptId,
+  fileSnapshots: Map<string, string>,
+  resources?: readonly string[],
+): Promise<ToolObservation | undefined> {
+  const remaining = deadlineAt !== undefined ? Date.parse(deadlineAt) - Date.parse(d.clock.now()) : Infinity;
+  if (remaining <= 0 || input.signal.aborted)
+    return {
+      effect: 'none',
+      outcome: {
+        status: 'error',
+        error: input.signal.aborted
+          ? { code: 'CANCELLED', message: 'Cancelled before invocation', retryable: false }
+          : { code: 'TIMEOUT', message: 'Run deadline elapsed before invocation', retryable: false },
+      },
+    };
+  const definition = call.definition!;
+  const { toolTimeoutMs, shellTimeoutMs } = env.config.limits;
+  let invocationLimit = toolTimeoutMs;
+  if (definition.name === 'shell' && definition.source.kind === 'builtin') {
+    const requested =
+      value && typeof value === 'object' && 'timeout_ms' in value ? value.timeout_ms : undefined;
+    // Shorter timeouts still apply to the child process after it acquires the workspace write queue.
+    const shellLimit =
+      typeof requested === 'number' ? Math.max(requested, processTimeoutMs) : processTimeoutMs;
+    invocationLimit = Math.min(shellLimit, shellTimeoutMs ?? toolTimeoutMs);
+  }
+  const timeout = Math.max(1, Math.min(definition.timeoutMs, invocationLimit, remaining));
+  const timeoutController = new AbortController();
+  const timer = setTimeout(
+    () => timeoutController.abort(new DOMException('Tool invocation timed out', 'TimeoutError')),
+    timeout,
+  );
+  const signal = AbortSignal.any([input.signal, timeoutController.signal]);
+  let observation: ToolObservation;
+  try {
+    observation = await abortable(
+      handler.invoke(value, {
+        ...context(d, env, call, signal),
+        fileSnapshots,
+        ...(resources ? { resources } : {}),
+      }),
+      signal,
+      call.definition!.abortGraceMs,
+    );
+    const validation = observationSchema.safeParse(observation);
+    if (!validation.success) {
+      const missingArtifact = validation.error.issues.every(
+        (issue) =>
+          issue.code === 'custom' &&
+          issue.path[0] === 'outcome' &&
+          issue.path[1] === 'content' &&
+          issue.path.at(-1) === 'artifact',
+      );
+      if (missingArtifact && observation.effect !== 'unknown')
+        return {
+          effect: observation.effect,
+          outcome: {
+            status: 'error',
+            error: {
+              code: 'ARTIFACT_REF_INVALID',
+              message: 'Tool content requires an artifact reference',
+              retryable: false,
+            },
+          },
+        };
+      await unknown(d, env, call, 'Adapter returned an invalid observation');
+      return;
+    }
+    if (observation.effect === 'unknown') {
+      await unknown(d, env, call, 'Adapter reported an unknown outcome');
+      return;
+    }
+  } catch (error) {
+    const diagnosticId = d.id();
+    reportDiagnostic(d.logger, error, diagnosticId, 'TOOL_INVOCATION_FAILED', {
+      runId: call.runId,
+      turnId: call.turnId,
+      toolCallId: call.call.id,
+      attemptId,
+    });
+    await unknown(d, env, call, `Tool invocation ended without a known result (${diagnosticId})`);
+    return;
+  } finally {
+    clearTimeout(timer);
+  }
+  return observation;
+}
+
+async function commitToolObservation(
+  d: ExecutorDependencies,
+  env: ExecutionEnvironment,
+  input: ToolBatchInput,
+  call: ToolExecution,
+  attempt: ToolAttempt,
+  observation: ToolObservation,
+): Promise<boolean> {
+  const { id: attemptId, stepId } = attempt;
+  const result: ToolResult = { toolCallId: call.call.id, ...observation };
+  if (observation.outcome.status === 'success') {
+    try {
+      await verifySuccessfulResult(d, call, result);
+    } catch (error) {
+      const artifactError = {
+        code: error instanceof RuntimeError ? error.code : 'ARTIFACT_INVALID',
+        message: error instanceof Error ? error.message : 'artifact validation failed',
+        retryable: false,
+      };
+      const effect: 'none' | 'applied' = observation.effect === 'applied' ? 'applied' : 'none';
+      const invalidResult: ToolResult = {
+        toolCallId: call.call.id,
+        outcome: { status: 'error', error: artifactError },
+        effect,
+      };
+      await d.journal.append(`attempt:${attemptId}:artifact-failed`, [
+        d.journal.event('tool.call.failed', env.route, {
+          attemptId,
+          toolCallId: call.call.id,
+          error: artifactError,
+          effect,
+        }),
+        d.journal.event('step.failed', env.route, { stepId, error: artifactError }),
+        settlement(d, env, call, invalidResult),
+      ]);
+      return false;
+    }
+    await d.journal.append(`attempt:${attemptId}:complete`, [
+      d.journal.event('tool.call.completed', env.route, { attemptId, result }),
+      settlement(d, env, call, result),
+      d.journal.event('step.completed', env.route, { stepId }),
+    ]);
+    return false;
+  }
+  const error = observation.outcome.error;
+  const retry =
+    observation.outcome.status === 'error' &&
+    error.retryable &&
+    observation.effect === 'none' &&
+    attempt.number < env.config.retry.toolMaxAttemptsPerCall &&
+    !input.signal.aborted;
+  const delay = Math.min(
+    env.config.retry.maxDelayMs,
+    env.config.retry.baseDelayMs * 2 ** (attempt.number - 1),
+  );
+  const retryAt = retry ? new Date(Date.parse(d.clock.now()) + delay).toISOString() : undefined;
+  await d.journal.append(`attempt:${attemptId}:failed`, [
+    d.journal.event('tool.call.failed', env.route, {
+      attemptId,
+      toolCallId: call.call.id,
+      error,
+      effect: observation.effect as 'none' | 'applied',
+      ...(retryAt ? { retryAt } : {}),
+    }),
+    d.journal.event('step.failed', env.route, { stepId, error }),
+    ...(retryAt ? [] : [settlement(d, env, call, result)]),
+  ]);
+  return Boolean(retryAt);
+}
+
+async function pause(
+  d: ExecutorDependencies,
+  env: ExecutionEnvironment,
+  input: ToolBatchInput,
+  reason: import('@saturn-universe/core').PauseReason,
+  calls: readonly ToolExecution[],
+  events: EventIntent[] = [],
+): Promise<ToolBatchResult> {
+  const run = await d.state.run(input.runId);
+  if (run.status === 'cancelling' || input.signal.aborted)
+    return {
+      status: 'cancelled',
+      unresolvedCallIds: calls
+        .filter((call) => call.status === 'outcome_unknown')
+        .map((call) => call.call.id),
+    };
+  if (
+    run.status === 'running' &&
+    (!env.config.team || (await d.state.turn(input.turnId)).status === 'running')
+  ) {
+    events.push(d.journal.event('turn.paused', env.route, { turnId: input.turnId, reason }));
+    if (!env.config.team)
+      events.push(
+        d.journal.event(
+          'run.paused',
+          {
+            kind: 'run',
+            workspaceId: env.route.workspaceId,
+            sessionId: env.route.sessionId,
+            runId: input.runId,
+          },
+          { reason, blockedTurnId: input.turnId },
+        ),
+      );
+  }
+  if (events.length)
+    try {
+      await d.journal.append(
+        `pause:${input.turnId}:${input.assistantMessageId}:${reason}:${calls.map((c) => c.attempts.length).join('-')}`,
+        events,
+      );
+    } catch (error) {
+      if ((await d.state.run(input.runId)).status === 'cancelling')
+        return {
+          status: 'cancelled',
+          unresolvedCallIds: calls
+            .filter((call) => call.status === 'outcome_unknown')
+            .map((call) => call.call.id),
+        };
+      throw error;
+    }
+  return {
+    status: 'paused',
+    reason,
+    callIds: calls.filter((call) => call.status !== 'settled').map((call) => call.call.id),
+  };
+}
+async function unknown(
+  d: ExecutorDependencies,
+  env: ExecutionEnvironment,
+  call: ToolExecution,
+  reason: string,
+): Promise<void> {
+  const attempt = call.attempts.at(-1)!;
+  await d.journal.append(`recover:${attempt.id}:unknown`, [
+    d.journal.event('tool.call.outcome_unknown', env.route, {
+      toolCallId: call.call.id,
+      attemptId: attempt.id,
+      reason,
+    }),
+    d.journal.event('step.interrupted', env.route, { stepId: attempt.stepId, reason }),
+  ]);
+}
+function context(
+  d: ExecutorDependencies,
+  env: ExecutionEnvironment,
+  call: ToolExecution,
+  signal: AbortSignal,
+): ToolContext {
+  const checkpointSourceRunId = env.config.checkpoint?.sourceRunId;
+  return {
+    ...env.route,
+    ...(checkpointSourceRunId ? { checkpointSourceRunId } : {}),
+    turnId: call.turnId,
+    attemptId: call.attempts.at(-1)!.id,
+    executionKey: call.executionKey,
+    workingDirectory: env.workingDirectory,
+    signal,
+    logger: {
+      info(fields, message) {
+        d.logger.info(
+          {
+            ...fields,
+            runId: call.runId,
+            turnId: call.turnId,
+            toolCallId: call.call.id,
+            attemptId: call.attempts.at(-1)?.id ?? '',
+          },
+          message,
+        );
+      },
+      error(fields, message) {
+        d.logger.error(
+          {
+            ...fields,
+            runId: call.runId,
+            turnId: call.turnId,
+            toolCallId: call.call.id,
+            attemptId: call.attempts.at(-1)?.id ?? '',
+          },
+          message,
+        );
+      },
+    },
+  };
+}
+function settlement(
+  d: ExecutorDependencies,
+  env: ExecutionEnvironment,
+  call: ToolExecution,
+  result: ToolResult,
+): EventIntent {
+  return d.journal.event('tool.call.settled', env.route, {
+    message: {
+      id: d.id() as MessageId,
+      agentSessionId: env.route.agentSessionId,
+      runId: env.route.runId,
+      turnId: call.turnId,
+      role: 'tool',
+      result,
+    },
+  });
+}
+async function settle(
+  d: ExecutorDependencies,
+  env: ExecutionEnvironment,
+  call: ToolExecution,
+  outcome: ToolOutcome,
+  effect: ToolResult['effect'],
+): Promise<void> {
+  await d.journal.append(`call:${call.call.id}:settle`, [
+    settlement(d, env, call, { toolCallId: call.call.id, outcome, effect }),
+  ]);
+}
+async function reject(
+  d: ExecutorDependencies,
+  env: ExecutionEnvironment,
+  call: ToolExecution,
+  code: string,
+  message: string,
+  denied = false,
+  approvalId?: ApprovalId,
+): Promise<void> {
+  const error = { code, message, retryable: false };
+  await d.journal.append(`call:${call.call.id}:reject`, [
+    denied
+      ? d.journal.event('tool.call.denied', env.route, {
+          toolCallId: call.call.id,
+          ...(approvalId ? { approvalId } : {}),
+          reason: message,
+        })
+      : d.journal.event('tool.call.rejected', env.route, { toolCallId: call.call.id, error }),
+    settlement(d, env, call, {
+      toolCallId: call.call.id,
+      outcome: { status: denied ? 'denied' : 'error', error },
+      effect: 'none',
+    }),
+  ]);
+}
+async function exhausted(
+  d: ExecutorDependencies,
+  env: ExecutionEnvironment,
+  call: ToolExecution,
+): Promise<void> {
+  if (!call.attempts.length) {
+    await reject(d, env, call, 'LIMIT', 'Tool group cannot fit the remaining run budget');
+    return;
+  }
+  const error = call.lastFailure?.error ?? {
+    code: 'LIMIT',
+    message: 'Tool attempt limit reached',
+    retryable: false,
+  };
+  await settle(d, env, call, { status: 'error', error }, call.lastFailure?.effect ?? 'none');
+}
+async function reload(
+  d: ExecutorDependencies,
+  _input: ToolBatchInput,
+  calls: readonly ToolExecution[],
+): Promise<ToolExecution[]> {
+  return Promise.all(calls.map((call) => d.reader.read(call.call.id)));
+}
+async function abortable<T>(work: Promise<T>, signal: AbortSignal, abortGraceMs = 0): Promise<T> {
+  let abort: () => void = () => {};
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work.then((result) => {
+        if (abortGraceMs === 0) signal.throwIfAborted();
+        return result;
+      }),
+      new Promise<never>((_, reject) => {
+        abort = () => {
+          if (abortGraceMs > 0) timer = setTimeout(() => reject(signal.reason), abortGraceMs);
+          else reject(signal.reason);
+        };
+        if (signal.aborted) abort();
+        else signal.addEventListener('abort', abort, { once: true });
+      }),
+    ]);
+  } finally {
+    signal.removeEventListener('abort', abort);
+    clearTimeout(timer);
+  }
+}
+async function verifyArtifacts(d: ExecutorDependencies, result: ToolResult): Promise<void> {
+  if (result.outcome.status !== 'success' || result.outcome.content.length === 0) return;
+  for (const part of result.outcome.content)
+    if (part.type !== 'text') {
+      if (!d.artifactReader)
+        throw new RuntimeError('UNSUPPORTED_ARTIFACT', 'tool artifact reader is unavailable');
+      const ref = validateArtifactRef(part.artifact);
+      const bytes = await d.artifactReader.read(ref);
+      if (
+        bytes.byteLength !== ref.byteLength ||
+        createHash('sha256').update(bytes).digest('hex') !== ref.sha256
+      )
+        throw new RuntimeError('ARTIFACT_CORRUPT', 'tool artifact digest or byteLength mismatch');
+    }
+}
+async function verifySuccessfulResult(
+  d: ExecutorDependencies,
+  call: ToolExecution,
+  result: ToolResult,
+): Promise<void> {
+  if (result.outcome.status !== 'success') return;
+  const schema = call.definition?.outputSchema;
+  if (schema && !z.fromJSONSchema(schema).safeParse(result.outcome.data ?? null).success)
+    throw new RuntimeError('INVALID_TOOL_OUTPUT', 'Tool output schema rejected');
+  await verifyArtifacts(d, result);
+}

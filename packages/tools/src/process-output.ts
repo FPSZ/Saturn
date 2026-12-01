@@ -1,0 +1,168 @@
+import { createHash } from 'node:crypto';
+import { lstat, mkdir, open, realpath, unlink } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
+import path from 'node:path';
+
+export const maxProcessOutputBytes = 64 * 1024;
+export const maxProcessOutputSpillBytes = 8 * 1024 * 1024;
+const headBytes = 8 * 1024;
+const tailBytes = maxProcessOutputBytes - headBytes;
+const spillDirectory = ['.saturn', 'tmp'] as const;
+
+export function isProcessOutputPath(relative: string): boolean {
+  const parts = relative.split(path.sep);
+  return (
+    parts.length === 3 &&
+    parts[0] === spillDirectory[0] &&
+    parts[1] === spillDirectory[1] &&
+    /^saturn-output-[a-f0-9]{64}\.log$/.test(parts[2]!)
+  );
+}
+
+/** Capture in the order that chunks arrive from the two pipes. */
+export class ProcessOutput {
+  private readonly head = Buffer.alloc(headBytes);
+  private readonly headStreams = Buffer.alloc(headBytes);
+  private readonly tail = Buffer.alloc(tailBytes);
+  private readonly tailStreams = Buffer.alloc(tailBytes);
+  private totalBytes = 0;
+  private newlines = 0;
+  private lastByte: number | undefined;
+  private file?: FileHandle;
+  private spillPath: string | undefined;
+  private spillBytes = 0;
+  private spillLimitExceeded = false;
+  private spillError?: string;
+
+  constructor(
+    private readonly root: string,
+    private readonly key: readonly string[],
+  ) {}
+
+  get outputLimitExceeded(): boolean {
+    return this.spillLimitExceeded;
+  }
+
+  append(chunk: Buffer, stream: 0 | 1): Promise<void> | undefined {
+    const before = this.totalBytes;
+    const after = before + chunk.length;
+    let pending: Promise<void> | undefined;
+    if (after > maxProcessOutputBytes && !this.spillError && !this.spillLimitExceeded) {
+      if (before <= maxProcessOutputBytes) {
+        const prefix = Buffer.concat([
+          this.head.subarray(0, Math.min(before, headBytes)),
+          this.tail.subarray(0, Math.max(0, before - headBytes)),
+        ]);
+        pending = this.spill(chunk, prefix);
+      } else {
+        pending = this.spill(chunk);
+      }
+    }
+    for (let index = chunk.indexOf(10); index !== -1; index = chunk.indexOf(10, index + 1)) this.newlines++;
+    this.lastByte = chunk.at(-1) ?? this.lastByte;
+    this.totalBytes = after;
+
+    const headLength = Math.max(0, Math.min(chunk.length, headBytes - before));
+    if (headLength) {
+      chunk.copy(this.head, before, 0, headLength);
+      this.headStreams.fill(stream, before, before + headLength);
+    }
+    // The tail is a ring indexed by absolute output position after the head.
+    const start = Math.max(headLength, chunk.length - tailBytes);
+    if (start < chunk.length) {
+      const cursor = (before + start - headBytes) % tailBytes;
+      const count = Math.min(chunk.length - start, tailBytes - cursor);
+      chunk.copy(this.tail, cursor, start, start + count);
+      this.tailStreams.fill(stream, cursor, cursor + count);
+      const remaining = chunk.length - start - count;
+      if (remaining) {
+        chunk.copy(this.tail, 0, start + count);
+        this.tailStreams.fill(stream, 0, remaining);
+      }
+    }
+    return pending;
+  }
+
+  private async spill(chunk: Buffer, prefix?: Buffer): Promise<void> {
+    try {
+      if (prefix) {
+        let directory = await realpath(this.root);
+        for (const part of spillDirectory) {
+          directory = path.join(directory, part);
+          await mkdir(directory, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== 'EEXIST') throw error;
+          });
+          if (!(await lstat(directory)).isDirectory() || path.relative(directory, await realpath(directory)))
+            throw new Error('Workspace temporary directory must be a regular directory');
+        }
+        const id = createHash('sha256').update(JSON.stringify(this.key)).digest('hex');
+        const filename = path.join(directory, 'saturn-output-' + id + '.log');
+        this.file = await open(filename, 'wx', 0o600);
+        this.spillPath = filename;
+        await this.file.writeFile(prefix);
+        this.spillBytes += prefix.length;
+      }
+      const remaining = maxProcessOutputSpillBytes - this.spillBytes;
+      if (remaining <= 0) {
+        this.spillLimitExceeded = true;
+        return;
+      }
+      const writable = chunk.subarray(0, Math.min(chunk.length, remaining));
+      await this.file!.writeFile(writable);
+      this.spillBytes += writable.length;
+      if (writable.length < chunk.length) this.spillLimitExceeded = true;
+    } catch (error) {
+      this.spillError = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  async finish() {
+    try {
+      await this.file?.close();
+    } catch (error) {
+      this.spillError ??= error instanceof Error ? error.message : String(error);
+    }
+    if (this.spillError && this.spillPath) {
+      await unlink(this.spillPath).catch(() => {});
+      this.spillPath = undefined;
+    }
+
+    const headLength = Math.min(this.totalBytes, headBytes);
+    const tailLength = Math.min(Math.max(0, this.totalBytes - headBytes), tailBytes);
+    const truncated = this.totalBytes > maxProcessOutputBytes;
+    const cursor = truncated ? (this.totalBytes - headBytes) % tailBytes : 0;
+    const head = separateStreams(this.head, this.headStreams, 0, headLength);
+    const tail = separateStreams(this.tail, this.tailStreams, cursor, tailLength);
+    const inline = (stream: 0 | 1) => {
+      const first = head[stream];
+      const last = tail[stream];
+      if (truncated && first.length && last.length)
+        return first.toString('utf8') + '\n… (truncated)\n' + last.toString('utf8');
+      return Buffer.concat([first, last]).toString('utf8');
+    };
+    return {
+      stdout: inline(0),
+      stderr: inline(1),
+      truncated,
+      totalBytes: this.totalBytes,
+      totalLines: this.newlines + (this.lastByte !== undefined && this.lastByte !== 10 ? 1 : 0),
+      ...(this.spillPath ? { spillPath: this.spillPath } : {}),
+      ...(this.spillLimitExceeded ? { spillLimitExceeded: true } : {}),
+      ...(this.spillError ? { spillError: this.spillError } : {}),
+    };
+  }
+}
+
+function separateStreams(bytes: Buffer, streams: Buffer, start: number, length: number) {
+  const parts: [Buffer[], Buffer[]] = [[], []];
+  for (let offset = 0; offset < length; ) {
+    const index = (start + offset) % bytes.length;
+    const stream = streams[index] as 0 | 1;
+    const bound = Math.min(bytes.length, index + length - offset);
+    const change = streams.indexOf(1 - stream, index);
+    const end = change === -1 ? bound : Math.min(change, bound);
+    parts[stream].push(bytes.subarray(index, end));
+    offset += end - index;
+  }
+  return [Buffer.concat(parts[0]), Buffer.concat(parts[1])] as const;
+}

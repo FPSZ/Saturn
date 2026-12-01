@@ -1,0 +1,21 @@
+{
+  "name": "@saturn-universe/cli",
+  "version": "0.1.0",
+  "description": "Saturn local multi-agent runtime CLI",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@saturn-universe/protocol": "workspace:*",
+    "@saturn-universe/runtime-host": "workspace:*",
+    "mdast-util-from-markdown": "^2.1.0",
+    "mdast-util-gfm": "^3.1.0",
+    "micromark-extension-gfm": "^3.0.0",
+    "smol-toml": "1.9.1"
+  },
+  "bin": {
+    "saturn": "./dist/index.js"
+  }
+}

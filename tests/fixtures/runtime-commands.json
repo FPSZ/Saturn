@@ -1,0 +1,134 @@
+[
+  {
+    "protocolVersion": 1,
+    "requestId": "read-1",
+    "commandId": "status-1",
+    "command": {
+      "type": "host.status"
+    }
+  },
+  {
+    "type": "session.create",
+    "workspaceId": "<workspaceId>",
+    "title": "First task"
+  },
+  {
+    "type": "session.query",
+    "sessionId": "<sessionId>"
+  },
+  {
+    "type": "run.submit",
+    "input": {
+      "workspaceId": "<workspaceId>",
+      "sessionId": "<sessionId>",
+      "content": [
+        {
+          "type": "text",
+          "text": "Reply with OK only."
+        }
+      ],
+      "config": {
+        "modeRef": "m1",
+        "model": {
+          "providerId": "example",
+          "profileRef": "example@2",
+          "modelId": "deepseek-flash"
+        },
+        "policyVersion": "1",
+        "toolSetVersion": "1",
+        "responses": {
+          "storage": "local_stateless"
+        },
+        "limits": {
+          "maxModelAttempts": 3,
+          "maxToolCalls": 4,
+          "maxSteps": 10,
+          "maxTotalTokens": 20000,
+          "wallTimeMs": 60000,
+          "modelTimeoutMs": 30000,
+          "toolTimeoutMs": 10000,
+          "maxParallelTools": 1
+        },
+        "retry": {
+          "modelMaxAttemptsPerCall": 1,
+          "toolMaxAttemptsPerCall": 1,
+          "baseDelayMs": 100,
+          "maxDelayMs": 1000
+        }
+      }
+    }
+  },
+  {
+    "type": "run.query",
+    "runId": "<runId>"
+  },
+  {
+    "type": "surface.query",
+    "agentSessionId": "<agentSessionId>"
+  },
+  {
+    "type": "context.query",
+    "runId": "<runId>"
+  },
+  {
+    "type": "run.cancel",
+    "runId": "<runId>",
+    "reason": "user requested"
+  },
+  {
+    "type": "run.resume",
+    "runId": "<runId>"
+  },
+  {
+    "type": "host.shutdown"
+  },
+  {
+    "type": "tool.approval.resolve",
+    "decision": {
+      "approvalId": "<approvalId>",
+      "toolCallId": "<toolCallId>",
+      "approved": true,
+      "decidedBy": "operator",
+      "decidedAt": "2026-11-12T00:00:00Z",
+      "reason": "approved"
+    }
+  },
+  {
+    "type": "tool.reconcile",
+    "toolCallId": "<toolCallId>",
+    "decision": {
+      "kind": "not_applied",
+      "evidenceRef": "<verified-evidence>"
+    }
+  },
+  {
+    "type": "tool.reconcile",
+    "toolCallId": "<toolCallId>",
+    "decision": {
+      "kind": "completed",
+      "evidenceRef": "<verified-evidence>",
+      "result": {
+        "toolCallId": "<toolCallId>",
+        "effect": "applied",
+        "outcome": {
+          "status": "success",
+          "content": [
+            {
+              "type": "text",
+              "text": "Verified existing effect"
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "type": "tool.reconcile",
+    "toolCallId": "<toolCallId>",
+    "decision": {
+      "kind": "abandon_unknown",
+      "acceptedBy": "operator",
+      "reason": "accept unresolved outcome"
+    }
+  }
+]

@@ -1,0 +1,1869 @@
+import { EventEmitter } from 'node:events';
+import type { ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import type {
+  AgentId,
+  AgentSessionId,
+  AttemptId,
+  CommandId,
+  HostCommand,
+  RunId,
+  SessionId,
+  TurnId,
+  WorkspaceId,
+} from '@saturn-universe/core';
+import { openSqliteStore } from '@saturn-universe/storage';
+import type {
+  ContainerInspectState,
+  ContainerRunner,
+  ContainerStartSpec,
+  ManagedContainerInfo,
+  ManagedNetworkInfo,
+  TargetContainerStartSpec,
+} from '@saturn-universe/tools';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { composeRuntime } from '../apps/runtime-host/src/composition.js';
+import { createSandboxTargetToolBindings } from '../apps/runtime-host/src/cordis/tools/sandbox-target-tools-plugin.js';
+import * as envProbe from '../apps/runtime-host/src/env-probe.js';
+import { BUILTIN_MODES } from '../apps/runtime-host/src/modes.js';
+import { parseProviderToml } from '../apps/runtime-host/src/provider-catalog.js';
+import { createSandboxManager } from '../apps/runtime-host/src/sandbox-manager.js';
+import { ProcessOutput } from '../packages/tools/src/process-output.js';
+import { callItem, modelFixture, nativeResponse } from './fixtures/responses-fixtures.js';
+
+vi.setConfig({ testTimeout: 30000 });
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
+
+function createMockRunner(
+  options: {
+    runtimeOk?: boolean;
+    runtimeReason?: string;
+    hasImage?: boolean;
+    orphans?: ManagedContainerInfo[];
+    orphanNetworks?: ManagedNetworkInfo[];
+    probeJson?: string;
+    targetInspectState?: ContainerInspectState;
+    targetLogs?: string;
+    onExec?: (spec: { containerId: string; command: readonly string[]; hostWorkDir?: string }) => Promise<{
+      stdout?: string;
+      stderr?: string;
+      exitCode?: number;
+    }>;
+  } = {},
+) {
+  const started: Array<{ containerId: string; spec: ContainerStartSpec }> = [];
+  const startedTargets: Array<{ containerId: string; spec: TargetContainerStartSpec }> = [];
+  const createdNetworks: Array<{ name: string; labels: Readonly<Record<string, string>> }> = [];
+  const connectedNetworks: Array<{ networkName: string; containerId: string }> = [];
+  const disconnectedNetworks: Array<{ networkName: string; containerId: string }> = [];
+  const removedNetworks: string[] = [];
+  const removed: string[] = [];
+  const operations: string[] = [];
+  const execCalls: Array<{ containerId: string; command: readonly string[]; workdir: string }> = [];
+  let seq = 0;
+
+  const runner: ContainerRunner = {
+    async checkRuntime() {
+      if (options.runtimeOk === false) {
+        return { ok: false, reason: options.runtimeReason ?? 'Docker daemon is not running' };
+      }
+      return { ok: true };
+    },
+    async hasImage() {
+      return options.hasImage ?? true;
+    },
+    async listManagedContainers() {
+      return options.orphans ?? [];
+    },
+    async listManagedNetworks() {
+      return options.orphanNetworks ?? [];
+    },
+    async createInternalNetwork(name, labels) {
+      createdNetworks.push({ name, labels });
+      operations.push(`network.create:${name}`);
+    },
+    async connectNetwork(networkName, containerId) {
+      connectedNetworks.push({ networkName, containerId });
+      operations.push(`network.connect:${networkName}:${containerId}`);
+    },
+    async disconnectNetwork(networkName, containerId) {
+      disconnectedNetworks.push({ networkName, containerId });
+      operations.push(`network.disconnect:${networkName}:${containerId}`);
+    },
+    async removeNetwork(networkName) {
+      removedNetworks.push(networkName);
+      operations.push(`network.remove:${networkName}`);
+    },
+    async startContainer(spec) {
+      seq += 1;
+      const containerId = `mock-cid-${seq}-${spec.memberId}`;
+      started.push({ containerId, spec });
+      operations.push(`container.start:${containerId}`);
+      return { containerId };
+    },
+    async startTargetContainer(spec) {
+      seq += 1;
+      const containerId = `mock-target-cid-${seq}-${spec.targetName}`;
+      startedTargets.push({ containerId, spec });
+      operations.push(`target.start:${containerId}`);
+      return { containerId };
+    },
+    async inspectContainerState() {
+      return options.targetInspectState ?? { exists: true, running: true, status: 'running' };
+    },
+    async getContainerLogs(_containerId, logOpts) {
+      const text = options.targetLogs ?? 'listening on 0.0.0.0:9999\n';
+      return {
+        logs: logOpts?.tailLines ? text : text,
+        truncated: false,
+      };
+    },
+    async execInContainer(execOpts) {
+      execCalls.push({
+        containerId: execOpts.containerId,
+        command: execOpts.command,
+        workdir: execOpts.workdir,
+      });
+      const entry = started.find((s) => s.containerId === execOpts.containerId);
+      const res = (await options.onExec?.({
+        containerId: execOpts.containerId,
+        command: execOpts.command,
+        ...(entry ? { hostWorkDir: entry.spec.workDirHost } : {}),
+      })) ?? { stdout: `ran:${execOpts.command.join(' ')}`, exitCode: 0 };
+      if (res.stdout) await execOpts.onStdout(Buffer.from(res.stdout));
+      if (res.stderr) await execOpts.onStderr(Buffer.from(res.stderr));
+      return { launched: true, exitCode: res.exitCode ?? 0, signal: null };
+    },
+    async execCaptureBuffer(_containerId, command) {
+      if (command[0] === '/usr/local/bin/saturn-sandbox-probe') {
+        return {
+          exitCode: 0,
+          stdout: Buffer.from(
+            options.probeJson ??
+              '{"os":"Linux","arch":"x86_64","workspaceWritable":true,"networkDisabled":true}',
+          ),
+          stderr: Buffer.alloc(0),
+          truncated: false,
+        };
+      }
+      return { exitCode: 1, stdout: Buffer.alloc(0), stderr: Buffer.from('not found'), truncated: false };
+    },
+    spawnExec() {
+      return new EventEmitter() as unknown as ChildProcess;
+    },
+    async removeContainer(containerId) {
+      removed.push(containerId);
+      operations.push(`container.remove:${containerId}`);
+    },
+    buildExecProcessInput(containerId, workdir, input) {
+      return {
+        program: 'docker',
+        args: ['exec', '-i', '-w', workdir, containerId, input.program, ...input.args],
+        cwd: process.cwd(),
+      };
+    },
+  };
+
+  return {
+    runner,
+    started,
+    startedTargets,
+    createdNetworks,
+    connectedNetworks,
+    disconnectedNetworks,
+    removedNetworks,
+    removed,
+    operations,
+    execCalls,
+  };
+}
+
+function fixtureCapabilitiesToml(caps: {
+  readonly contextWindow: number;
+  readonly maxOutputTokens: number;
+  readonly responses: {
+    readonly store: string;
+    readonly encryptedReasoning: string;
+    readonly encryptedContentInclude: string;
+    readonly assistantPhase: string;
+    readonly reasoningModel: boolean;
+    readonly reasoningEfforts: readonly string[];
+    readonly reasoningSummary: boolean;
+    readonly reasoningContexts: readonly string[];
+    readonly instructionPlacement: string;
+    readonly parallelToolCallsParameter: boolean;
+    readonly truncation: string;
+    readonly metadataParameter: boolean;
+  };
+}) {
+  return `[profiles.fixture.capabilities]
+contextWindow = ${caps.contextWindow}
+maxOutputTokens = ${caps.maxOutputTokens}
+tools = true
+parallelToolCalls = true
+structuredOutput = false
+streaming = false
+images = false
+files = false
+
+[profiles.fixture.capabilities.responses]
+store = "${caps.responses.store}"
+encryptedReasoning = "${caps.responses.encryptedReasoning}"
+encryptedContentInclude = "${caps.responses.encryptedContentInclude}"
+assistantPhase = "${caps.responses.assistantPhase}"
+reasoningModel = ${caps.responses.reasoningModel}
+reasoningEfforts = ${JSON.stringify(caps.responses.reasoningEfforts)}
+reasoningSummary = ${caps.responses.reasoningSummary}
+reasoningContexts = ${JSON.stringify(caps.responses.reasoningContexts)}
+instructionPlacement = "${caps.responses.instructionPlacement}"
+parallelToolCallsParameter = ${caps.responses.parallelToolCallsParameter}
+truncation = "${caps.responses.truncation}"
+metadataParameter = ${caps.responses.metadataParameter}`;
+}
+
+async function createSandboxHarness(
+  respond: Parameters<typeof modelFixture>[0],
+  {
+    mode = 'ctf@1',
+    tomlOverride,
+    allowUnsafeSandboxFallback = false,
+    runner,
+  }: {
+    mode?: string;
+    tomlOverride?: string;
+    allowUnsafeSandboxFallback?: boolean;
+    runner?: ContainerRunner;
+  } = {},
+) {
+  const directory = await mkdtemp(path.resolve('.tmp/sandbox-layer-'));
+  const root = path.join(directory, 'workspace');
+  const home = path.join(directory, 'saturn-home');
+  await mkdir(root, { recursive: true });
+  await mkdir(home, { recursive: true });
+  await writeFile(path.join(root, 'target.txt'), 'initial workspace content\n', 'utf8');
+  await writeFile(path.join(root, '.env'), 'SECRET_SHOULD_NOT_ENTER_SANDBOX=1\n', 'utf8');
+
+  vi.spyOn(envProbe, 'probeHostEnvironment').mockResolvedValue({
+    platform: process.platform,
+    arch: process.arch,
+    pathSep: path.sep,
+    workspaceRoot: root,
+    availableReadonlyCommands: [],
+    missingReadonlyCommands: [],
+    availableRuntimes: [],
+    isGitRepo: false,
+  });
+  vi.spyOn(envProbe, 'collectWorkspaceSnapshot').mockResolvedValue({
+    workspaceEntries: ['target.txt'],
+    isGitRepo: false,
+  });
+
+  vi.stubEnv('SATURN_HOME', home);
+  vi.stubEnv('SATURN_PROVIDER_PROFILE', undefined);
+  vi.stubEnv('SATURN_SANDBOX_TEST_KEY', 'fixture-only-key');
+
+  const fixture = await modelFixture(respond);
+  const configFile = path.join(home, 'config.toml');
+  const capsToml = fixtureCapabilitiesToml(fixture.profile.models.fixed!);
+  const baseToml = `
+version = 1
+default_profile = "fixture"
+workspace_tools = true
+
+[profiles.fixture]
+provider_id = "fixture"
+revision = "1"
+codec_version = 1
+base_url = "${fixture.baseURL}"
+model_id = "fixed"
+credential_ref = "env:SATURN_SANDBOX_TEST_KEY"
+
+${capsToml}
+`;
+  await writeFile(
+    configFile,
+    tomlOverride
+      ? tomlOverride.replace('__BASE_URL__', fixture.baseURL).replace('__CAPS_TOML__', capsToml)
+      : baseToml,
+    'utf8',
+  );
+
+  let store: Awaited<ReturnType<typeof openSqliteStore>> | undefined;
+  let host: Awaited<ReturnType<typeof composeRuntime>> | undefined;
+
+  async function start() {
+    store = await openSqliteStore({ filename: path.join(root, 'runtime.sqlite'), instanceId: randomUUID() });
+    host = await composeRuntime(store, root, {
+      configFile,
+      mode,
+      ...(allowUnsafeSandboxFallback ? { allowUnsafeSandboxFallback: true } : {}),
+      ...(runner ? { sandboxRunner: runner } : {}),
+    });
+    await host.recover();
+  }
+
+  async function stop() {
+    try {
+      await host?.close();
+    } finally {
+      host = undefined;
+      await store?.close();
+      store = undefined;
+    }
+  }
+
+  function send(command: HostCommand) {
+    return host!.handle({
+      protocolVersion: 1,
+      requestId: randomUUID(),
+      commandId: randomUUID() as CommandId,
+      command,
+    });
+  }
+
+  async function createWorkspaceAndSession() {
+    const { workspaceId } = (await send({
+      type: 'workspace.create',
+      rootUri: pathToFileURL(root).href,
+    })) as { workspaceId: WorkspaceId };
+    const { sessionId } = (await send({ type: 'session.create', workspaceId, title: 'Sandbox test' })) as {
+      sessionId: SessionId;
+    };
+    return { workspaceId, sessionId };
+  }
+
+  return {
+    root,
+    home,
+    configFile,
+    fixture,
+    start,
+    stop,
+    send,
+    createWorkspaceAndSession,
+    get host() {
+      return host!;
+    },
+    get store() {
+      return store!;
+    },
+    waitFor: (runId: RunId, status: string, timeout = 10_000) =>
+      expect.poll(async () => (await store!.stateReader.run(runId)).status, { timeout }).toBe(status),
+    async close() {
+      try {
+        await stop();
+      } finally {
+        await fixture.close();
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  };
+}
+
+describe('Sandbox Execution Layer integration', () => {
+  it('defines builtin default@1 (host) and ctf@1 (docker) and parses TOML sandbox config', () => {
+    const byRef = new Map(BUILTIN_MODES.map((m) => [m.ref, m]));
+    expect(byRef.get('default@1')?.sandbox).toMatchObject({ backend: 'host', scope: 'none' });
+    expect(byRef.get('ctf@1')?.sandbox).toMatchObject({
+      backend: 'docker',
+      scope: 'per_run_and_worker',
+      image: 'saturn-sandbox:latest',
+      network: 'bridge',
+      capAdd: ['SYS_PTRACE'],
+      fallbackPolicy: 'fail_closed',
+    });
+    expect(byRef.has('security@1')).toBe(false);
+    expect(byRef.has('cve-repro@1')).toBe(false);
+
+    const parsed = parseProviderToml(`
+version = 1
+default_profile = "fixture"
+[profiles.fixture]
+provider_id = "fixture"
+revision = "1"
+codec_version = 1
+base_url = "https://example.invalid/v1"
+model_id = "fixed"
+credential_ref = "env:KEY"
+
+[modes."audit@1".sandbox]
+backend = "gvisor"
+scope = "per_run_and_worker"
+image = "custom-audit:1.0"
+network = "none"
+cap_add = ["SYS_PTRACE"]
+readonly_mounts = [{ host_path = "./inputs", container_path = "/readonly/inputs" }]
+resources = { cpus = 2, memory_mb = 1024, pids_limit = 128, disk_soft_limit_mb = 512 }
+retention = { mode = "on_success" }
+fallback_policy = "fail_closed"
+
+[modes."repro@1".sandbox]
+backend = "sysbox"
+scope = "per_run_and_worker"
+image = "saturn-sandbox:latest"
+network = "internal"
+fallback_policy = "fail_closed"
+`);
+    expect(parsed.modes?.['audit@1']?.sandbox).toMatchObject({
+      backend: 'gvisor',
+      image: 'custom-audit:1.0',
+      retention: { mode: 'on_success' },
+    });
+    expect(parsed.modes?.['repro@1']?.sandbox).toMatchObject({
+      backend: 'sysbox',
+      network: 'internal',
+      fallback_policy: 'fail_closed',
+    });
+  });
+
+  it('enforces fail-closed onActivate preflight, cleans orphan containers, and supports explicit unsafe fallback', async () => {
+    const missingDaemon = createMockRunner({ runtimeOk: false, runtimeReason: 'No Docker daemon' });
+    const f1 = await createSandboxHarness(() => ({ response: nativeResponse() }), {
+      mode: 'ctf@1',
+      runner: missingDaemon.runner,
+    });
+    try {
+      await expect(f1.start()).rejects.toMatchObject({ code: 'SANDBOX_UNAVAILABLE' });
+    } finally {
+      await f1.close();
+    }
+
+    const missingImage = createMockRunner({
+      runtimeOk: true,
+      hasImage: false,
+      orphans: [{ id: 'orphan-123', name: 'saturn-orphan', labels: { 'saturn.managed': 'true' } }],
+    });
+    const f2 = await createSandboxHarness(() => ({ response: nativeResponse() }), {
+      mode: 'ctf@1',
+      runner: missingImage.runner,
+    });
+    try {
+      await expect(f2.start()).rejects.toMatchObject({ code: 'SANDBOX_IMAGE_MISSING' });
+      expect(missingImage.removed).toContain('orphan-123');
+    } finally {
+      await f2.close();
+    }
+
+    // With explicit --allow-unsafe-sandbox-fallback, Host starts and reports fallbackActive
+    const fallbackRunner = createMockRunner({ runtimeOk: false });
+    const f3 = await createSandboxHarness(() => ({ response: nativeResponse() }), {
+      mode: 'ctf@1',
+      allowUnsafeSandboxFallback: true,
+      runner: fallbackRunner.runner,
+    });
+    try {
+      await f3.start();
+      expect(f3.host.status.sandbox).toMatchObject({
+        backend: 'docker',
+        state: 'fallback_host',
+        fallbackActive: true,
+        activeContainers: 0,
+      });
+    } finally {
+      await f3.close();
+    }
+  });
+
+  it('routes main and per-worker tools into isolated containers, shares host fact-ledger, and cleans up on completion', async () => {
+    const mock = createMockRunner();
+    let mainStep = 0;
+    let roStep = 0;
+    let rwStep = 0;
+    const toml = `
+version = 1
+default_profile = "fixture"
+workspace_tools = true
+
+[profiles.fixture]
+provider_id = "fixture"
+revision = "1"
+codec_version = 1
+base_url = "__BASE_URL__"
+model_id = "fixed"
+credential_ref = "env:SATURN_SANDBOX_TEST_KEY"
+
+__CAPS_TOML__
+
+[modes."ctf@1".team]
+async_coordinator = false
+`;
+
+    const f = await createSandboxHarness(
+      (body) => {
+        const isMain = ((body.tools as { name: string }[]) ?? []).some((t) => t.name === 'ctf_board_init');
+        const outputs = (body.input as Array<{ type: string; call_id?: string; output?: string }>).filter(
+          (i) => i.type === 'function_call_output',
+        );
+
+        if (!isMain) {
+          const inputText = JSON.stringify(body.input);
+          if (inputText.includes('AUDIT_ONLY')) {
+            if (roStep === 0) {
+              roStep++;
+              return {
+                response: nativeResponse([
+                  callItem(
+                    'write_file',
+                    JSON.stringify({ path: 'should-fail.txt', content: 'x' }),
+                    'ro-write',
+                  ),
+                  callItem('ctf_query_ledger', '{}', 'ro-ledger'),
+                ]),
+              };
+            }
+            return { response: nativeResponse() };
+          }
+          if (inputText.includes('BUILD_POC') && rwStep === 0) {
+            rwStep++;
+            return {
+              response: nativeResponse([
+                callItem('shell', JSON.stringify({ command: 'touch worker_marker' }), 'rw-shell'),
+                callItem(
+                  'ctf_record_fact',
+                  JSON.stringify({
+                    category: 'primitive',
+                    summary: 'Worker verified heap overflow',
+                    confidence: 'verified',
+                    evidence: 'gdb crash dump',
+                  }),
+                  'rw-fact',
+                ),
+              ]),
+            };
+          }
+          return { response: nativeResponse() };
+        }
+
+        if (mainStep === 0) {
+          mainStep++;
+          return {
+            response: nativeResponse([
+              callItem('ctf_scan_workspace', '{}', 'main-scan'),
+              callItem('shell', JSON.stringify({ command: 'echo main_probe' }), 'main-shell'),
+            ]),
+          };
+        }
+        if (mainStep === 1 && outputs.some((o) => o.call_id === 'main-shell')) {
+          mainStep++;
+          return {
+            response: nativeResponse([
+              callItem(
+                'ctf_record_fact',
+                JSON.stringify({
+                  challengeId: 'chal-a',
+                  category: 'target',
+                  summary: 'x86_64 ELF binary',
+                  confidence: 'verified',
+                  evidence: 'file ./target',
+                }),
+                'main-fact',
+              ),
+              callItem(
+                'spawn_team',
+                JSON.stringify({
+                  reason: 'Parallel audit and exploitation',
+                  members: [
+                    {
+                      id: 'auditor',
+                      parent: 'main',
+                      workSubpath: 'chal-a',
+                      task: 'AUDIT_ONLY inspect binary',
+                      sandboxProfile: 'readonly',
+                    },
+                    {
+                      id: 'exploiter',
+                      parent: 'main',
+                      workSubpath: 'chal-a',
+                      task: 'BUILD_POC',
+                      sandboxProfile: 'default',
+                    },
+                  ],
+                }),
+                'spawn-workers',
+              ),
+            ]),
+          };
+        }
+        return { response: nativeResponse() };
+      },
+      { mode: 'ctf@1', tomlOverride: toml, runner: mock.runner },
+    );
+
+    try {
+      await mkdir(path.join(f.root, 'chal-a'), { recursive: true });
+      await writeFile(path.join(f.root, 'chal-a', 'target.txt'), 'challenge target\n', 'utf8');
+      await writeFile(path.join(f.root, 'chal-a', '.env'), 'SECRET_SHOULD_NOT_ENTER_SANDBOX=1\n', 'utf8');
+      await f.start();
+      expect(f.host.status.sandbox).toMatchObject({
+        backend: 'docker',
+        state: 'ready',
+        fallbackActive: false,
+      });
+
+      const { workspaceId, sessionId } = await f.createWorkspaceAndSession();
+      const { runId } = (await f.send({
+        type: 'run.submit',
+        input: {
+          workspaceId,
+          sessionId,
+          permissionMode: 'full',
+          content: [{ type: 'text', text: 'Audit target' }],
+        },
+      })) as { runId: RunId };
+
+      await f.waitFor(runId, 'completed', 30_000);
+
+      // Main + 2 workers = 3 isolated containers started and all 3 force-removed on completion
+      expect(mock.started).toHaveLength(3);
+      const mainContainer = mock.started.find((s) => s.spec.memberId === 'main')!;
+      const auditorContainer = mock.started.find((s) => s.spec.memberId === 'auditor')!;
+      const exploiterContainer = mock.started.find((s) => s.spec.memberId === 'exploiter')!;
+
+      expect(mainContainer.spec.workDirReadOnly).toBe(false);
+      expect(auditorContainer.spec.workDirReadOnly).toBe(true);
+      expect(auditorContainer.spec.network).toBe('none');
+      expect(exploiterContainer.spec.workDirReadOnly).toBe(false);
+
+      // .saturn and .env must NOT exist inside sandbox workDir
+      await expect(access(path.join(mainContainer.spec.workDirHost, '.saturn'))).rejects.toThrow();
+      await expect(access(path.join(mainContainer.spec.workDirHost, '.env'))).rejects.toThrow();
+      await expect(access(path.join(exploiterContainer.spec.workDirHost, '.saturn'))).rejects.toThrow();
+      await expect(access(path.join(exploiterContainer.spec.workDirHost, '.env'))).rejects.toThrow();
+      await expect(
+        access(path.join(exploiterContainer.spec.workDirHost, 'target.txt')),
+      ).resolves.toBeUndefined();
+
+      // Environment context enriched with Sandbox probe, container workdir, boundaries, and no readonly command list
+      const mainInstructions = String(f.fixture.requests[0]!.body.instructions);
+      expect(mainInstructions).toContain('Workspace root: /workspace');
+      expect(mainInstructions).not.toContain(`Workspace root: ${f.root}`);
+      expect(mainInstructions).not.toContain('Available read-only commands:');
+      expect(mainInstructions).toContain('Sandbox: backend=docker');
+      expect(mainInstructions).toContain('Sandbox probe:');
+      expect(mainInstructions).toContain('Sandbox boundaries:');
+
+      // Commands routed to separate containers by agentSessionId
+      expect(mock.execCalls).toContainEqual({
+        containerId: mainContainer.containerId,
+        command: ['/bin/sh', '-c', 'echo main_probe'],
+        workdir: '/workspace',
+      });
+      expect(mock.execCalls).toContainEqual({
+        containerId: exploiterContainer.containerId,
+        command: ['/bin/sh', '-c', 'touch worker_marker'],
+        workdir: '/workspace',
+      });
+
+      // Readonly worker write_file was rejected with SANDBOX_READONLY, while query_ledger read Main's F1!
+      const details = await f.store.runDetails(runId);
+      const roWrite = details.tools.find((t) => t.call.providerCallId === 'ro-write');
+      expect(roWrite?.result?.outcome).toMatchObject({
+        status: 'denied',
+        error: { code: 'SANDBOX_READONLY' },
+      });
+      const roLedger = details.tools.find((t) => t.call.providerCallId === 'ro-ledger');
+      expect(roLedger?.result?.outcome.status).toBe('success');
+      if (roLedger?.result?.outcome.status === 'success') {
+        expect(JSON.stringify(roLedger.result.outcome.data)).toContain('x86_64 ELF binary');
+      }
+
+      // Host-resident ledger file received both main and worker facts under session isolation
+      const ledgerFile = path.join(
+        f.root,
+        '.saturn',
+        'sessions',
+        sessionId,
+        'plugins',
+        'ctf',
+        'ledgers',
+        'chal-a.jsonl',
+      );
+      const ledgerText = await readFile(ledgerFile, 'utf8');
+      expect(ledgerText).toContain('x86_64 ELF binary');
+      expect(ledgerText).toContain('Worker verified heap overflow');
+
+      // Run completion is committed before the Host finishes sandbox teardown.
+      await expect
+        .poll(() => mock.removed)
+        .toEqual(
+          expect.arrayContaining([
+            mainContainer.containerId,
+            auditorContainer.containerId,
+            exploiterContainer.containerId,
+          ]),
+        );
+      const mainMetaFile = path.join(
+        f.root,
+        '.saturn',
+        'sessions',
+        sessionId,
+        'sandboxes',
+        runId,
+        'main',
+        'meta.json',
+      );
+      await expect
+        .poll(async () => JSON.parse(await readFile(mainMetaFile, 'utf8')).status)
+        .toBe('completed');
+    } finally {
+      await f.close();
+    }
+  }, 60_000);
+
+  it('enforces disk soft-limit guard', async () => {
+    const mock = createMockRunner({
+      async onExec(spec) {
+        if (spec.hostWorkDir) {
+          // Exceed 1 MiB soft limit
+          await writeFile(path.join(spec.hostWorkDir, 'big.bin'), Buffer.alloc(1.5 * 1024 * 1024));
+        }
+        return { stdout: 'wrote big file', exitCode: 0 };
+      },
+    });
+    const toml = `
+version = 1
+default_profile = "fixture"
+workspace_tools = true
+[profiles.fixture]
+provider_id = "fixture"
+revision = "1"
+codec_version = 1
+base_url = "__BASE_URL__"
+model_id = "fixed"
+credential_ref = "env:SATURN_SANDBOX_TEST_KEY"
+
+__CAPS_TOML__
+
+[modes."quota@1".tools]
+workspace_tools = true
+permission_mode = "full"
+
+[modes."quota@1".sandbox]
+backend = "docker"
+scope = "per_run_and_worker"
+image = "saturn-sandbox:latest"
+network = "none"
+resources = { disk_soft_limit_mb = 1 }
+retention = { mode = "always" }
+fallback_policy = "fail_closed"
+`;
+    let called = false;
+    const f = await createSandboxHarness(
+      () => {
+        if (!called) {
+          called = true;
+          return {
+            response: nativeResponse([callItem('shell', JSON.stringify({ command: 'dd' }), 'quota-call')]),
+          };
+        }
+        return { response: nativeResponse() };
+      },
+      { mode: 'quota@1', tomlOverride: toml, runner: mock.runner },
+    );
+    try {
+      await f.start();
+      const { workspaceId, sessionId } = await f.createWorkspaceAndSession();
+      const { runId } = (await f.send({
+        type: 'run.submit',
+        input: { workspaceId, sessionId, content: [{ type: 'text', text: 'Trigger disk limit' }] },
+      })) as { runId: RunId };
+      await f.waitFor(runId, 'completed');
+
+      const details = await f.store.runDetails(runId);
+      const call = details.tools.find((t) => t.call.providerCallId === 'quota-call');
+      expect(call?.result?.outcome).toMatchObject({
+        status: 'error',
+        error: { code: 'SANDBOX_DISK_LIMIT_EXCEEDED' },
+      });
+      expect(mock.removed).toContain(mock.started[0]!.containerId);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('tears down active sandbox containers on run cancellation and Host shutdown', async () => {
+    const mock = createMockRunner();
+    let releaseFirstRun!: () => void;
+    let firstTurnEntered!: () => void;
+    const firstRunEntered = new Promise<void>((resolve) => {
+      firstTurnEntered = resolve;
+    });
+    const firstTurnHold = new Promise<void>((resolve) => {
+      releaseFirstRun = resolve;
+    });
+
+    let releaseSecondRun!: () => void;
+    let secondTurnEntered!: () => void;
+    const secondRunEntered = new Promise<void>((resolve) => {
+      secondTurnEntered = resolve;
+    });
+    const secondTurnHold = new Promise<void>((resolve) => {
+      releaseSecondRun = resolve;
+    });
+
+    let callIndex = 0;
+    const f = await createSandboxHarness(
+      async () => {
+        callIndex += 1;
+        if (callIndex === 1) {
+          firstTurnEntered();
+          await firstTurnHold;
+          return { response: nativeResponse() };
+        }
+        secondTurnEntered();
+        await secondTurnHold;
+        return { response: nativeResponse() };
+      },
+      { mode: 'ctf@1', runner: mock.runner },
+    );
+    try {
+      await f.start();
+      const { workspaceId, sessionId } = await f.createWorkspaceAndSession();
+
+      // 1. Run cancellation removes active container
+      const { runId: run1 } = (await f.send({
+        type: 'run.submit',
+        input: { workspaceId, sessionId, content: [{ type: 'text', text: 'Cancel me' }] },
+      })) as { runId: RunId };
+      await firstRunEntered;
+      expect(mock.started.length).toBeGreaterThanOrEqual(1);
+      const cid1 = mock.started[0]!.containerId;
+      await f.send({ type: 'run.cancel', runId: run1, reason: 'user cancelled' });
+      releaseFirstRun();
+      await f.waitFor(run1, 'cancelled');
+      await expect.poll(() => mock.removed).toContain(cid1);
+
+      // 2. Host shutdown (dispose) force-removes active container
+      await f.send({
+        type: 'run.submit',
+        input: { workspaceId, sessionId, content: [{ type: 'text', text: 'Shutdown during run' }] },
+      });
+      await secondRunEntered;
+      await expect.poll(() => mock.started.length).toBeGreaterThanOrEqual(2);
+      const cid2 = mock.started[1]!.containerId;
+      releaseSecondRun();
+      await f.stop();
+      expect(mock.removed).toContain(cid2);
+    } finally {
+      releaseFirstRun?.();
+      releaseSecondRun?.();
+      await f.close();
+    }
+  });
+
+  it('exposes sandbox_target_* only in container security mode and hides them in default@1 and unsafe fallback', async () => {
+    const secMock = createMockRunner();
+    const sec = await createSandboxHarness(() => ({ response: nativeResponse() }), {
+      mode: 'ctf@1',
+      runner: secMock.runner,
+    });
+    try {
+      await sec.start();
+      const { workspaceId, sessionId } = await sec.createWorkspaceAndSession();
+      const { runId } = (await sec.send({
+        type: 'run.submit',
+        input: {
+          workspaceId,
+          sessionId,
+          permissionMode: 'full',
+          content: [{ type: 'text', text: 'List tools' }],
+        },
+      })) as { runId: RunId };
+      await sec.waitFor(runId, 'completed');
+      const req = sec.fixture.requests[0]!.body;
+      const toolNames = ((req.tools as { name: string }[]) ?? []).map((t) => t.name);
+      expect(toolNames).toEqual(
+        expect.arrayContaining(['sandbox_target_up', 'sandbox_target_down', 'sandbox_target_logs']),
+      );
+      expect(String(req.instructions)).toContain('Sandbox boundaries:');
+      expect(String(req.instructions)).toContain('sandbox_target_up');
+    } finally {
+      await sec.close();
+    }
+
+    const def = await createSandboxHarness(() => ({ response: nativeResponse() }), { mode: 'default@1' });
+    try {
+      await def.start();
+      const { workspaceId, sessionId } = await def.createWorkspaceAndSession();
+      const { runId } = (await def.send({
+        type: 'run.submit',
+        input: {
+          workspaceId,
+          sessionId,
+          permissionMode: 'full',
+          content: [{ type: 'text', text: 'Default' }],
+        },
+      })) as { runId: RunId };
+      await def.waitFor(runId, 'completed');
+      const toolNames = ((def.fixture.requests[0]!.body.tools as { name: string }[]) ?? []).map(
+        (t) => t.name,
+      );
+      expect(toolNames).not.toContain('sandbox_target_up');
+      expect(toolNames).not.toContain('sandbox_target_down');
+      expect(toolNames).not.toContain('sandbox_target_logs');
+    } finally {
+      await def.close();
+    }
+
+    const fbMock = createMockRunner({ runtimeOk: false });
+    const fb = await createSandboxHarness(() => ({ response: nativeResponse() }), {
+      mode: 'ctf@1',
+      allowUnsafeSandboxFallback: true,
+      runner: fbMock.runner,
+    });
+    try {
+      await fb.start();
+      const { workspaceId, sessionId } = await fb.createWorkspaceAndSession();
+      const { runId } = (await fb.send({
+        type: 'run.submit',
+        input: {
+          workspaceId,
+          sessionId,
+          permissionMode: 'full',
+          content: [{ type: 'text', text: 'Fallback' }],
+        },
+      })) as { runId: RunId };
+      await fb.waitFor(runId, 'completed');
+      const toolNames = ((fb.fixture.requests[0]!.body.tools as { name: string }[]) ?? []).map((t) => t.name);
+      expect(toolNames).not.toContain('sandbox_target_up');
+      expect(toolNames).not.toContain('sandbox_target_down');
+      expect(toolNames).not.toContain('sandbox_target_logs');
+    } finally {
+      await fb.close();
+    }
+  });
+
+  it('manages isolated --internal network, target lifecycle, guardrails, and teardownRun cleanup', async () => {
+    const mock = createMockRunner({ targetLogs: 'socat listening on 9999\n' });
+    let step = 0;
+    const f = await createSandboxHarness(
+      () => {
+        step += 1;
+        if (step === 1) {
+          return {
+            response: nativeResponse([
+              callItem(
+                'sandbox_target_up',
+                JSON.stringify({
+                  name: 'chal_srv',
+                  command: 'socat TCP-LISTEN:9999,reuseaddr,fork EXEC:/workspace/chal',
+                  port: 9999,
+                  capabilities: ['SYS_CHROOT'],
+                  seedFiles: { '/flag': 'flag{LOCAL_TARGET_TEST}' },
+                }),
+                'up-1',
+              ),
+              callItem(
+                'sandbox_target_up',
+                JSON.stringify({
+                  name: 'bad_cap',
+                  command: 'sleep 10',
+                  port: 9001,
+                  capabilities: ['SYS_ADMIN'],
+                }),
+                'bad-cap',
+              ),
+              callItem(
+                'sandbox_target_up',
+                JSON.stringify({
+                  name: 'bad_seed',
+                  command: 'sleep 10',
+                  port: 9002,
+                  seedFiles: { '/etc/passwd': 'root:x:0:0::/:/bin/sh' },
+                }),
+                'bad-seed',
+              ),
+              callItem(
+                'sandbox_target_up',
+                JSON.stringify({
+                  name: 'bad_trav',
+                  command: 'sleep 10',
+                  port: 9003,
+                  seedFiles: { '/../flag': 'nope' },
+                }),
+                'bad-trav',
+              ),
+            ]),
+          };
+        }
+        if (step === 2) {
+          return {
+            response: nativeResponse([
+              callItem('sandbox_target_logs', JSON.stringify({ name: 'chal_srv', tailLines: 20 }), 'logs-1'),
+              callItem(
+                'sandbox_target_up',
+                JSON.stringify({
+                  name: 'chal_srv',
+                  command: 'sleep 10',
+                  port: 9004,
+                }),
+                'dup-name',
+              ),
+              callItem(
+                'sandbox_target_up',
+                JSON.stringify({
+                  name: 'second_svc',
+                  command: 'python3 -m http.server 8080',
+                  port: 8080,
+                }),
+                'up-2',
+              ),
+            ]),
+          };
+        }
+        if (step === 3) {
+          return {
+            response: nativeResponse([
+              callItem(
+                'sandbox_target_up',
+                JSON.stringify({
+                  name: 'third_svc',
+                  command: 'sleep 10',
+                  port: 8081,
+                }),
+                'over-limit',
+              ),
+              callItem('sandbox_target_down', JSON.stringify({ name: 'chal_srv' }), 'down-1'),
+            ]),
+          };
+        }
+        return { response: nativeResponse() };
+      },
+      { mode: 'ctf@1', runner: mock.runner },
+    );
+
+    try {
+      await f.start();
+      const { workspaceId, sessionId } = await f.createWorkspaceAndSession();
+      const { runId } = (await f.send({
+        type: 'run.submit',
+        input: {
+          workspaceId,
+          sessionId,
+          permissionMode: 'full',
+          content: [{ type: 'text', text: 'Verify target channel' }],
+        },
+      })) as { runId: RunId };
+      await f.waitFor(runId, 'completed');
+
+      const details = await f.store.runDetails(runId);
+      const byCall = new Map(details.tools.map((t) => [t.call.providerCallId, t.result?.outcome]));
+
+      const up1 = byCall.get('up-1')!;
+      expect(up1.status).toBe('success');
+      if (up1.status === 'success') {
+        expect(up1.data).toMatchObject({
+          name: 'chal_srv',
+          host: 'chal_srv',
+          port: 9999,
+          status: 'running',
+          initialLogs: 'socat listening on 9999\n',
+        });
+      }
+
+      // Network created --internal and main sandbox connected
+      expect(mock.createdNetworks).toHaveLength(1);
+      const netName = mock.createdNetworks[0]!.name;
+      expect(netName).toMatch(/^saturn-net-/);
+      expect(mock.createdNetworks[0]!.labels).toMatchObject({
+        'saturn.managed': 'true',
+        'saturn.run_id': runId,
+      });
+      const mainCid = mock.started[0]!.containerId;
+      expect(mock.connectedNetworks).toEqual([{ networkName: netName, containerId: mainCid }]);
+      const idxNetCreate = mock.operations.indexOf(`network.create:${netName}`);
+      const idxNetConnect = mock.operations.indexOf(`network.connect:${netName}:${mainCid}`);
+      expect(idxNetCreate).toBeGreaterThan(-1);
+      expect(idxNetConnect).toBeGreaterThan(idxNetCreate);
+
+      // Target container spec checks: isolated snapshot workDir, SYS_CHROOT, :ro seed mount
+      expect(mock.startedTargets).toHaveLength(2);
+      const target1 = mock.startedTargets[0]!;
+      expect(target1.spec.networkName).toBe(netName);
+      expect(target1.spec.networkAlias).toBe('chal_srv');
+      expect(target1.spec.capAdd).toEqual(['SYS_CHROOT']);
+      expect(target1.spec.workDirHost).not.toBe(f.root);
+      expect(target1.spec.workDirHost).not.toBe(mock.started[0]!.spec.workDirHost);
+      expect(target1.spec.seedMounts).toHaveLength(1);
+      expect(target1.spec.seedMounts![0]!.containerPath).toBe('/flag');
+
+      // Guardrail rejections
+      expect(byCall.get('bad-cap')).toMatchObject({
+        status: 'error',
+        error: { code: 'SANDBOX_TARGET_CAPABILITY_DENIED' },
+      });
+      expect(byCall.get('bad-seed')).toMatchObject({
+        status: 'error',
+        error: { code: 'SANDBOX_TARGET_SEED_PATH_INVALID' },
+      });
+      expect(byCall.get('bad-trav')).toMatchObject({
+        status: 'error',
+        error: { code: 'SANDBOX_TARGET_SEED_PATH_INVALID' },
+      });
+      expect(byCall.get('dup-name')).toMatchObject({
+        status: 'error',
+        error: { code: 'SANDBOX_TARGET_ALREADY_EXISTS' },
+      });
+      expect(byCall.get('over-limit')).toMatchObject({
+        status: 'error',
+        error: { code: 'SANDBOX_TARGET_LIMIT_EXCEEDED' },
+      });
+
+      // Logs & explicit down
+      expect(byCall.get('logs-1')).toMatchObject({
+        status: 'success',
+        data: { name: 'chal_srv', logs: 'socat listening on 9999\n', truncated: false },
+      });
+      expect(byCall.get('down-1')).toMatchObject({
+        status: 'success',
+        data: { name: 'chal_srv', status: 'stopped' },
+      });
+      await expect(access(path.dirname(target1.spec.seedMounts![0]!.hostPath))).rejects.toThrow();
+
+      // Observe the last teardown operation before checking the order of the whole sequence.
+      await expect.poll(() => mock.removed).toContain(mainCid);
+      const target2Cid = mock.startedTargets[1]!.containerId;
+      const idxTarget2Rm = mock.operations.indexOf(`container.remove:${target2Cid}`);
+      const idxDisconnect = mock.operations.indexOf(`network.disconnect:${netName}:${mainCid}`);
+      const idxNetRm = mock.operations.indexOf(`network.remove:${netName}`);
+      const idxMainRm = mock.operations.indexOf(`container.remove:${mainCid}`);
+      expect(idxTarget2Rm).toBeGreaterThan(-1);
+      expect(idxDisconnect).toBeGreaterThan(idxTarget2Rm);
+      expect(idxNetRm).toBeGreaterThan(idxDisconnect);
+      expect(idxMainRm).toBeGreaterThan(idxNetRm);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('returns SANDBOX_TARGET_DISABLED when target tools are invoked with disabled sandbox manager', async () => {
+    const dir = await mkdtemp(path.resolve('.tmp/sandbox-disabled-'));
+    try {
+      const defaultMode = BUILTIN_MODES.find((m) => m.ref === 'default@1')!;
+      const manager = createSandboxManager({
+        root: dir,
+        mode: defaultMode,
+        logger: { info: () => {}, error: () => {} },
+      });
+      await manager.activate();
+      const [up, down, logs] = createSandboxTargetToolBindings(manager);
+      const ctx = {
+        workspaceId: 'ws-1' as WorkspaceId,
+        sessionId: 'sess-1' as SessionId,
+        runId: 'run-1' as RunId,
+        agentId: 'agent-1' as AgentId,
+        agentSessionId: 'agent-sess-1' as AgentSessionId,
+        turnId: 'turn-1' as TurnId,
+        attemptId: 'att-1' as AttemptId,
+        executionKey: 'exec-1',
+        workingDirectory: dir,
+        signal: new AbortController().signal,
+        logger: { info: () => {}, error: () => {} },
+      };
+      expect(await up!.handler.invoke({ command: 'sleep 1', port: 9999 }, ctx)).toMatchObject({
+        effect: 'none',
+        outcome: { status: 'error', error: { code: 'SANDBOX_TARGET_DISABLED' } },
+      });
+      expect(await down!.handler.invoke({}, ctx)).toMatchObject({
+        effect: 'none',
+        outcome: { status: 'error', error: { code: 'SANDBOX_TARGET_DISABLED' } },
+      });
+      expect(await logs!.handler.invoke({}, ctx)).toMatchObject({
+        effect: 'none',
+        outcome: { status: 'error', error: { code: 'SANDBOX_TARGET_DISABLED' } },
+      });
+      await manager.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports heavy sandbox bridge network, readonlyMounts without snapshot copy, and optional KVM fallback diagnostics', async () => {
+    const dir = await mkdtemp(path.resolve('.tmp/sandbox-heavy-'));
+    try {
+      const workspaceDir = path.join(dir, 'workspace');
+      const readonlySrc = path.join(dir, 'external-kernel-src');
+      await mkdir(workspaceDir, { recursive: true });
+      await mkdir(readonlySrc, { recursive: true });
+      await writeFile(path.join(workspaceDir, 'init.c'), 'int main(){return 0;}\n', 'utf8');
+      await writeFile(path.join(readonlySrc, 'Makefile'), 'all:\n\techo ok\n', 'utf8');
+
+      const parsed = parseProviderToml(`
+version = 1
+default_profile = "fixture"
+[profiles.fixture]
+provider_id = "fixture"
+revision = "1"
+codec_version = 1
+base_url = "https://example.invalid/v1"
+model_id = "fixed"
+credential_ref = "env:KEY"
+
+[modes."security-heavy@1".sandbox]
+backend = "docker"
+scope = "per_run_and_worker"
+image = "saturn-sandbox:latest"
+network = "bridge"
+kvm = true
+readonly_mounts = [{ host_path = "${readonlySrc.replaceAll('\\', '\\\\')}", container_path = "/readonly/kernel-src" }]
+resources = { cpus = 4, memory_mb = 8192, pids_limit = 512, disk_soft_limit_mb = 8192 }
+fallback_policy = "fail_closed"
+`);
+      const heavyMode = parsed.modes!['security-heavy@1']!;
+      const modeDef = {
+        ref: 'security-heavy@1',
+        displayName: 'Heavy',
+        description: 'Heavy',
+        sandbox: {
+          backend: 'docker' as const,
+          scope: 'per_run_and_worker' as const,
+          image: heavyMode.sandbox!.image!,
+          network: heavyMode.sandbox!.network!,
+          kvm: heavyMode.sandbox!.kvm!,
+          readonlyMounts: heavyMode.sandbox!.readonly_mounts!.map((m) => ({
+            hostPath: m.host_path,
+            containerPath: m.container_path,
+          })),
+          resources: { cpus: 4, memoryMb: 8192, pidsLimit: 512, diskSoftLimitMb: 8192 },
+          fallbackPolicy: 'fail_closed' as const,
+        },
+      };
+
+      const infoLogs: Array<{ meta: unknown; msg: string }> = [];
+      const mockNoKvm = createMockRunner();
+      const mgrNoKvm = createSandboxManager({
+        root: workspaceDir,
+        mode: modeDef,
+        logger: {
+          info: (meta, msg) => infoLogs.push({ meta, msg }),
+          error: () => {},
+        },
+        runner: mockNoKvm.runner,
+        checkKvmAvailable: () => false,
+      });
+      await mgrNoKvm.activate();
+      await mgrNoKvm.ensureMainSandbox('run-heavy-1' as RunId, 'sess-heavy-1' as AgentSessionId);
+      expect(mockNoKvm.started[0]!.spec.network).toBe('bridge');
+      expect(mockNoKvm.started[0]!.spec.kvm).toBeUndefined();
+      expect(mockNoKvm.started[0]!.spec.readonlyMounts).toEqual([
+        { hostPath: path.resolve(readonlySrc), containerPath: '/readonly/kernel-src' },
+      ]);
+      // readonlyMounts are mounted directly as :ro and NOT copied into workspace snapshot workDir
+      await expect(access(path.join(mockNoKvm.started[0]!.spec.workDirHost, 'Makefile'))).rejects.toThrow();
+      await expect(
+        access(path.join(mockNoKvm.started[0]!.spec.workDirHost, 'init.c')),
+      ).resolves.toBeUndefined();
+      expect(
+        infoLogs.some(
+          (entry) => (entry.meta as { code?: string } | undefined)?.code === 'SANDBOX_KVM_UNAVAILABLE',
+        ),
+      ).toBe(true);
+      expect(mgrNoKvm.getProbeContext('run-heavy-1' as RunId)).toMatchObject({
+        network: 'bridge',
+        image: 'saturn-sandbox:latest',
+      });
+      expect(mgrNoKvm.getProbeContext('run-heavy-1' as RunId)?.kvmActive).toBeUndefined();
+      await mgrNoKvm.dispose();
+
+      const mockWithKvm = createMockRunner();
+      const mgrWithKvm = createSandboxManager({
+        root: workspaceDir,
+        mode: modeDef,
+        logger: { info: () => {}, error: () => {} },
+        runner: mockWithKvm.runner,
+        checkKvmAvailable: () => true,
+      });
+      await mgrWithKvm.activate();
+      await mgrWithKvm.ensureMainSandbox('run-heavy-2' as RunId, 'sess-heavy-2' as AgentSessionId);
+      expect(mockWithKvm.started[0]!.spec.kvm).toBe(true);
+      expect(mgrWithKvm.getProbeContext('run-heavy-2' as RunId)?.kvmActive).toBe(true);
+      await mgrWithKvm.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('isolates worker snapshots via workSubpath, inherits parent subpath at depth 2, and rejects traversal', async () => {
+    const ctfMode = BUILTIN_MODES.find((m) => m.ref === 'ctf@1')!;
+    const dir = await mkdtemp(path.resolve('.tmp/sandbox-subpath-'));
+    try {
+      const workspaceDir = path.join(dir, 'workspace');
+      await mkdir(path.join(workspaceDir, 'svc-a'), { recursive: true });
+      await mkdir(path.join(workspaceDir, 'svc-b'), { recursive: true });
+      await writeFile(path.join(workspaceDir, 'svc-a', 'a.txt'), 'service a\n', 'utf8');
+      await writeFile(path.join(workspaceDir, 'svc-b', 'b.txt'), 'service b\n', 'utf8');
+
+      const mock = createMockRunner();
+      const mgr = createSandboxManager({
+        root: workspaceDir,
+        mode: {
+          ...ctfMode,
+          sandbox: {
+            ...ctfMode.sandbox!,
+            fallbackPolicy: 'fail_closed',
+          },
+        },
+        logger: { info: () => {}, error: () => {} },
+        runner: mock.runner,
+      });
+      await mgr.activate();
+
+      const runId = 'run-subpath-1' as RunId;
+      await mgr.ensureMainSandbox(runId, 'as_main_subpath' as AgentSessionId);
+      const asA = 'as_worker_a' as AgentSessionId;
+      await mgr.ensureWorkerSandbox({
+        runId,
+        memberId: 'w-a',
+        agentSessionId: asA,
+        workSubpath: 'svc-a',
+      });
+      const workerSpec = mock.started[1]!.spec;
+      await expect(access(path.join(workerSpec.workDirHost, 'a.txt'))).resolves.toBeUndefined();
+      await expect(access(path.join(workerSpec.workDirHost, 'b.txt'))).rejects.toThrow();
+
+      await expect(
+        mgr.ensureWorkerSandbox({
+          runId,
+          memberId: 'w-bad',
+          agentSessionId: 'as_worker_bad' as AgentSessionId,
+          workSubpath: '../escape',
+        }),
+      ).rejects.toMatchObject({ code: 'SANDBOX_CONFIG_INVALID' });
+
+      const asLeaf = 'as_worker_a_leaf' as AgentSessionId;
+      await mgr.ensureWorkerSandbox({
+        runId,
+        memberId: 'w-a-leaf',
+        agentSessionId: asLeaf,
+        parentAgentSessionId: asA,
+      });
+      const leafSpec = mock.started[2]!.spec;
+      await expect(access(path.join(leafSpec.workDirHost, 'a.txt'))).resolves.toBeUndefined();
+      await expect(access(path.join(leafSpec.workDirHost, 'b.txt'))).rejects.toThrow();
+
+      await mgr.ensureWorkerSandbox({
+        runId,
+        memberId: 'w-new',
+        agentSessionId: 'as_worker_new' as AgentSessionId,
+        workSubpath: 'new-service',
+      });
+      await expect(access(path.join(workspaceDir, 'new-service'))).resolves.toBeUndefined();
+
+      await writeFile(path.join(workspaceDir, 'not-a-directory'), 'file\n', 'utf8');
+      await expect(
+        mgr.ensureWorkerSandbox({
+          runId,
+          memberId: 'w-file',
+          agentSessionId: 'as_worker_file' as AgentSessionId,
+          workSubpath: 'not-a-directory',
+        }),
+      ).rejects.toMatchObject({ code: 'SANDBOX_CONFIG_INVALID' });
+      await expect(
+        mgr.ensureWorkerSandbox({
+          runId,
+          memberId: 'w-absolute',
+          agentSessionId: 'as_worker_absolute' as AgentSessionId,
+          workSubpath: path.join(workspaceDir, 'absolute'),
+        }),
+      ).rejects.toMatchObject({ code: 'SANDBOX_CONFIG_INVALID' });
+
+      await mgr.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('isolates target services per_member across workers and enforces workerAllowTargetServices', async () => {
+    const ctfMode = BUILTIN_MODES.find((m) => m.ref === 'ctf@1')!;
+    const dir = await mkdtemp(path.resolve('.tmp/sandbox-per-member-'));
+    try {
+      const workspaceDir = path.join(dir, 'workspace');
+      await mkdir(path.join(workspaceDir, 'chal-1'), { recursive: true });
+      await writeFile(path.join(workspaceDir, 'chal-1', 'app.txt'), 'ok\n', 'utf8');
+
+      // 1. workerAllowTargetServices = false rejects worker startTarget
+      const mockDenied = createMockRunner();
+      const mgrDenied = createSandboxManager({
+        root: workspaceDir,
+        mode: {
+          ...ctfMode,
+          sandbox: {
+            ...ctfMode.sandbox!,
+            allowTargetServices: true,
+            workerAllowTargetServices: false,
+          },
+        },
+        logger: { info: () => {}, error: () => {} },
+        runner: mockDenied.runner,
+      });
+      await mgrDenied.activate();
+      const deniedRun = 'run-target-denied' as RunId;
+      const deniedWorker = 'as_denied_w1' as AgentSessionId;
+      await mgrDenied.ensureMainSandbox(deniedRun, 'as_denied_main' as AgentSessionId);
+      await mgrDenied.ensureWorkerSandbox({
+        runId: deniedRun,
+        memberId: 'w1',
+        agentSessionId: deniedWorker,
+        workSubpath: 'chal-1',
+      });
+      await expect(
+        mgrDenied.startTarget({
+          runId: deniedRun,
+          agentSessionId: deniedWorker,
+          name: 'target',
+          command: 'python3 -m http.server 8080',
+          port: 8080,
+          readyTimeoutMs: 2000,
+        }),
+      ).rejects.toMatchObject({ code: 'SANDBOX_TARGET_DISABLED' });
+      await mgrDenied.dispose();
+
+      // 2. workerAllowTargetServices = true isolates targets and --internal networks per_member
+      const mock = createMockRunner();
+      const mgr = createSandboxManager({
+        root: workspaceDir,
+        mode: {
+          ...ctfMode,
+          sandbox: {
+            ...ctfMode.sandbox!,
+            allowTargetServices: true,
+            workerAllowTargetServices: true,
+            maxTargetsPerRun: 4,
+            maxConcurrentContainers: 10,
+          },
+        },
+        logger: { info: () => {}, error: () => {} },
+        runner: mock.runner,
+      });
+      await mgr.activate();
+      const runId = 'run-per-member' as RunId;
+      const as1 = 'as_worker_1' as AgentSessionId;
+      const as2 = 'as_worker_2' as AgentSessionId;
+      await mgr.ensureMainSandbox(runId, 'as_main_pm' as AgentSessionId);
+      await mgr.ensureWorkerSandbox({ runId, memberId: 'w1', agentSessionId: as1, workSubpath: 'chal-1' });
+      await mgr.ensureWorkerSandbox({ runId, memberId: 'w2', agentSessionId: as2, workSubpath: 'chal-1' });
+
+      const t1 = await mgr.startTarget({
+        runId,
+        agentSessionId: as1,
+        name: 'target',
+        command: 'python3 -m http.server 8080',
+        port: 8080,
+        readyTimeoutMs: 2000,
+      });
+      const t2 = await mgr.startTarget({
+        runId,
+        agentSessionId: as2,
+        name: 'target',
+        command: 'python3 -m http.server 8080',
+        port: 8080,
+        readyTimeoutMs: 2000,
+      });
+
+      expect(mock.createdNetworks).toHaveLength(2);
+      const net1 = mock.createdNetworks[0]!.name;
+      const net2 = mock.createdNetworks[1]!.name;
+      expect(net1).not.toBe(net2);
+      expect(t1.targetId).not.toBe(t2.targetId);
+      expect(t1.network).toBe(net1);
+      expect(t2.network).toBe(net2);
+      const w1Cid = mock.started[1]!.containerId;
+      const w2Cid = mock.started[2]!.containerId;
+      expect(mock.connectedNetworks).toEqual(
+        expect.arrayContaining([
+          { networkName: net1, containerId: w1Cid },
+          { networkName: net2, containerId: w2Cid },
+        ]),
+      );
+      expect(mock.connectedNetworks.some((c) => c.containerId === w1Cid && c.networkName === net2)).toBe(
+        false,
+      );
+
+      await mgr.stopTarget(runId, 'target', as1);
+      await expect(mgr.getTargetLogs(runId, 'target', 20, as1)).rejects.toMatchObject({
+        code: 'SANDBOX_TARGET_NOT_FOUND',
+      });
+      await expect(mgr.getTargetLogs(runId, 'target', 20, as2)).resolves.toMatchObject({
+        logs: expect.any(String),
+      });
+      await mgr.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces maxConcurrentContainers cap and cascades cleanup in teardownWorker', async () => {
+    const ctfMode = BUILTIN_MODES.find((m) => m.ref === 'ctf@1')!;
+    const dir = await mkdtemp(path.resolve('.tmp/sandbox-pool-cascade-'));
+    try {
+      const workspaceDir = path.join(dir, 'workspace');
+      await mkdir(path.join(workspaceDir, 'chal-1'), { recursive: true });
+      await writeFile(path.join(workspaceDir, 'chal-1', 'app.txt'), 'ok\n', 'utf8');
+
+      // 1. maxConcurrentContainers = 3 blocks the 4th container
+      const mockCap = createMockRunner();
+      const mgrCap = createSandboxManager({
+        root: workspaceDir,
+        mode: {
+          ...ctfMode,
+          sandbox: {
+            ...ctfMode.sandbox!,
+            allowTargetServices: true,
+            workerAllowTargetServices: true,
+            maxConcurrentContainers: 3,
+          },
+        },
+        logger: { info: () => {}, error: () => {} },
+        runner: mockCap.runner,
+      });
+      await mgrCap.activate();
+      const capRun = 'run-cap-1' as RunId;
+      const capW1 = 'as_cap_w1' as AgentSessionId;
+      await mgrCap.ensureMainSandbox(capRun, 'as_cap_main' as AgentSessionId);
+      await mgrCap.ensureWorkerSandbox({
+        runId: capRun,
+        memberId: 'w1',
+        agentSessionId: capW1,
+        workSubpath: 'chal-1',
+      });
+      await mgrCap.ensureWorkerSandbox({
+        runId: capRun,
+        memberId: 'leaf1',
+        agentSessionId: 'as_cap_leaf' as AgentSessionId,
+        parentAgentSessionId: capW1,
+      });
+      expect(mgrCap.status().activeContainers).toBe(3);
+      await expect(
+        mgrCap.startTarget({
+          runId: capRun,
+          agentSessionId: capW1,
+          name: 'target',
+          command: 'python3 -m http.server 8080',
+          port: 8080,
+          readyTimeoutMs: 2000,
+        }),
+      ).rejects.toMatchObject({ code: 'SANDBOX_CONTAINER_LIMIT_EXCEEDED' });
+      await mgrCap.dispose();
+
+      // 2. teardownWorker cascades cleanup across depth-2 children, member targets, and internal networks
+      const mockCascade = createMockRunner();
+      const mgrCascade = createSandboxManager({
+        root: workspaceDir,
+        mode: {
+          ...ctfMode,
+          sandbox: {
+            ...ctfMode.sandbox!,
+            allowTargetServices: true,
+            workerAllowTargetServices: true,
+            maxConcurrentContainers: 6,
+          },
+        },
+        logger: { info: () => {}, error: () => {} },
+        runner: mockCascade.runner,
+      });
+      await mgrCascade.activate();
+      const runId = 'run-cascade-1' as RunId;
+      const w1Session = 'as_cas_w1' as AgentSessionId;
+      const leafSession = 'as_cas_leaf' as AgentSessionId;
+      await mgrCascade.ensureMainSandbox(runId, 'as_cas_main' as AgentSessionId);
+      await mgrCascade.ensureWorkerSandbox({
+        runId,
+        memberId: 'w1',
+        agentSessionId: w1Session,
+        workSubpath: 'chal-1',
+      });
+      const w1Target = await mgrCascade.startTarget({
+        runId,
+        agentSessionId: w1Session,
+        name: 't1',
+        command: 'python3 -m http.server 8081',
+        port: 8081,
+        readyTimeoutMs: 2000,
+      });
+      await mgrCascade.ensureWorkerSandbox({
+        runId,
+        memberId: 'leaf1',
+        agentSessionId: leafSession,
+        parentAgentSessionId: w1Session,
+      });
+      const leafTarget = await mgrCascade.startTarget({
+        runId,
+        agentSessionId: leafSession,
+        name: 't2',
+        command: 'python3 -m http.server 8082',
+        port: 8082,
+        readyTimeoutMs: 2000,
+      });
+      expect(mgrCascade.status().activeContainers).toBe(5);
+
+      await mgrCascade.teardownWorker(runId, w1Session, 'completed');
+      expect(mgrCascade.status().activeContainers).toBe(1);
+      expect(mockCascade.removed).toEqual(
+        expect.arrayContaining([
+          mockCascade.started[1]!.containerId,
+          mockCascade.started[2]!.containerId,
+          mockCascade.startedTargets[0]!.containerId,
+          mockCascade.startedTargets[1]!.containerId,
+        ]),
+      );
+      expect(mockCascade.removedNetworks).toEqual(
+        expect.arrayContaining([mockCascade.createdNetworks[0]!.name, mockCascade.createdNetworks[1]!.name]),
+      );
+      expect(w1Target.targetId).not.toBe(leafTarget.targetId);
+      await mgrCascade.dispose();
+
+      // 3. Option B per-session sandbox isolation: ctf@1 main snapshots ONLY its session assets dir
+      const sessionRoot = path.join(dir, 'ctf-session-ws');
+      const sessADir = path.join(sessionRoot, '.saturn', 'sessions', 'sess-alpha', 'assets', 'chal-1');
+      const sessBDir = path.join(sessionRoot, '.saturn', 'sessions', 'sess-beta', 'assets', 'chal-1');
+      await mkdir(sessADir, { recursive: true });
+      await mkdir(sessBDir, { recursive: true });
+      await writeFile(path.join(sessionRoot, 'root-unrelated.txt'), 'do-not-copy', 'utf8');
+      await writeFile(path.join(sessADir, 'flag.txt'), 'alpha-secret', 'utf8');
+      await writeFile(path.join(sessBDir, 'flag.txt'), 'beta-secret', 'utf8');
+
+      const mockSess = createMockRunner();
+      const mgrSess = createSandboxManager({
+        root: sessionRoot,
+        mode: ctfMode,
+        logger: { info: () => {}, error: () => {} },
+        runner: mockSess.runner,
+      });
+      await mgrSess.activate();
+
+      const runA = 'run-sess-a' as RunId;
+      const runB = 'run-sess-b' as RunId;
+      const mainA = 'as_main_a' as AgentSessionId;
+      const wA = 'as_worker_a' as AgentSessionId;
+      const wB = 'as_worker_b' as AgentSessionId;
+      await mgrSess.ensureMainSandbox(runA, mainA, 'sess-alpha');
+      await mgrSess.ensureWorkerSandbox({
+        runId: runA,
+        sessionId: 'sess-alpha',
+        memberId: 'wA',
+        agentSessionId: wA,
+        workSubpath: 'chal-1',
+      });
+      await mgrSess.ensureWorkerSandbox({
+        runId: runB,
+        sessionId: 'sess-beta',
+        memberId: 'wB',
+        agentSessionId: wB,
+        workSubpath: 'chal-1',
+      });
+
+      expect(mgrSess.isAgentIsolated(runA, wA)).toBe(true);
+      expect(mgrSess.isAgentIsolated(runA, mainA)).toBe(true);
+
+      const mainASpec = mockSess.started[0]!.spec;
+      expect(mainASpec.workDirHost).toContain(path.join('.saturn', 'sessions', 'sess-alpha', 'sandboxes'));
+      await expect(access(path.join(mainASpec.workDirHost, 'root-unrelated.txt'))).rejects.toThrow();
+      expect(await readFile(path.join(mainASpec.workDirHost, 'chal-1', 'flag.txt'), 'utf8')).toBe(
+        'alpha-secret',
+      );
+
+      const wASpec = mockSess.started[1]!.spec;
+      const wBSpec = mockSess.started[2]!.spec;
+      expect(await readFile(path.join(wASpec.workDirHost, 'flag.txt'), 'utf8')).toBe('alpha-secret');
+      expect(await readFile(path.join(wBSpec.workDirHost, 'flag.txt'), 'utf8')).toBe('beta-secret');
+
+      // Worker workSubpath created inside main's sandbox workDir (e.g. external CLI downloads) resolves without existing on host root
+      const mainExternalChal = path.join(mainASpec.workDirHost, 'external-chal');
+      await mkdir(mainExternalChal, { recursive: true });
+      await writeFile(path.join(mainExternalChal, 'task.py'), 'print("ok")\n', 'utf8');
+      const wExt = 'as_worker_ext' as AgentSessionId;
+      await mgrSess.ensureWorkerSandbox({
+        runId: runA,
+        sessionId: 'sess-alpha',
+        memberId: 'wExt',
+        agentSessionId: wExt,
+        workSubpath: 'external-chal',
+      });
+      const wExtSpec = mockSess.started[3]!.spec;
+      expect(await readFile(path.join(wExtSpec.workDirHost, 'task.py'), 'utf8')).toBe('print("ok")\n');
+
+      await mgrSess.teardownRun(runA, 'completed');
+      expect(mgrSess.isAgentIsolated(runA, wA)).toBe(false);
+      await mgrSess.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('warns at 80% disk usage, never falls back to host on quota exceed, and auto-recovers container once cleaned', async () => {
+    let execCount = 0;
+    const execStartedCounts: number[] = [];
+    const mock = createMockRunner({
+      async onExec(spec) {
+        execCount += 1;
+        execStartedCounts.push(mock.started.length);
+        if (spec.hostWorkDir) {
+          if (execCount === 1) {
+            // ~4.1 MiB + runtime.sqlite against 5 MiB soft limit -> >80% soft warning, container stays alive
+            await writeFile(path.join(spec.hostWorkDir, 'stage1.bin'), Buffer.alloc(4200 * 1024));
+            return { stdout: 'stage1 ok', exitCode: 0 };
+          }
+          if (execCount === 2) {
+            // Exceed 5 MiB soft limit -> container terminated
+            await writeFile(path.join(spec.hostWorkDir, 'stage2.bin'), Buffer.alloc(1200 * 1024));
+            return { stdout: 'stage2 wrote big', exitCode: 0 };
+          }
+          // Third command runs inside a RECOVERED container and cleans up stage2.bin
+          await rm(path.join(spec.hostWorkDir, 'stage2.bin'), { force: true });
+          return { stdout: 'cleaned inside recovered container', exitCode: 0 };
+        }
+        return { stdout: 'unexpected host execution', exitCode: 0 };
+      },
+    });
+    const toml = `
+version = 1
+default_profile = "fixture"
+workspace_tools = true
+[profiles.fixture]
+provider_id = "fixture"
+revision = "1"
+codec_version = 1
+base_url = "__BASE_URL__"
+model_id = "fixed"
+credential_ref = "env:SATURN_SANDBOX_TEST_KEY"
+
+__CAPS_TOML__
+
+[modes."quota-rec@1".tools]
+workspace_tools = true
+permission_mode = "full"
+
+[modes."quota-rec@1".sandbox]
+backend = "docker"
+scope = "per_run_and_worker"
+image = "saturn-sandbox:latest"
+network = "none"
+resources = { disk_soft_limit_mb = 5 }
+retention = { mode = "always" }
+fallback_policy = "fail_closed"
+`;
+    let turnStep = 0;
+    const f = await createSandboxHarness(
+      () => {
+        turnStep += 1;
+        if (turnStep === 1) {
+          return {
+            response: nativeResponse([callItem('shell', JSON.stringify({ command: 'stage1' }), 'q-warn')]),
+          };
+        }
+        if (turnStep === 2) {
+          return {
+            response: nativeResponse([callItem('shell', JSON.stringify({ command: 'stage2' }), 'q-exceed')]),
+          };
+        }
+        if (turnStep === 3) {
+          return {
+            response: nativeResponse([
+              callItem('shell', JSON.stringify({ command: 'rm stage2.bin' }), 'q-recover'),
+            ]),
+          };
+        }
+        return { response: nativeResponse() };
+      },
+      { mode: 'quota-rec@1', tomlOverride: toml, runner: mock.runner },
+    );
+    try {
+      await f.start();
+      const { workspaceId, sessionId } = await f.createWorkspaceAndSession();
+      const { runId } = (await f.send({
+        type: 'run.submit',
+        input: { workspaceId, sessionId, content: [{ type: 'text', text: 'Test disk warn & recovery' }] },
+      })) as { runId: RunId };
+      await f.waitFor(runId, 'completed');
+
+      const details = await f.store.runDetails(runId);
+      const warnCall = details.tools.find((t) => t.call.providerCallId === 'q-warn');
+      expect(warnCall?.result?.outcome.status).toBe('success');
+      expect(JSON.stringify(warnCall?.result?.outcome)).toContain('[SANDBOX DISK WARNING]');
+      expect(execStartedCounts).toEqual([1, 1, 2]);
+
+      const exceedCall = details.tools.find((t) => t.call.providerCallId === 'q-exceed');
+      expect(exceedCall?.result?.outcome).toMatchObject({
+        status: 'error',
+        error: { code: 'SANDBOX_DISK_LIMIT_EXCEEDED' },
+      });
+      expect(mock.removed).toContain(mock.started[0]!.containerId);
+
+      // Recovery started a 2nd container instead of falling back to host!
+      const recoverCall = details.tools.find((t) => t.call.providerCallId === 'q-recover');
+      expect(mock.started).toHaveLength(2);
+      expect(recoverCall?.result?.outcome.status).toBe('success');
+      expect(JSON.stringify(recoverCall?.result?.outcome)).toContain('cleaned inside recovered container');
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('keeps quota-exceeded sessions fail-closed even when unsafe startup fallback is enabled', async () => {
+    const dir = await mkdtemp(path.resolve('.tmp/sandbox-quota-fallback-'));
+    const base = BUILTIN_MODES.find((m) => m.ref === 'ctf@1')!;
+    const mode = {
+      ...base,
+      sandbox: {
+        ...base.sandbox!,
+        resources: { diskSoftLimitMb: 1 },
+        fallbackPolicy: 'fail_closed' as const,
+      },
+    };
+    const mock = createMockRunner({
+      async onExec(spec) {
+        await writeFile(path.join(spec.hostWorkDir!, 'overflow.bin'), Buffer.alloc(2 * 1024 * 1024));
+        return { stdout: 'overflow', exitCode: 0 };
+      },
+    });
+    const manager = createSandboxManager({
+      root: dir,
+      mode,
+      allowUnsafeFallback: true,
+      runner: mock.runner,
+      logger: { info() {}, error() {} },
+    });
+    const runId = 'quota-fallback-run' as RunId;
+    const agentSessionId = 'quota-fallback-session' as AgentSessionId;
+    const target = { runId, agentSessionId };
+
+    try {
+      await manager.activate();
+      await manager.ensureMainSandbox(runId, agentSessionId);
+      const backend = manager.executionBackend;
+      const context = backend.resolveContext(dir, target);
+      const output = new ProcessOutput(context.effectiveRoot, ['quota-fallback']);
+      const command = {
+        program: 'overflow',
+        args: [],
+        cwd: context.effectiveRoot,
+        timeoutMs: 1000,
+        signal: new AbortController().signal,
+        output,
+        effect: 'applied' as const,
+      } as unknown as Parameters<typeof backend.runCommand>[0];
+
+      await expect(backend.runCommand(command, target)).rejects.toMatchObject({
+        code: 'SANDBOX_DISK_LIMIT_EXCEEDED',
+      });
+
+      expect(() =>
+        backend.wrapStartProcess!(
+          { program: 'node', args: ['--version'], cwd: context.effectiveRoot },
+          target,
+        ),
+      ).toThrow(/SANDBOX_UNAVAILABLE|refusing unsafe host fallback/i);
+      expect(mock.started).toHaveLength(1);
+    } finally {
+      await manager.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

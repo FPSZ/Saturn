@@ -1,0 +1,406 @@
+import { describe, expect, it } from 'vitest';
+import type {
+  AgentId,
+  AgentSessionId,
+  AssistantMessage,
+  CommandId,
+  ContextAssembly,
+  ContextComposer,
+  EventId,
+  EventIntent,
+  EventPosition,
+  MessageId,
+  ModelAttemptState,
+  ModelGateway,
+  ModelResponse,
+  ProviderBinding,
+  RequestId,
+  RunConfig,
+  RunId,
+  RunState,
+  RuntimeEvent,
+  SessionId,
+  ToolExecutor,
+  ToolRegistry,
+  Turn,
+  TurnId,
+  WorkspaceId,
+} from '@saturn-universe/core';
+import { createAgentLoop, modelRetryDelayMs } from './agent-loop.js';
+
+const retry = { modelMaxAttemptsPerCall: 3, toolMaxAttemptsPerCall: 1, baseDelayMs: 2000, maxDelayMs: 5000 };
+
+it('uses 2s and 4s retry backoff with bounded injectable jitter', () => {
+  expect([1, 2].map((attempt) => modelRetryDelayMs(retry, attempt, undefined, () => 0.5))).toEqual([
+    2000, 4000,
+  ]);
+  expect([0, 1].map((random) => modelRetryDelayMs(retry, 1, undefined, () => random))).toEqual([1700, 2300]);
+  expect([0, 1].map((random) => modelRetryDelayMs(retry, 2, undefined, () => random))).toEqual([3400, 4600]);
+  expect(modelRetryDelayMs(retry, 3, undefined, () => 1)).toBe(5000);
+});
+
+it('uses Retry-After directly, including zero and a delay above the backoff cap', () => {
+  for (const delay of [0, 1000, 15000]) expect(modelRetryDelayMs(retry, 2, delay, () => 1)).toBe(delay);
+});
+
+describe('workerSoftCheckpointMs reminder', () => {
+  async function runWithClock(
+    agentDepth: number,
+    stepClockMs: readonly number[],
+    options?: { failSoftCheckpoint?: boolean },
+  ) {
+    let seq = 0;
+    let clockIdx = 0;
+    const nowIso = () => new Date(Date.UTC(2026, 0, 1, 0, 0, 0) + (stepClockMs[clockIdx] ?? 0)).toISOString();
+    const runId = 'run-sc' as RunId;
+    const workspaceId = 'ws-sc' as WorkspaceId;
+    const sessionId = 'sess-sc' as SessionId;
+    const agentId = 'ag-sc' as AgentId;
+    const agentSessionId = 'as-sc' as AgentSessionId;
+    const turnId = 'turn-sc' as TurnId;
+    const route = { kind: 'agent_session' as const, workspaceId, sessionId, runId, agentId, agentSessionId };
+    const config: RunConfig = {
+      modeRef: 'ctf@1',
+      model: { providerId: 'fixture', modelId: 'fixed', profileRef: 'prof' },
+      agentDepth,
+      workerSoftCheckpointMs: 900_000,
+      policyVersion: 'default-v1' as RunConfig['policyVersion'],
+      toolSetVersion: '1',
+      limits: {
+        maxModelAttempts: 10,
+        maxToolCalls: 10,
+        maxSteps: 10,
+        maxTotalTokens: 100_000,
+        wallTimeMs: 0,
+        modelTimeoutMs: 10_000,
+        toolTimeoutMs: 10_000,
+        maxParallelTools: 1,
+      },
+      retry,
+      responses: { storage: 'local_stateless' },
+    };
+    let turn: Turn = {
+      id: turnId,
+      runId,
+      agentSessionId,
+      inputMessageId: 'msg-in' as MessageId,
+      ordinal: 1,
+      status: 'running',
+    };
+    const attempts: ModelAttemptState[] = [];
+    const appended: EventIntent[] = [];
+    let lastAssistant: AssistantMessage | undefined;
+    let invokeCount = 0;
+
+    const binding: ProviderBinding = {
+      profileId: 'prof',
+      profileRevision: '1',
+      endpointFingerprint: 'ep',
+      credentialScopeRef: 'cred',
+      modelId: 'fixed',
+      codecId: 'openai-responses',
+      codecVersion: 1,
+      compatibilityKey: 'compat',
+      capabilityDigest: 'cap',
+    };
+
+    const composer: ContextComposer = {
+      async assemble() {
+        return {
+          messages: [],
+          binding,
+          responses: {
+            version: 1,
+            binding,
+            epochId: 'ep-1',
+            decision: { kind: 'full_reset', reason: 'initial' },
+            fullInputDigest: 'fd',
+            configurationDigest: 'cd',
+            replaySources: [],
+            transport: { mode: 'stateless' },
+            fullInput: [],
+          },
+          tools: [],
+          model: config.model,
+          surfaceSeq: 1,
+          selectedMessageIds: [],
+          omittedMessageIds: [],
+          providerVersions: {},
+          estimate: { inputTokens: 100, accuracy: 'conservative_estimate' },
+          outputReserve: 1024,
+          assemblyHash: 'ah',
+          warnings: [],
+        } as unknown as ContextAssembly;
+      },
+      async rebuildAfterOverflow(req) {
+        return composer.assemble(req);
+      },
+    };
+
+    const gateway: ModelGateway = {
+      async describe() {
+        return {
+          binding,
+          capabilities: {
+            contextWindow: 128_000,
+            maxOutputTokens: 4096,
+            tools: true,
+            parallelToolCalls: true,
+            structuredOutput: false,
+            streaming: false,
+            images: false,
+            files: false,
+            responses: { stateful: false, reasoning: false },
+          } as unknown as Awaited<ReturnType<ModelGateway['describe']>>['capabilities'],
+        };
+      },
+      async execute(request): Promise<ModelResponse> {
+        invokeCount += 1;
+        if (invokeCount === 1) {
+          clockIdx = 1;
+          return {
+            requestId: request.id,
+            providerResponseId: 'resp-1',
+            content: [],
+            toolCalls: [
+              {
+                outputIndex: 0,
+                providerCallId: 'pc-1',
+                toolName: 'noop',
+                arguments: { kind: 'json', value: {} },
+              },
+            ],
+            continuation: { mode: 'stateless' } as unknown as ModelResponse['continuation'],
+            turnDisposition: 'continue',
+            finishReason: 'tool_calls',
+            usage: { inputTokens: 10, outputTokens: 5, accuracy: 'reported' },
+          };
+        }
+        return {
+          requestId: request.id,
+          providerResponseId: 'resp-2',
+          content: [{ type: 'text', text: 'DONE' }],
+          toolCalls: [],
+          continuation: { mode: 'stateless' } as unknown as ModelResponse['continuation'],
+          turnDisposition: 'final',
+          finishReason: 'stop',
+          usage: { inputTokens: 10, outputTokens: 5, accuracy: 'reported' },
+        };
+      },
+      async generate(request, options) {
+        return gateway.execute(request, options);
+      },
+      async *stream() {},
+    };
+
+    const executor: ToolExecutor = {
+      async executeBatch() {
+        return { status: 'settled', callIds: [] };
+      },
+      async recover() {
+        return { status: 'settled', callIds: [] };
+      },
+    };
+
+    const loop = createAgentLoop({
+      logger: { info() {}, error() {} },
+      environment: {
+        async load() {
+          return {
+            route,
+            config,
+            membership: {
+              runId,
+              agentSessionId,
+              agentId,
+              role: 'worker',
+              teamMemberId: 'w1',
+              config,
+            },
+            workingDirectory: 'file:///w',
+          };
+        },
+      },
+      state: {
+        async run(): Promise<RunState> {
+          return {
+            runId,
+            status: 'running',
+            deadlineAt: '2099-01-01T00:00:00Z',
+            lastRunSeq: 1,
+            throughPosition: '1' as EventPosition,
+            activeTurnIds: [turnId],
+            blockedTurnIds: [],
+            unresolvedCallIds: [],
+            modelAttempts: attempts.length,
+            toolCallsStarted: 0,
+            stepsStarted: 0,
+            chargedUsage: { inputTokens: 0, outputTokens: 0, accuracy: 'reported' },
+            reservedTokens: 0,
+          };
+        },
+        async turn() {
+          return turn;
+        },
+        async turns() {
+          return [turn];
+        },
+        async ownedAgentSessions() {
+          return [];
+        },
+        async turnResult() {
+          return null;
+        },
+        async steps() {
+          return [];
+        },
+        async modelAttempts() {
+          return attempts;
+        },
+        async pendingTools() {
+          return [];
+        },
+      },
+      surface: {
+        async read() {
+          return {
+            agentSessionId,
+            projectionVersion: 2,
+            lastStreamSeq: 1,
+            throughPosition: '1' as EventPosition,
+            generation: 1,
+            groups: [],
+            continuations: [],
+            pendingRequestIds: [],
+            items: [],
+          };
+        },
+      },
+      journal: {
+        event(type, eventScope, payload) {
+          return {
+            id: `ev-${++seq}` as EventId,
+            type,
+            eventVersion: 1,
+            scope: eventScope,
+            occurredAt: nowIso(),
+            causationId: null,
+            payload,
+          } as EventIntent;
+        },
+        async receipt() {
+          return null;
+        },
+        async append(key, build) {
+          if (options?.failSoftCheckpoint && key.includes(':soft-checkpoint:')) {
+            throw new Error('simulated soft checkpoint rejection');
+          }
+          const events = typeof build === 'function' ? build(1) : build;
+          appended.push(...events);
+          for (const ev of events) {
+            if (ev.type === 'turn.completed') turn = { ...turn, status: 'completed' };
+            if (ev.type === 'message.assistant.added') lastAssistant = ev.payload.message;
+            if (ev.type === 'model.responded') {
+              const idx = attempts.findIndex((a) => a.stepId === ev.payload.stepId);
+              if (idx >= 0) {
+                attempts[idx] = {
+                  status: 'responded',
+                  stepId: ev.payload.stepId,
+                  request: attempts[idx]!.request,
+                  response: ev.payload.response,
+                  assistant: lastAssistant ?? {
+                    id: 'asst-fallback' as MessageId,
+                    agentSessionId,
+                    runId,
+                    turnId,
+                    role: 'assistant',
+                    content: [],
+                    toolCalls: [],
+                  },
+                };
+              }
+            } else if (ev.type === 'model.requested') {
+              attempts.push({
+                status: 'requested',
+                stepId: ev.payload.stepId,
+                request: ev.payload.request,
+              });
+            }
+          }
+          return {
+            commandId: `cmd-${seq}` as CommandId,
+            events: events as unknown as readonly RuntimeEvent[],
+            lastPosition: String(seq) as EventPosition,
+            deduplicated: false,
+          };
+        },
+      },
+      clock: {
+        now: nowIso,
+        async delay() {},
+      },
+      composer,
+      gateway,
+      executor,
+      registry: {
+        async snapshot() {
+          return { version: '1', definitions: [] };
+        },
+        async resolve() {
+          return {
+            definition: {
+              name: 'noop',
+              version: '1',
+              description: 'noop',
+              effects: 'read',
+              source: { kind: 'builtin' },
+              inputSchema: {},
+              supportsIdempotencyKey: false,
+              supportsReconcile: false,
+              concurrency: 'parallel_safe',
+              timeoutMs: 1000,
+            },
+            handler: {
+              async invoke() {
+                return { effect: 'none', outcome: { status: 'success', content: [] } };
+              },
+            },
+          };
+        },
+      } as unknown as ToolRegistry,
+      hash: () => 'h',
+      id: () => `id-${++seq}` as RequestId,
+    });
+
+    const result = await loop.resume(
+      { ...route, turnId, inputMessageId: turn.inputMessageId },
+      new AbortController().signal,
+    );
+    return {
+      result,
+      softCheckpoints: appended.filter(
+        (ev): ev is Extract<EventIntent, { type: 'message.user.added' }> =>
+          ev.type === 'message.user.added' &&
+          JSON.stringify(ev.payload.message.content).includes('[Soft Checkpoint'),
+      ),
+    };
+  }
+
+  it('injects periodic steering soft checkpoint reminder for Depth-1 worker when threshold elapses and skips Depth-2 helper', async () => {
+    const d1 = await runWithClock(1, [0, 960_000]);
+    expect(d1.result.status).toBe('completed');
+    expect(d1.softCheckpoints).toHaveLength(1);
+    expect(d1.softCheckpoints[0]!.payload.steering).toBe(true);
+    expect(JSON.stringify(d1.softCheckpoints[0]!.payload.message.content)).toContain('16m elapsed');
+
+    const d2 = await runWithClock(2, [0, 1_800_000]);
+    expect(d2.result.status).toBe('completed');
+    expect(d2.softCheckpoints).toHaveLength(0);
+  });
+
+  it('keeps the worker turn running cleanly when soft checkpoint append fails', async () => {
+    const res = await runWithClock(1, [0, 960_000], { failSoftCheckpoint: true });
+    expect(res.result.status).toBe('completed');
+    expect(res.softCheckpoints).toHaveLength(0);
+  });
+});

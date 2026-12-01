@@ -1,0 +1,113 @@
+import { connect } from 'node:net';
+import { realpath } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import {
+  decodeCommand,
+  decodeReply,
+  encodeIpcFrame,
+  IpcFrameReader,
+  maxReplyBodyBytes,
+  resolveHostEndpoint,
+  validHostCommandResult,
+} from '@saturn-universe/protocol';
+import type { ProtocolReply } from '@saturn-universe/protocol';
+import { CliError, isHostConnectionError, safeCode } from './cli-diagnostics.js';
+
+export const MAX_HOST_REQUEST_TIMEOUT_MS = 30_000;
+
+type HostReply =
+  | Extract<ProtocolReply, { ok: true }>
+  | (Omit<Extract<ProtocolReply, { ok: false }>, 'error'> & { readonly error: CliError });
+
+export async function request(
+  root: string,
+  command: unknown,
+  commandId: string,
+  timeoutMs = MAX_HOST_REQUEST_TIMEOUT_MS,
+  signal?: AbortSignal,
+): Promise<HostReply> {
+  signal?.throwIfAborted();
+  let decoded: ReturnType<typeof decodeCommand>;
+  try {
+    decoded = decodeCommand(
+      JSON.stringify({ protocolVersion: 1, requestId: randomUUID(), commandId, command }),
+    );
+  } catch {
+    throw new CliError('INVALID_COMMAND');
+  }
+  const timeout = Math.min(timeoutMs, MAX_HOST_REQUEST_TIMEOUT_MS);
+  if (!Number.isFinite(timeout) || timeout < 0) throw new RangeError('Invalid Host request timeout');
+  const deadline = timeout === 0 ? Infinity : performance.now() + timeout;
+  const { endpoint } = resolveHostEndpoint(root);
+  const frame = await new Promise<string>((resolve, reject) => {
+    const socket = connect({ path: endpoint, ...(signal ? { signal } : {}) });
+    const reader = new IpcFrameReader(maxReplyBodyBytes);
+    let settled = false;
+    const timer = timeout === 0 ? undefined : setTimeout(() => fail('HOST_TIMEOUT'), timeout).unref();
+
+    function settle(): boolean {
+      if (settled) return false;
+      settled = true;
+      clearTimeout(timer);
+      return true;
+    }
+
+    function fail(code: string): void {
+      if (!settle()) return;
+      socket.destroy();
+      reject(new CliError(code, undefined, isHostConnectionError(code)));
+    }
+
+    socket.setEncoding('utf8');
+    socket.once('error', (error: NodeJS.ErrnoException) =>
+      fail(['ENOENT', 'ECONNREFUSED'].includes(error.code ?? '') ? 'HOST_UNAVAILABLE' : 'HOST_DISCONNECTED'),
+    );
+    socket.once('connect', () => {
+      if (settled) return;
+      if (performance.now() >= deadline) return fail('HOST_TIMEOUT');
+      socket.write(encodeIpcFrame(decoded));
+    });
+    socket.on('data', (chunk) => {
+      if (settled) return;
+      if (performance.now() >= deadline) return fail('HOST_TIMEOUT');
+      reader.append(String(chunk));
+      const body = reader.take();
+      if (body === null) return fail('INVALID_REPLY');
+      if (body === undefined || !settle()) return;
+      socket.end();
+      resolve(body);
+    });
+    socket.once('close', () => fail('HOST_DISCONNECTED'));
+  });
+  try {
+    const reply = decodeReply(frame);
+    if (
+      reply.requestId !== decoded.requestId ||
+      (reply.ok && !validHostCommandResult(decoded.command, reply.result))
+    )
+      throw new Error();
+    if (!reply.ok) {
+      const { code, message, retryable } = reply.error;
+      return {
+        ...reply,
+        error: new CliError(
+          safeCode(code),
+          /\[diagnosticId: ([a-f0-9-]{36})\]/.exec(message)?.[1],
+          retryable,
+        ),
+      };
+    }
+    return reply;
+  } catch {
+    throw new CliError('INVALID_REPLY');
+  }
+}
+
+export async function workspaceRoot(value: string): Promise<string> {
+  try {
+    return await realpath(path.resolve(value));
+  } catch {
+    throw new CliError('WORKSPACE_UNAVAILABLE');
+  }
+}

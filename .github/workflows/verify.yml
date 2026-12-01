@@ -1,0 +1,89 @@
+name: verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  secret-scan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Gitleaks reads the PR's commit SHAs to determine what to scan.
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  workspace-checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26.x
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm verify --workspace
+      - name: Verify workspace boundaries and runtime contracts
+        run: >-
+          pnpm test
+          tests/boundaries.test.ts
+          packages/core/src/core.test.ts
+          packages/protocol/src/skills.test.ts
+          packages/tools/src/container-sandbox.test.ts
+          packages/tools/test/process-manager.test.ts
+          packages/tools/test/workspace.test.ts
+          tests/storage-artifacts.test.ts
+          tests/storage-regressions.test.ts
+          tests/host-admission.test.ts
+          tests/host-configuration.test.ts
+          tests/host-cli.test.ts
+          packages/storage/src/store.test.ts
+          apps/cli/src/provider.test.ts
+          apps/cli/src/client.test.ts
+          apps/cli/src/config-lock.test.ts
+          apps/cli/src/export.test.ts
+          apps/cli/src/host-launcher.test.ts
+          apps/cli/src/repl.test.ts
+          apps/cli/src/skill-cli.test.ts
+          tests/single-host-mode.test.ts
+          tests/request-context-pinning.test.ts
+          tests/host-context-extensions.test.ts
+          apps/runtime-host/src/skills-runtime.test.ts
+          apps/runtime-host/src/provider-catalog.test.ts
+          apps/runtime-host/src/cordis/plugin-loader.test.ts
+          apps/runtime-host/src/cordis/tools/web-search-tools-plugin.test.ts
+          --maxWorkers 1
+
+  core-runtime:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26.x
+          cache: pnpm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pnpm install --frozen-lockfile
+      - run: python -B scripts/verify-generated.py --node node
+      - run: python -B scripts/package-release.py --output dist/release --verify
+      - name: Verify the platform archive
+        shell: bash
+        run: python -B scripts/verify-release.py dist/release/*.zip --scenarios

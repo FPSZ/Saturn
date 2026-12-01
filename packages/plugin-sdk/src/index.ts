@@ -1,0 +1,205 @@
+import type {
+  AgentSessionId,
+  ContextProvider,
+  ContextProviderInput,
+  JsonValue,
+  LoggerPort,
+  ProviderProfile,
+  RuntimeHooks,
+  ToolContext,
+  ToolDefinition,
+  ToolHandler,
+  ToolRegistrationOptions,
+} from '@saturn-universe/core';
+
+export type { ContextProviderInput, ToolContext };
+
+export const SATURN_PLUGIN_API_VERSION = 1;
+export const SATURN_PLUGIN_SDK_VERSION = '0.1.0';
+export const SUPPORTED_CORDIS_VERSION = '4.1.0';
+
+interface PluginV1 {
+  readonly apiVersion: typeof SATURN_PLUGIN_API_VERSION;
+  readonly sdkVersion?: string;
+  readonly id: string;
+  readonly version: string;
+}
+
+export type SaturnAgentRoleV1 = 'main' | 'worker' | 'planner' | 'search';
+export type SaturnPluginScopeV1 =
+  | { readonly kind: 'global' }
+  | { readonly kind: 'role'; readonly roles: readonly SaturnAgentRoleV1[] }
+  | { readonly kind: 'agentSession'; readonly agentSessionId: AgentSessionId };
+
+export interface SaturnPluginScopeOptionsV1 {
+  readonly scope?: SaturnPluginScopeV1;
+}
+
+export interface SaturnPluginHookV1 extends RuntimeHooks {
+  /** Local to this plugin. The Host derives the persisted hook ID and version. */
+  readonly id: string;
+}
+
+export interface WorkerLifecycleEvent {
+  readonly phase: 'started' | 'completed';
+  readonly runId: string;
+  readonly sessionId?: string;
+  readonly memberId: string;
+  readonly parentMemberId?: string;
+  readonly workSubpath?: string;
+  readonly status?: 'completed' | 'failed' | 'interrupted';
+  readonly usage?: { readonly inputTokens: number; readonly outputTokens: number };
+}
+
+export interface PluginSessionPaths {
+  readonly sessionDir: string;
+  readonly assetsDir: string;
+  readonly pluginDataDir: string;
+}
+
+export interface SaturnPluginRegistrarV1 {
+  readonly pluginId: string;
+  readonly pluginVersion: string;
+  readonly workspaceRoot: string;
+  readonly logger: LoggerPort;
+  /** Host-scoped credential redaction for diagnostics and exports. */
+  registerSecret?(value: string): void;
+  redactValue?(value: JsonValue): JsonValue;
+  /** Resolve workspace-contained per-session directories owned by this plugin. */
+  resolveSessionPaths?(sessionId: string): PluginSessionPaths;
+  /** The workspace assignment of the calling agent, as resolved by the Host. */
+  resolveWorkspaceAssignment?(
+    context: Pick<ToolContext, 'runId' | 'agentSessionId'>,
+  ): Promise<{ readonly role: 'main' | 'worker'; readonly workSubpath?: string } | undefined>;
+  /** Mirror newly created host workspace subpaths into the active main sandbox, if sandboxed. */
+  syncWorkspaceSubpaths?(
+    context: Pick<ToolContext, 'runId' | 'agentSessionId'> & { readonly sessionId?: string },
+    subpaths: readonly string[],
+  ): Promise<{
+    readonly synced: readonly string[];
+    readonly skipped: readonly string[];
+    readonly partial: boolean;
+  }>;
+  /** Subscribe to worker sandbox lifecycle events emitted by the Host team scheduler. */
+  onWorkerLifecycle?(listener: (event: WorkerLifecycleEvent) => void | Promise<void>): () => void;
+  /** Report non-sensitive plugin runtime status fields (such as a local board URL) to the Host. */
+  reportStatus?(status: Readonly<Record<string, JsonValue>> | undefined): void;
+  registerTool(
+    definition: ToolDefinition,
+    handler: ToolHandler,
+    options?: ToolRegistrationOptions & SaturnPluginScopeOptionsV1,
+  ): () => void;
+  registerModelProfile(profile: ProviderProfile): () => void;
+  registerContextProvider(provider: ContextProvider, options?: SaturnPluginScopeOptionsV1): () => void;
+  registerHook(hook: SaturnPluginHookV1, options?: SaturnPluginScopeOptionsV1): () => void;
+  onDispose(cleanup: () => void | Promise<void>): void;
+}
+
+export interface SaturnPluginV1<Config = unknown> extends PluginV1 {
+  readonly kind: 'saturn-registrar';
+  readonly setup: (api: SaturnPluginRegistrarV1, config: Config) => void | Promise<void>;
+}
+
+/** Cordis accepts functions, classes and objects. The Host supplies the verified Context. */
+export type SaturnCordisPluginEntrypoint<Config> = (
+  | ((ctx: never, config: Config) => unknown)
+  | (new (ctx: never, config: Config) => object)
+  | { apply(ctx: never, config: Config): unknown }
+) & {
+  readonly name?: string;
+  readonly inject?: unknown;
+  readonly Config?: unknown;
+  readonly provide?: unknown;
+  readonly intercept?: unknown;
+};
+
+export interface SaturnCordisPluginV1<Config = unknown> extends PluginV1 {
+  readonly kind: 'cordis';
+  readonly cordisVersion: string;
+  /** The actual constructor from the plugin's Cordis module resolution. */
+  readonly cordisContextClass?: abstract new (...args: never[]) => object;
+  readonly plugin: SaturnCordisPluginEntrypoint<Config>;
+}
+
+type PluginDeclaration<T extends PluginV1 & { kind: string }> = Omit<T, 'kind' | 'apiVersion'> &
+  Partial<Pick<T, 'kind' | 'apiVersion'>>;
+
+export function defineSaturnPlugin<Config>(
+  declaration: PluginDeclaration<SaturnPluginV1<Config>>,
+): SaturnPluginV1<Config> {
+  return { ...declaration, kind: 'saturn-registrar', apiVersion: SATURN_PLUGIN_API_VERSION };
+}
+
+export function defineCordisPlugin<Config>(
+  declaration: PluginDeclaration<SaturnCordisPluginV1<Config>>,
+): SaturnCordisPluginV1<Config> {
+  return { ...declaration, kind: 'cordis', apiVersion: SATURN_PLUGIN_API_VERSION };
+}
+
+export type PluginCompatibilityInput = {
+  readonly apiVersion: number;
+  readonly sdkVersion?: string;
+} & (
+  | { readonly kind: 'saturn-registrar' }
+  | {
+      readonly kind: 'cordis';
+      readonly cordisVersion: string;
+      readonly cordisContextClass?: unknown;
+      readonly hostCordisContextClass?: unknown;
+    }
+);
+
+export type PluginCompatibilityResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly error: {
+        readonly code:
+          | 'PLUGIN_API_INCOMPATIBLE'
+          | 'PLUGIN_SDK_INCOMPATIBLE'
+          | 'PLUGIN_CORDIS_INCOMPATIBLE'
+          | 'PLUGIN_CORDIS_INSTANCE_MISMATCH';
+        readonly message: string;
+      };
+    };
+
+export function validatePluginCompatibility(input: PluginCompatibilityInput): PluginCompatibilityResult {
+  if (input.apiVersion !== SATURN_PLUGIN_API_VERSION)
+    return {
+      ok: false,
+      error: {
+        code: 'PLUGIN_API_INCOMPATIBLE',
+        message: `Expected Saturn plugin API ${SATURN_PLUGIN_API_VERSION}, received ${input.apiVersion}`,
+      },
+    };
+  if (input.sdkVersion !== undefined && input.sdkVersion !== SATURN_PLUGIN_SDK_VERSION)
+    return {
+      ok: false,
+      error: {
+        code: 'PLUGIN_SDK_INCOMPATIBLE',
+        message: `Expected Saturn plugin SDK ${SATURN_PLUGIN_SDK_VERSION}, received ${input.sdkVersion}`,
+      },
+    };
+  if (input.kind === 'cordis') {
+    if (input.cordisVersion !== SUPPORTED_CORDIS_VERSION)
+      return {
+        ok: false,
+        error: {
+          code: 'PLUGIN_CORDIS_INCOMPATIBLE',
+          message: `Expected Cordis ${SUPPORTED_CORDIS_VERSION}, received ${input.cordisVersion}`,
+        },
+      };
+    if (
+      typeof input.hostCordisContextClass !== 'function' ||
+      input.cordisContextClass !== input.hostCordisContextClass
+    )
+      return {
+        ok: false,
+        error: {
+          code: 'PLUGIN_CORDIS_INSTANCE_MISMATCH',
+          message: 'The plugin must resolve the same Cordis Context constructor as the Host',
+        },
+      };
+  }
+  return { ok: true };
+}

@@ -1,0 +1,134 @@
+# Saturn User Configuration Example (~/.saturn/config.toml)
+# Copy to ~/.saturn/config.toml (or run `saturn config init` / `saturn provider add`),
+# then verify with `saturn config check`.
+
+version = 1
+default_profile = "example/example-model"
+workspace_tools = true
+
+[run_defaults]
+mode_ref = "default@1"             # "default@1" | "ctf@1" | "<custom>@1"
+permission_mode = "default"        # "strict" | "default" | "full"
+planner = "off"                    # "off" | "auto"
+search = "off"                     # "off" | "selective"
+reasoning_effort = "high"          # Applied when the selected model supports reasoning
+# worker_reasoning_effort = "medium"
+# reasoning_summary = "concise"    # "auto" | "concise" | "detailed"
+max_model_attempts = 0             # 0 = unlimited
+max_tool_calls = 0                 # 0 = unlimited
+max_steps = 0                      # 0 = unlimited
+max_total_tokens = 0               # 0 = unlimited
+subagent_max_model_attempts = 25
+subagent_wall_time_ms = 900000     # 15 minutes for worker/subagent runs
+model_timeout_ms = 120000
+
+# Provider definition (`saturn provider add` populates this section automatically).
+# Run `saturn provider add` to store API keys under ~/.saturn/, or export the variable in your process environment.
+[providers.example]
+base_url = "https://api.example.com/v1"
+protocol = "openai-responses"      # "openai-responses" | "openai-chat" | "anthropic" | "gemini"
+credential_ref = "env:SATURN_PROVIDER_API_KEY"
+models = ["example-model"]
+
+# Optional: override model capabilities or pricing from the built-in catalog
+# [providers.example.model_overrides."example-model"]
+# context_window = 128000
+# max_output_tokens = 16384
+# reasoning_model = true
+# reasoning_efforts = ["low", "medium", "high"]
+
+# Optional: global MCP servers
+# [mcp_servers.docs]
+# transport = "http"
+# url = "https://api.example.com/mcp"
+# read_only_tools = ["search_docs"]
+
+# Optional: Host web tools across built-in and custom modes (runs on Host; sandboxes keep their own network policy).
+# Configure in ~/.saturn/config.toml or a file passed via --config.
+# Both tools are hidden when the key is absent from the Host process environment.
+# [web_search]
+# provider = "tavily"              # "tavily" | "brave" | "serper" | "exa" | "custom"
+# enabled = true
+# api_key_env = "SATURN_TAVILY_API_KEY"
+# Default keys for other providers: SATURN_BRAVE_API_KEY, SATURN_SERPER_API_KEY,
+# SATURN_EXA_API_KEY, SATURN_CUSTOM_API_KEY.
+# base_url = "https://search.example.com"  # Proxy base URL, or full POST endpoint for "custom"
+# default_max_results = 5         # 1..10
+# timeout_ms = 15000              # 1..60000
+# fetch_enabled = true
+# fetch_max_chars = 16000         # 1..40000
+# allow_fake_ip = true            # Allow DNS-resolved 198.18.0.0/15 (TUN Fake-IP); literal IPs stay blocked
+
+# Optional: trusted external plugins inside a custom Mode (allowed only in ~/.saturn/config.toml or --config)
+# [modes."review@1".plugins.my_plugin]
+# enabled = true
+# entry = "./plugins/my-plugin/index.mjs"
+# allowed_tools = ["my_read_tool", "my_write_tool"]
+# read_only_tools = ["my_read_tool"]
+# auto_approve_tools = ["my_write_tool"]
+
+# Optional: custom Mode definition (`saturn --mode review@1`)
+# [modes."review@1"]
+# display_name = "Code Review Mode"
+# description = "Read-only code review with isolated sandbox checks"
+#
+# [modes."review@1".prompts]
+# instructions = "Inspect diffs and report bugs with exact file/line evidence."
+#
+# [modes."review@1".tools]
+# workspace_tools = true
+# permission_mode = "strict"
+# denied_tools = ["write_file", "edit_file", "apply_patch"]
+#
+# [modes."review@1".sandbox]
+# backend = "docker"
+# scope = "per_run_and_worker"
+# image = "saturn-sandbox:latest"
+# network = "none"
+# fallback_policy = "fail_closed"
+
+# Optional: local challenge board (`saturn --mode ctf@1`)
+# [modes."ctf@1"]
+# max_active_challenges = 3
+# max_helpers_per_challenge = 2
+# per_challenge_wall_time_ms = 1200000
+# board_port = 0                       # 0 selects a free loopback port
+# auto_submit = false
+
+# Optional: heavy sandbox mode for kernel/QEMU/multi-question workflows (`saturn --mode security-heavy@1`)
+# Build the sandbox image first: `./docker/sandboxes/build.sh`
+# [modes."security-heavy@1"]
+# display_name = "Heavy Security Sandbox Mode"
+# description = "QEMU/kernel/multi-challenge security mode with bridge network, readonly mounts, and 2-level team"
+#
+# [modes."security-heavy@1".tools]
+# workspace_tools = true
+# denied_tools = ["run_readonly_command", "run_process"]
+#
+# [modes."security-heavy@1".team]
+# max_depth = 2
+#
+# [modes."security-heavy@1".sandbox]
+# backend = "docker"
+# scope = "per_run_and_worker"
+# image = "saturn-sandbox:latest"
+# network = "bridge"                 # Explicit opt-in free outbound bridge network (no domain allowlist)
+# kvm = true                         # Attaches --device /dev/kvm when available on host; gracefully degrades if absent
+# cap_add = ["SYS_PTRACE"]
+# tmpfs_size_mb = 2048
+# max_concurrent_containers = 6
+# allow_target_services = true
+# worker_allow_target_services = true
+# max_targets_per_run = 2
+# allowed_target_capabilities = ["SYS_CHROOT"]
+# fallback_policy = "fail_closed"
+#
+# [[modes."security-heavy@1".sandbox.readonly_mounts]]
+# host_path = "/path/to/readonly/kernel-src"
+# container_path = "/readonly/kernel-src"
+#
+# [modes."security-heavy@1".sandbox.resources]
+# cpus = 4
+# memory_mb = 8192
+# pids_limit = 512
+# disk_soft_limit_mb = 8192

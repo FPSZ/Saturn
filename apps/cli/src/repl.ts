@@ -1,0 +1,1933 @@
+import path from 'node:path';
+import { createInterface } from 'node:readline/promises';
+import {
+  isTerminalRunEventType,
+  MAX_SESSION_HISTORY_PAGE_SIZE,
+  mergeAgentContextMetrics,
+} from '@saturn-universe/protocol';
+import type {
+  AgentContextMetrics,
+  HostCommandInput,
+  HostCommandResults,
+  HostStatusSnapshot,
+  ModelDisplay,
+  SessionHistoryMessage,
+  SessionSummary,
+  TerminalRunStatus,
+  TodoItem,
+} from '@saturn-universe/protocol';
+import { formatDuration } from './duration.js';
+import { CliError, formatDiagnosticReference } from './cli-diagnostics.js';
+import { approvalCommand, sendHostCommand } from './host-command.js';
+import type { HostLaunchOptions, ManagedHost } from './host-launcher.js';
+import { createReplHostConnection } from './repl-host.js';
+import { createReplRunObserver } from './repl-run-observer.js';
+import {
+  renderApprovalPrompt,
+  renderAssistantText,
+  renderBanner,
+  renderConversationEvent,
+  renderProgressEvent,
+  renderUnifiedToolBlock,
+} from './renderer.js';
+import { createSessionHistoryLoader, historyEntryKey, messageEntryKey } from './session-history.js';
+import type { ConversationEntry, PendingApprovalView, RenderProgressEvent } from './renderer.js';
+import {
+  SLASH_COMMAND_HINTS,
+  SLASH_COMMAND_NAMES,
+  ensureSessionId,
+  ensureWorkspaceId,
+  handleSlashCommand,
+} from './slash-commands.js';
+import type { ReplHooks, ReplState, SubmitRunOptions } from './slash-commands.js';
+import { createOrbitalTui } from './tui.js';
+import type {
+  HostPhase,
+  OrbitalEntry,
+  OrbitalEntryKind,
+  OrbitalSatellite,
+  OrbitalTui,
+  ThinkingPhase,
+} from './tui.js';
+
+export interface ReplOptions extends HostLaunchOptions {
+  readonly workdir: string;
+  readonly modeRef?: string | undefined;
+  readonly skillRefs?: readonly string[] | undefined;
+  readonly sessionId?: string | undefined;
+}
+
+type RunSubmissionInput = Extract<HostCommandInput, { type: 'run.submit' }>['input'];
+
+function replSubmission(
+  state: ReplState,
+  runOptions: SubmitRunOptions,
+  target: { workspaceId: string; sessionId: string; modeRef: string | undefined; streamText?: true },
+): RunSubmissionInput {
+  const config: NonNullable<RunSubmissionInput['config']> = {};
+  if (target.streamText) config.streamText = target.streamText;
+  if (target.modeRef) config.modeRef = target.modeRef;
+  if (runOptions.team) config.team = { ...runOptions.team, members: [...runOptions.team.members] };
+  const reasoningEffort = state.reasoningEffort ?? state.profileDefaultReasoningEffort;
+  if (reasoningEffort !== undefined) {
+    config.responses = {
+      storage: 'local_stateless',
+      ...(reasoningEffort && reasoningEffort !== 'off' ? { reasoning: { effort: reasoningEffort } } : {}),
+    };
+  }
+  if (state.workerReasoningEffort !== undefined) config.workerReasoningEffort = state.workerReasoningEffort;
+  if (state.disabledSkills?.length) config.disabledSkills = [...state.disabledSkills];
+  return {
+    workspaceId: target.workspaceId,
+    sessionId: target.sessionId,
+    permissionMode: state.permissionMode,
+    content: [{ type: 'text', text: runOptions.text }],
+    ...(state.profile ? { profile: state.profile } : {}),
+    ...(state.taskProfile ? { taskProfile: state.taskProfile } : {}),
+    ...(Object.keys(config).length ? { config } : {}),
+    ...(state.skillRefs.length ? { skillRefs: [...state.skillRefs] } : {}),
+    ...(runOptions.teamHint ? { teamHint: runOptions.teamHint } : {}),
+    ...(runOptions.teamPreset ? { teamPreset: runOptions.teamPreset } : {}),
+  };
+}
+
+function quoteShellArg(value: string): string {
+  return /[\s"'$&|<>()^;!*?~]/.test(value) ? `"${value.replace(/"/g, '\\"')}"` : value;
+}
+
+export function formatResumeCommand(workdir: string, sessionId: string, cwd = process.cwd()): string {
+  const resolvedWorkdir = path.resolve(workdir);
+  const resolvedCwd = path.resolve(cwd);
+  const isSameDir =
+    process.platform === 'win32'
+      ? resolvedWorkdir.toLowerCase() === resolvedCwd.toLowerCase()
+      : resolvedWorkdir === resolvedCwd;
+  const sid = quoteShellArg(sessionId);
+  if (isSameDir) {
+    return `saturn --session ${sid}`;
+  }
+  return `saturn -C ${quoteShellArg(workdir)} --session ${sid}`;
+}
+
+function writeOut(text: string): void {
+  process.stdout.write(text);
+}
+
+function writeLine(text: string): void {
+  process.stdout.write(text + '\n');
+}
+
+function formatCliError(error: unknown): string {
+  if (error instanceof CliError) {
+    if (error.code === 'CREDENTIAL_UNAVAILABLE') {
+      return `Error: ${error.code} (diagnosticId=${error.diagnosticId}). Configure credentials in ~/.saturn/credentials.toml or run \`/config check\`.`;
+    }
+    if (error.code === 'MODE_MISMATCH') {
+      return `Error: MODE_MISMATCH (diagnosticId=${error.diagnosticId}). 当前工作区 Host 运行在其他 Mode 下；请使用 \`/mode <target>\` 切换或重启 Host。`;
+    }
+    if (error.code === 'SANDBOX_UNAVAILABLE' || error.code === 'SANDBOX_IMAGE_MISSING') {
+      return `Error: ${error.code} (diagnosticId=${error.diagnosticId}). Sandbox runtime or image is unavailable; build images via docker/sandboxes/build.sh or pass --allow-unsafe-sandbox-fallback for local debugging.`;
+    }
+    return `Error: ${formatDiagnosticReference(error)}`;
+  }
+  if (error instanceof Error) return `Error: ${error.message}`;
+  return 'Error: Command failed';
+}
+
+function activeRestartMessage(targetMode?: string): string {
+  const operation = targetMode === undefined ? '重启 Host' : '切换 Mode';
+  return `当前有正在执行的任务，请等待完成或先 /cancel 后再${operation}`;
+}
+
+function createApprovalQueue(
+  root: string,
+  prompt: (pending: PendingApprovalView, signal: AbortSignal) => Promise<'y' | 'n' | 'd' | null>,
+  report: (text: string) => void,
+) {
+  let pending: readonly PendingApprovalView[] = [];
+  let active: { approvalId: string; controller: AbortController } | undefined;
+  let work: Promise<void> | undefined;
+  let resolved = 0;
+  let receivedSnapshot = false;
+  const shown = new Set<string>();
+
+  async function drain() {
+    for (;;) {
+      const approval = pending.find(({ approvalId }) => !shown.has(approvalId));
+      if (!approval) return;
+      const { approvalId, toolCallId, toolName } = approval;
+      const controller = new AbortController();
+      active = { approvalId, controller };
+      shown.add(approvalId);
+      try {
+        const decision = await prompt(approval, controller.signal);
+        if (controller.signal.aborted) continue;
+        if (decision === null || decision === 'd') {
+          report(`[Deferred] ${toolName}. Use /approve or /deny later.`);
+          continue;
+        }
+        const approved = decision === 'y';
+        await sendHostCommand(
+          root,
+          approvalCommand(
+            { approvalId, toolCallId },
+            { approved, reason: approved ? 'Approved in CLI' : 'Denied in CLI' },
+          ),
+        );
+        resolved++;
+        report(`  ${approved ? 'Approved' : 'Denied'} ${toolName}.`);
+      } catch (error) {
+        if (!controller.signal.aborted) report(formatCliError(error));
+      } finally {
+        active = undefined;
+      }
+    }
+  }
+
+  function update(snapshot: readonly PendingApprovalView[]) {
+    pending = snapshot;
+    if (active && !pending.some(({ approvalId }) => approvalId === active!.approvalId))
+      active.controller.abort();
+    if (!work && pending.some(({ approvalId }) => !shown.has(approvalId))) {
+      work = drain().finally(() => {
+        work = undefined;
+        update(pending);
+      });
+    }
+  }
+
+  return {
+    observe(snapshot: readonly PendingApprovalView[] | undefined) {
+      if (!snapshot) return;
+      receivedSnapshot = true;
+      update(snapshot);
+    },
+    async finishPause(runId: string, reason: string | undefined, signal: AbortSignal) {
+      if (!receivedSnapshot && reason === 'approval') {
+        const details = await sendHostCommand(root, { type: 'run.query', runId }, { signal });
+        if (signal.aborted) return;
+        update(
+          (details.tools ?? []).flatMap(({ call, memberId, approval }) => {
+            if (approval?.status !== 'pending') return [];
+            return [
+              {
+                toolCallId: call.id,
+                toolName: call.toolName,
+                approvalId: approval.request.approvalId,
+                resources: approval.request.resources ?? [],
+                reason: approval.request.reason ?? '',
+                ...(memberId ? { memberId } : {}),
+              },
+            ];
+          }),
+        );
+      }
+      await work;
+    },
+    get resolved() {
+      return resolved;
+    },
+    async close() {
+      update([]);
+      await work;
+    },
+  };
+}
+
+function isSessionScopedEvent(type: string): boolean {
+  return type.startsWith('model.') || type.startsWith('message.') || type.startsWith('tool.call.');
+}
+
+export function showTeamEvent(event: RenderProgressEvent, member: ReplState['member']): boolean {
+  if (event.type.startsWith('tool.approval.')) return true;
+  if (event.type === 'run.team.message.sent')
+    return member ? event.to === member.id || event.from === member.id : event.to === 'main';
+  if (member) {
+    if (event.agentSessionId) return event.agentSessionId === member.agentSessionId;
+    if (event.memberId) return event.memberId === member.id;
+    return !isSessionScopedEvent(event.type);
+  }
+  return !event.memberId || event.memberId === 'main' || event.memberId === 'planner';
+}
+
+function activeModeRef(state: ReplState, status?: HostStatusSnapshot): string | undefined {
+  return status?.activeMode?.ref ?? state.activeMode?.ref ?? state.modeRef;
+}
+
+function hydrateDefaultsFromStatus(state: ReplState, status?: HostStatusSnapshot): void {
+  const defaults = status?.runDefaults;
+  if (!defaults) return;
+  const mutated = state.userMutatedDefaults;
+  if (!mutated?.has('permission') && defaults.permissionMode) {
+    state.permissionMode = defaults.permissionMode;
+  }
+  if (
+    !mutated?.has('effort') &&
+    state.reasoningEffort === undefined &&
+    defaults.reasoningEffort !== undefined
+  ) {
+    state.reasoningEffort = defaults.reasoningEffort;
+  }
+  if (
+    !mutated?.has('workerEffort') &&
+    state.workerReasoningEffort === undefined &&
+    defaults.workerReasoningEffort !== undefined
+  ) {
+    state.workerReasoningEffort = defaults.workerReasoningEffort;
+  }
+}
+
+function resolveProfileTelemetry(state: ReplState, status?: HostStatusSnapshot, running?: ModelDisplay) {
+  const profiles = status?.profiles ?? [];
+  const activeName =
+    state.profile ??
+    (state.taskProfile ? status?.taskProfiles?.[state.taskProfile] : undefined) ??
+    status?.selectedProfile ??
+    status?.defaultProfile;
+  const active = profiles.find((item) => item.name === activeName);
+  const profileName = active?.name ?? state.profile ?? 'no profile';
+  const modelId = running?.modelId ?? active?.modelId ?? status?.modelId;
+  const effort = running
+    ? running.reasoningEffort
+    : (state.reasoningEffort ??
+      (state.profileDefaultReasoningEffort === undefined
+        ? (active?.reasoningEffort ?? status?.reasoningEffort)
+        : (state.profileDefaultReasoningEffort ?? (active?.reasoningModel ? 'auto' : undefined))));
+  const availableReasoningEfforts = active?.reasoningEfforts ?? status?.reasoningEfforts;
+  const contextWindow = active?.contextWindow ?? status?.contextWindow;
+  const profileLabel = modelId ? [modelId, effort].filter(Boolean).join(' · ').toUpperCase() : '—';
+  const credReady = Boolean(running || (active ? active.ready !== false : status?.modelId));
+  let warning: string | undefined;
+  if (status) {
+    if (status.sandbox?.fallbackActive) {
+      warning = `UNSAFE SANDBOX FALLBACK (${status.sandbox.backend} → host)`;
+    } else if (!profiles.length && !status.modelId) {
+      warning = 'No profile configured · run /config init';
+    } else if (active && active.ready === false) {
+      warning = `Missing credential for ${active.name} · /config check`;
+    }
+  }
+  return {
+    profileLabel,
+    profileName,
+    modelId,
+    reasoningEffort: effort,
+    workerReasoningEffort: state.workerReasoningEffort,
+    availableReasoningEfforts,
+    contextWindow,
+    credReady,
+    workspaceTools: Boolean(status?.workspaceTools),
+    warning,
+  };
+}
+
+function eventEntryKind(event: RenderProgressEvent): OrbitalEntryKind {
+  switch (event.type) {
+    case 'run.search.started':
+    case 'run.search.branch.created':
+    case 'run.search.branch.evaluated':
+    case 'run.search.converged':
+      return 'planner';
+    case 'run.team.planned':
+    case 'run.team.message.sent':
+      return 'team';
+    case 'message.assistant.added':
+      return event.memberId && event.memberId !== 'main' ? 'team' : 'assistant';
+    case 'model.responded':
+      return event.text?.trim() ? 'thinking' : 'system';
+    case 'tool.call.requested':
+    case 'tool.call.started':
+      return 'tool';
+    case 'tool.call.denied':
+    case 'tool.call.rejected':
+    case 'tool.call.failed':
+      return 'error';
+    case 'tool.call.settled': {
+      const isCommand = event.toolName === 'run_process' || event.toolName === 'run_readonly_command';
+      const nonZeroCommand =
+        isCommand && Boolean(event.exitSignal || (event.exitCode !== undefined && event.exitCode !== 0));
+      if (nonZeroCommand || event.toolStatus === 'success' || event.toolStatus === 'cancelled') return 'tool';
+      return 'error';
+    }
+    case 'tool.call.outcome_unknown':
+      return 'error';
+    case 'tool.approval.requested':
+    case 'tool.approval.resolved':
+      return 'approval';
+    case 'run.failed':
+    case 'turn.failed':
+    case 'step.failed':
+    case 'model.failed':
+      return 'error';
+    default:
+      return 'system';
+  }
+}
+
+function initialReplState(options: ReplOptions): ReplState {
+  return {
+    workdir: options.workdir,
+    ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+    ...(options.profile ? { profile: options.profile } : {}),
+    ...(options.taskProfile ? { taskProfile: options.taskProfile } : {}),
+    ...(options.modeRef ? { modeRef: options.modeRef } : {}),
+    skillRefs: [...(options.skillRefs ?? [])],
+    permissionMode: 'default',
+    runCursors: new Map<string, string>(),
+  };
+}
+
+async function runPipedRepl(options: ReplOptions, hostOptions: HostLaunchOptions): Promise<void> {
+  const state = initialReplState(options);
+  const connection = createReplHostConnection(state, hostOptions);
+  let initialHost: ManagedHost;
+  try {
+    initialHost = connection.accept(await connection.launch());
+  } catch (error) {
+    process.stderr.write(formatCliError(error) + '\n');
+    process.exitCode = error instanceof CliError && error.code.startsWith('HOST_') ? 3 : 1;
+    return;
+  }
+
+  hydrateDefaultsFromStatus(state, initialHost.status);
+
+  async function printMemberHistory() {
+    if (!state.member) return;
+    const { parentSessionId, agentSessionId, id } = state.member;
+    const page = await sendHostCommand(state.workdir, {
+      type: 'session.history',
+      sessionId: parentSessionId,
+      agentSessionId,
+      limit: MAX_SESSION_HISTORY_PAGE_SIZE,
+    });
+    writeLine('团队成员 ' + id);
+    for (const { role, text } of page.messages) writeLine('[' + role + '] ' + text);
+  }
+
+  if (state.sessionId) {
+    try {
+      const session = await sendHostCommand(state.workdir, {
+        type: 'session.query',
+        sessionId: state.sessionId,
+      });
+      state.member = session.member;
+      if (session.member) state.lastRunId = session.latestRun?.id;
+      await printMemberHistory();
+    } catch (error) {
+      writeLine(formatCliError(error));
+    }
+  }
+
+  const buildBanner = () =>
+    renderBanner({
+      workdir: state.workdir,
+      sessionId: state.sessionId,
+      profile: state.profile,
+      skillRefs: state.skillRefs,
+      status: state.host?.status ?? initialHost.status,
+      ownedHost: state.host?.owned ?? initialHost.owned,
+    });
+
+  writeOut(buildBanner());
+
+  let inputClosed = false;
+  let exitRequested = false;
+  const runObserver = createReplRunObserver(state.workdir, state.runCursors);
+  let sigintArmed = false;
+  let sigintTimer: ReturnType<typeof setTimeout> | undefined;
+  const lineQueue: string[] = [];
+  let lineWaiter: ((line: string | null) => void) | undefined;
+
+  const disarmSigint = () => {
+    sigintArmed = false;
+    if (sigintTimer) {
+      clearTimeout(sigintTimer);
+      sigintTimer = undefined;
+    }
+  };
+
+  const rl = createInterface({
+    input: process.stdin,
+    output: process.stdout,
+    terminal: false,
+    historySize: 200,
+    completer: (line: string): [string[], string] => {
+      if (!line.startsWith('/')) return [[], line];
+      const matches = SLASH_COMMAND_NAMES.filter((name) => name.startsWith(line));
+      return [matches.length ? matches : [...SLASH_COMMAND_NAMES], line];
+    },
+  });
+
+  rl.on('line', (line) => {
+    disarmSigint();
+    if (lineWaiter) {
+      const resolve = lineWaiter;
+      lineWaiter = undefined;
+      resolve(line);
+    } else {
+      lineQueue.push(line);
+    }
+  });
+
+  rl.once('close', () => {
+    disarmSigint();
+    inputClosed = true;
+    runObserver.close();
+    if (lineWaiter) {
+      const resolve = lineWaiter;
+      lineWaiter = undefined;
+      resolve(null);
+    }
+  });
+
+  const onSigint = () => {
+    if (runObserver.detach()) {
+      disarmSigint();
+      return;
+    }
+    if (sigintArmed) {
+      disarmSigint();
+      exitRequested = true;
+      rl.close();
+      return;
+    }
+    sigintArmed = true;
+    writeLine('\n再按一次 Ctrl+C 退出（或输入 /exit）');
+    sigintTimer = setTimeout(() => {
+      sigintArmed = false;
+      sigintTimer = undefined;
+    }, 2000);
+    sigintTimer.unref();
+  };
+
+  rl.on('SIGINT', onSigint);
+  process.on('SIGINT', onSigint);
+
+  async function promptLine(prompt: string, signal?: AbortSignal): Promise<string | null> {
+    if (exitRequested || signal?.aborted) return null;
+    if (!inputClosed) {
+      rl.setPrompt(prompt);
+      rl.prompt();
+    }
+    if (lineQueue.length > 0) return lineQueue.shift()!;
+    if (inputClosed) return null;
+    return new Promise<string | null>((resolve) => {
+      const abort = () => {
+        lineWaiter = undefined;
+        resolve(null);
+      };
+      signal?.addEventListener('abort', abort, { once: true });
+      lineWaiter = (line) => {
+        signal?.removeEventListener('abort', abort);
+        resolve(line);
+      };
+    });
+  }
+
+  async function ensureConnected(): Promise<ManagedHost> {
+    if (state.host) {
+      try {
+        await connection.refreshStatus();
+        if (state.host) return state.host;
+      } catch (error) {
+        if (!(error instanceof CliError) || error.code !== 'HOST_UNAVAILABLE') throw error;
+        state.host = undefined;
+      }
+    }
+    const launched = connection.accept(await connection.launch());
+    hydrateDefaultsFromStatus(state, launched.status);
+    return launched;
+  }
+
+  async function restartConnection(targetMode?: string): Promise<HostStatusSnapshot> {
+    if (runObserver.active) {
+      throw new Error(activeRestartMessage(targetMode));
+    }
+    return (await connection.restart(targetMode)).status;
+  }
+
+  async function followRun(runId: string, initialAfter = '0'): Promise<void> {
+    let startedAt: number | undefined;
+    let endedAt: number | undefined;
+    if (initialAfter !== '0') {
+      const details = await sendHostCommand(state.workdir, { type: 'run.query', runId });
+      if (details.startedAt) startedAt = Date.parse(details.startedAt);
+    }
+
+    const approvals = createApprovalQueue(
+      state.workdir,
+      async (pending, signal) => {
+        writeLine(renderApprovalPrompt(pending));
+        for (;;) {
+          const answer = (await promptLine('  Choice [y/n/d]: ', signal))?.trim().toLowerCase();
+          if (answer === undefined) return null;
+          if (answer === 'y' || answer === 'yes') return 'y';
+          if (answer === 'n' || answer === 'no') return 'n';
+          if (answer === 'd' || answer === 'defer') return 'd';
+          writeLine('  Please enter y, n, or d.');
+        }
+      },
+      writeLine,
+    );
+    try {
+      const result = await runObserver.follow({
+        runId,
+        after: initialAfter,
+        approvals,
+        onReconnect: writeLine,
+        onPage(_page, events) {
+          let reportedError = false;
+          for (const event of events) {
+            if (event.occurredAt) {
+              if (event.type === 'run.started') startedAt = Date.parse(event.occurredAt);
+              if (isTerminalRunEventType(event.type)) endedAt = Date.parse(event.occurredAt);
+            }
+            if (!showTeamEvent(event, state.member)) continue;
+            if (event.error) reportedError = true;
+            const rendered = renderProgressEvent(event);
+            if (rendered) writeLine(rendered);
+          }
+          return reportedError;
+        },
+      });
+      if (!result) return;
+
+      if (result.detached) {
+        writeLine(
+          `[Detached] Run ${runId} (cursor=${result.cursor}). Use /attach ${runId} to resume watching.`,
+        );
+        return;
+      }
+      if (result.status === 'paused') {
+        writeLine(
+          `[Paused] Run ${runId} reason=${result.pauseReason ?? 'unknown'}. Use /resume or /reconcile.`,
+        );
+        return;
+      }
+
+      if (startedAt !== undefined && endedAt !== undefined)
+        writeLine('任务用时 ' + formatDuration(endedAt - startedAt));
+      if (result.status === 'failed' && !result.reportedError) {
+        const details = await sendHostCommand(state.workdir, {
+          type: 'run.query',
+          runId,
+        });
+        if (details.error) {
+          writeLine(`Error: ${formatDiagnosticReference(details.error)}`);
+        }
+      }
+    } finally {
+      await approvals.close();
+    }
+  }
+
+  async function submitAndFollow(runOptions: SubmitRunOptions): Promise<void> {
+    if (state.member) throw new Error('请返回主会话提交任务（/team --member main）');
+    await ensureConnected();
+    const workspaceId = await ensureWorkspaceId(state);
+    const sessionId = await ensureSessionId(state);
+
+    const input = replSubmission(state, runOptions, {
+      workspaceId,
+      sessionId,
+      modeRef: state.activeMode?.ref ?? state.modeRef,
+    });
+
+    const result = await sendHostCommand(state.workdir, {
+      type: 'run.submit',
+      input,
+    });
+    state.lastRunId = result.runId;
+    state.hasRunHistory = true;
+    state.runCursors.set(result.runId, '0');
+    await followRun(result.runId, '0');
+  }
+
+  const hooks: ReplHooks = {
+    write: writeOut,
+    writeLine,
+    submitAndFollow,
+    followRun,
+    ensureConnected,
+    refreshHostStatus: connection.refreshSnapshot,
+    isRunActive: () => runObserver.active,
+    switchMode: restartConnection,
+    restartHost: restartConnection,
+    renderBanner: buildBanner,
+    onSessionChanged() {
+      void printMemberHistory().catch((error) => writeLine(formatCliError(error)));
+    },
+  };
+
+  try {
+    for (;;) {
+      const rawLine = await promptLine('saturn> ');
+      if (rawLine === null || exitRequested) break;
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+
+      try {
+        if (trimmed.startsWith('/')) {
+          const action = await handleSlashCommand(trimmed, state, hooks);
+          if (action === 'exit') break;
+        } else {
+          await submitAndFollow({ text: trimmed });
+        }
+      } catch (error) {
+        writeLine(formatCliError(error));
+      }
+    }
+  } finally {
+    disarmSigint();
+    rl.off('SIGINT', onSigint);
+    process.off('SIGINT', onSigint);
+    if (!inputClosed) rl.close();
+    process.stdin.pause();
+    if (state.host?.owned && state.host.stop) {
+      await state.host.stop();
+    }
+    if (state.sessionId) {
+      process.stdout.write(
+        `\n会话已保存，使用以下命令恢复会话：\n  ${formatResumeCommand(state.workdir, state.sessionId)}\n`,
+      );
+    }
+  }
+}
+
+async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions): Promise<void> {
+  const state = initialReplState(options);
+  const connection = createReplHostConnection(state, hostOptions);
+
+  let sessionSummary: SessionSummary | undefined;
+  let runningModel: ModelDisplay | undefined;
+  let retainedContextTelemetry: AgentContextMetrics | undefined;
+  let todos: TodoItem[] = [];
+  let exiting = false;
+  const runObserver = createReplRunObserver(state.workdir, state.runCursors);
+  let followingRun: string | undefined;
+  let pendingRun: Promise<HostCommandResults['run.submit']> | undefined;
+  const runStarts = new Map<string, number>();
+  let openingMember = false;
+  let navigationSeq = 0;
+  let navigationAbort: AbortController | undefined;
+  let lastHostConnectedAt = 0;
+  const liveMemberSessions = new Map<string, string>();
+  let interruptingRun: string | undefined;
+  let latestRunPausedOrCheckpoint = false;
+
+  const tui: OrbitalTui = createOrbitalTui({
+    hints: SLASH_COMMAND_HINTS,
+    initialModel: {
+      workdir: state.workdir,
+      hostPhase: 'connecting',
+      ...resolveProfileTelemetry(state, undefined),
+      permissionMode: state.permissionMode,
+      workspaceTools: false,
+      ...(state.modeRef ? { modeRef: state.modeRef } : {}),
+      skillRefs: [...state.skillRefs],
+      ...(state.sessionId ? { sessionId: state.sessionId } : {}),
+      runCount: 0,
+      turnCount: 0,
+      todos: [],
+      inboxCount: 0,
+      activeRun: false,
+      satellites: [{ id: 'main', role: 'main', status: 'idle' }],
+      showSidebar: true,
+    },
+  });
+
+  const syncTuiTelemetry = (phaseOverride?: HostPhase) => {
+    const status = state.host?.status;
+    const hostPhase: HostPhase =
+      phaseOverride ?? (state.host ? (state.host.owned ? 'ready' : 'attached') : 'connecting');
+    const resolvedProfile = resolveProfileTelemetry(state, status, runningModel);
+    tui.updateTelemetry({
+      hostPhase,
+      ...resolvedProfile,
+      usage: retainedContextTelemetry,
+      permissionMode: state.permissionMode,
+      ...(activeModeRef(state, status) ? { modeRef: activeModeRef(state, status) } : { modeRef: undefined }),
+      activeMode: status?.activeMode ?? state.activeMode,
+      sandbox: status?.sandbox,
+      skillRefs: [...state.skillRefs],
+      ...(state.disabledSkills?.length ? { disabledSkills: [...state.disabledSkills] } : {}),
+      ...(state.sessionId ? { sessionId: state.sessionId } : { sessionId: undefined }),
+      teamMember: state.member?.id,
+      runCount: sessionSummary?.runCount ?? 0,
+      turnCount: sessionSummary?.turnCount ?? 0,
+      stepCount: sessionSummary?.stepCount,
+      mainTurn: sessionSummary?.mainTurn,
+      latestRunStatus: sessionSummary?.latestRun?.status,
+      todos: [...todos],
+      availableProfiles: status?.profiles,
+      availableModes: status?.availableModes,
+      availableSkills: status?.skills,
+      discoveredSkills: status?.discoveredSkills,
+      mcpServers: status?.mcpServers,
+      availableTeamPresets: status?.teamPresets,
+      boardUrl: formatBoardUrlForSession(status?.boardUrl),
+      configSource: status?.configSource,
+    });
+  };
+
+  function formatBoardUrlForSession(boardUrl?: string): string | undefined {
+    if (!boardUrl) return undefined;
+    if (!state.sessionId) return boardUrl;
+    try {
+      const parsed = new URL(boardUrl);
+      if (!parsed.searchParams.has('session') && !parsed.searchParams.has('sessionId')) {
+        parsed.searchParams.set('session', state.sessionId);
+      }
+      return parsed.toString();
+    } catch {
+      return boardUrl;
+    }
+  }
+
+  let lastAnnouncedBoardUrl: string | undefined;
+  const announceBoardUrl = (boardUrl?: string) => {
+    const sessionBoardUrl = formatBoardUrlForSession(boardUrl);
+    if (!sessionBoardUrl) {
+      lastAnnouncedBoardUrl = undefined;
+      return;
+    }
+    if (sessionBoardUrl === lastAnnouncedBoardUrl) return;
+    lastAnnouncedBoardUrl = sessionBoardUrl;
+    tui.appendEntry('system', `Board: ${sessionBoardUrl}`);
+  };
+
+  let sessionToken = new AbortController();
+  let viewGeneration = 0;
+  let restoredSessionId: string | undefined;
+  let history:
+    | {
+        sessionId: string;
+        agentSessionId: string | undefined;
+        loader: ReturnType<typeof createSessionHistoryLoader>;
+      }
+    | undefined;
+  let lastSummaryRefresh = 0;
+  let lastHostStatusRefresh = 0;
+  let hostStatusRefreshInFlight: ReturnType<typeof connection.refreshStatus> | undefined;
+  let hostStatusRefreshQueued = false;
+
+  async function refreshHostStatus(signal: AbortSignal, force = false) {
+    if (exiting || !state.host) return;
+    if (hostStatusRefreshInFlight && !force) {
+      hostStatusRefreshQueued = true;
+      return;
+    }
+    if (force) hostStatusRefreshQueued = false;
+    const request = connection.refreshStatus({ signal, merge: true });
+    hostStatusRefreshInFlight = request;
+    lastHostStatusRefresh = Date.now();
+    try {
+      const refreshed = await request;
+      if (exiting || signal.aborted || !refreshed || state.host !== refreshed.current) return;
+      lastHostConnectedAt = Date.now();
+      const { sandbox: prevSandbox, boardUrl: prevBoardUrl } = refreshed.previous.status;
+      const nextStatus = refreshed.current.status;
+      const nextSandbox = nextStatus.sandbox;
+      const sandboxChanged =
+        prevSandbox?.backend !== nextSandbox?.backend ||
+        prevSandbox?.state !== nextSandbox?.state ||
+        prevSandbox?.activeContainers !== nextSandbox?.activeContainers ||
+        prevSandbox?.fallbackActive !== nextSandbox?.fallbackActive ||
+        prevSandbox?.image !== nextSandbox?.image ||
+        prevSandbox?.reason !== nextSandbox?.reason;
+      const boardUrlChanged = prevBoardUrl !== nextStatus.boardUrl;
+      if (sandboxChanged || boardUrlChanged) syncTuiTelemetry();
+      if (boardUrlChanged) announceBoardUrl(nextStatus.boardUrl);
+    } catch {
+      // A later poll can recover sandbox telemetry after a transient disconnect.
+    } finally {
+      if (hostStatusRefreshInFlight === request) {
+        hostStatusRefreshInFlight = undefined;
+        if (hostStatusRefreshQueued && !exiting && !signal.aborted) {
+          hostStatusRefreshQueued = false;
+          void refreshHostStatus(signal);
+        }
+      }
+    }
+  }
+
+  function applySummary(info: SessionSummary, targetId: string, initial = false) {
+    if (exiting || state.sessionId !== targetId) return;
+    if (
+      sessionSummary?.id === targetId &&
+      sessionSummary.cursor &&
+      (!info.cursor || BigInt(info.cursor) < BigInt(sessionSummary.cursor))
+    )
+      return;
+    if (info.member) state.member = info.member;
+    if (history) bindHistory(targetId);
+    if ((info.runCount ?? 0) > 0 || info.latestRun?.id) state.hasRunHistory = true;
+    sessionSummary = { ...info, id: targetId };
+    todos = [...(info.todos ?? [])];
+    if (initial) {
+      state.lastRunId ??= info.latestRun?.id;
+      tui.updateTelemetry({ pauseReason: info.latestRun?.pauseReason });
+    }
+    syncTuiTelemetry();
+  }
+
+  async function refreshSummary(initial = false) {
+    if (!state.sessionId) return;
+    const targetId = state.sessionId;
+    const signal = sessionToken.signal;
+    lastSummaryRefresh = Date.now();
+    try {
+      const session = await sendHostCommand(
+        state.workdir,
+        {
+          type: 'session.query',
+          sessionId: targetId,
+        },
+        { signal },
+      );
+      if (session && !signal.aborted) applySummary(session, targetId, initial);
+      return session;
+    } catch {
+      // A later refresh can recover telemetry after a transient disconnect.
+    }
+  }
+
+  function formatHistoryEntry(
+    message: SessionHistoryMessage,
+    memberId?: string,
+    fullText?: string,
+  ): OrbitalEntry {
+    if (message.role === 'tool') {
+      const toolOutput = fullText ?? message.toolOutput;
+      const detail = [
+        `[Tool${memberId ? `:${memberId}` : ''}] ${message.toolName ?? 'tool'} ${message.toolStatus ?? ''} (${message.toolCallId ?? ''})`,
+        message.toolArguments ? `Args: ${message.toolArguments}` : '',
+        message.error ? `${message.error.code} ${message.error.message ?? ''}` : '',
+        toolOutput ?? message.text,
+      ]
+        .filter(Boolean)
+        .join('\n');
+      const unified = renderUnifiedToolBlock({
+        toolName: message.toolName,
+        toolArguments: message.toolArguments,
+        toolData: message.toolData,
+        toolOutput,
+        toolStatus: message.toolStatus,
+        error: message.error,
+        detail,
+      });
+      if (unified) {
+        return { kind: unified.block ?? 'tool', ...unified };
+      }
+      return {
+        kind: 'tool',
+        text: fullText ?? message.text,
+        activity: 'tool_other',
+        detail: detail || (fullText ?? message.text),
+      };
+    }
+    const content = fullText ?? message.text;
+    return {
+      kind: message.role,
+      text: message.role === 'assistant' ? renderAssistantText(content) : content,
+    };
+  }
+
+  function bindHistory(targetId: string) {
+    const { member } = state;
+    const sessionId = member?.parentSessionId ?? targetId;
+    const agentSessionId = member?.agentSessionId;
+    if (history?.sessionId === sessionId && history.agentSessionId === agentSessionId) return history.loader;
+    history?.loader.close();
+    const route = agentSessionId === undefined ? { sessionId } : { sessionId, agentSessionId };
+    const loader = createSessionHistoryLoader(state.workdir, route, {
+      onPage: (messages) =>
+        tui.prependHistory(
+          messages.map((message) => ({
+            ...formatHistoryEntry(message, member?.id),
+            key: historyEntryKey(message),
+          })),
+        ),
+      onMessage: (message, text) =>
+        tui.setEntry(formatHistoryEntry(message, member?.id, text), historyEntryKey(message)),
+      onError: (error) => tui.appendEntry('error', `历史加载失败 · ${formatCliError(error)}`),
+    });
+    history = { sessionId, agentSessionId, loader };
+    return loader;
+  }
+
+  function restoreSession() {
+    const targetId = state.sessionId;
+    if (!targetId || restoredSessionId === targetId) return;
+    restoredSessionId = targetId;
+    const signal = sessionToken.signal;
+    void (async () => {
+      const info = sessionSummary?.id === targetId ? sessionSummary : await refreshSummary(true);
+      if (signal.aborted || exiting || state.sessionId !== targetId) return;
+      await bindHistory(targetId).load();
+      if (signal.aborted || exiting || followingRun || openingMember) return;
+      const followStatuses = state.member
+        ? ['created', 'running', 'paused', 'cancelling']
+        : ['created', 'running', 'cancelling'];
+      if (!info?.latestRun || !followStatuses.includes(info.latestRun.status)) return;
+      openingMember = true;
+      try {
+        await followRun(info.latestRun.id);
+      } catch (error) {
+        if (!exiting) tui.appendEntry('error', formatCliError(error));
+      } finally {
+        openingMember = false;
+      }
+    })();
+  }
+
+  tui.enter();
+  tui.onOlderHistory(() => void history?.loader.load());
+  tui.onDetach(runObserver.detach);
+  tui.onInterrupt?.(() => {
+    const runId = followingRun;
+    if (!runId || interruptingRun === runId) return;
+    interruptingRun = runId;
+    tui.updateTelemetry({ statusHint: '正在中断当前运行...' });
+    void sendHostCommand(state.workdir, {
+      type: 'run.cancel',
+      runId,
+      reason: 'Interrupted from CLI (Esc)',
+    }).catch((error) => {
+      if (interruptingRun === runId) interruptingRun = undefined;
+      if (!exiting) tui.appendEntry('error', formatCliError(error));
+    });
+  });
+
+  function showConnectedHost(host: ManagedHost): ManagedHost {
+    lastHostConnectedAt = Date.now();
+    syncTuiTelemetry(host.owned ? 'ready' : 'attached');
+    announceBoardUrl(host.status.boardUrl);
+    restoreSession();
+    return host;
+  }
+
+  function adoptLaunchedHost(host: ManagedHost): ManagedHost {
+    connection.accept(host);
+    hydrateDefaultsFromStatus(state, host.status);
+    return showConnectedHost(host);
+  }
+
+  let hostBootPromise: Promise<ManagedHost | undefined> | undefined = connection.launch().then(
+    (host) => {
+      hostBootPromise = undefined;
+      return exiting ? host : adoptLaunchedHost(host);
+    },
+    (error) => {
+      hostBootPromise = undefined;
+      if (exiting) return undefined;
+      const message = formatCliError(error);
+      tui.updateTelemetry({ hostPhase: 'error', hostError: message, warning: message });
+      tui.appendEntry('error', message);
+      return undefined;
+    },
+  );
+
+  async function ensureConnected(): Promise<ManagedHost> {
+    const booted = hostBootPromise && (await hostBootPromise);
+    if (booted) return booted;
+    if (state.host) {
+      if (followingRun || Date.now() - lastHostConnectedAt < 2000) return state.host;
+      try {
+        const refreshed = await connection.refreshStatus();
+        if (refreshed && state.host === refreshed.current) return showConnectedHost(refreshed.current);
+        if (state.host) return state.host;
+      } catch (error) {
+        if (!(error instanceof CliError) || error.code !== 'HOST_UNAVAILABLE') throw error;
+        state.host = undefined;
+      }
+    }
+    tui.updateTelemetry({ hostPhase: 'connecting' });
+    return adoptLaunchedHost(await connection.launch());
+  }
+
+  async function restartConnection(targetMode?: string): Promise<HostStatusSnapshot> {
+    if (followingRun) {
+      throw new Error(activeRestartMessage(targetMode));
+    }
+    if (hostBootPromise) await hostBootPromise;
+    tui.updateTelemetry({
+      hostPhase: 'connecting',
+      hostError: undefined,
+      statusHint:
+        targetMode === undefined ? '正在重新加载 Host 与 MCP 配置...' : `正在切换至模式 ${targetMode}...`,
+    });
+    hostStatusRefreshInFlight = undefined;
+    hostStatusRefreshQueued = false;
+    try {
+      const nextHost = await connection.restart(targetMode);
+      lastHostConnectedAt = Date.now();
+      tui.updateTelemetry({ statusHint: undefined });
+      syncTuiTelemetry();
+      announceBoardUrl(nextHost.status.boardUrl);
+      return nextHost.status;
+    } catch (error) {
+      state.host = undefined;
+      tui.updateTelemetry({
+        hostPhase: 'error',
+        statusHint: undefined,
+        hostError: formatCliError(error),
+      });
+      throw error;
+    }
+  }
+
+  async function followRun(runId: string, initialAfter = '0', initialInputKey?: string): Promise<void> {
+    if (followingRun) throw new Error('当前正在跟随一个任务');
+    followingRun = runId;
+    let pendingInputKey = initialInputKey;
+    let terminalAt: number | undefined;
+    const satellites: OrbitalSatellite[] = [{ id: 'main', role: 'main', status: 'running' }];
+    let inboxCount = 0;
+    let searchActive = false;
+    let searchRollouts = 0;
+    let searchMaxRollouts = 0;
+    const currentViewKey = () => state.member?.agentSessionId ?? 'main';
+    let activeViewKey = currentViewKey();
+    let activeDraft: { requestId: string; revision: number; memberKey: string } | undefined;
+    let liveThinking: { requestId: string; text: string; streaming: boolean; memberKey: string } | undefined;
+    let renderedViewGeneration = viewGeneration;
+    let pauseReason: string | undefined;
+    let terminalStatus: TerminalRunStatus | undefined;
+    const toolEntries = new Map<string, OrbitalEntry>();
+    const approvals = createApprovalQueue(
+      state.workdir,
+      (pending, signal) => tui.promptApproval(pending, signal),
+      (text) => {
+        if (!exiting) tui.appendEntry('approval', text);
+      },
+    );
+    const modelRead = new AbortController();
+    void sendHostCommand(state.workdir, { type: 'run.model', runId }, { signal: modelRead.signal })
+      .then((model) => {
+        if (!exiting && !modelRead.signal.aborted && model?.modelId) {
+          runningModel = model;
+          syncTuiTelemetry();
+        }
+      })
+      .catch(() => {});
+    void refreshSummary();
+    void refreshHostStatus(modelRead.signal);
+    const sandboxTimer =
+      state.host?.status.sandbox && state.host.status.sandbox.backend !== 'host'
+        ? setInterval(() => {
+            if (Date.now() - lastHostStatusRefresh >= 2000) void refreshHostStatus(modelRead.signal);
+          }, 2000)
+        : undefined;
+    sandboxTimer?.unref();
+    if (initialAfter !== '0' && !runStarts.has(runId)) {
+      void sendHostCommand(state.workdir, { type: 'run.query', runId }, { signal: modelRead.signal })
+        .then((details) => {
+          if (!exiting && !modelRead.signal.aborted && details?.startedAt) {
+            const startedAt = Date.parse(details.startedAt);
+            runStarts.set(runId, startedAt);
+            tui.updateTelemetry({ runStartedAt: startedAt });
+          }
+        })
+        .catch(() => {});
+    }
+
+    function clearDraft() {
+      if (activeDraft && activeDraft.memberKey === currentViewKey()) {
+        tui.removeEntry(`assistant:${activeDraft.requestId}`);
+      }
+      activeDraft = undefined;
+    }
+
+    function finalizeThinking(requestId?: string) {
+      if (!liveThinking) return;
+      if (liveThinking.memberKey !== currentViewKey()) {
+        liveThinking = undefined;
+        return;
+      }
+      if (!liveThinking.streaming) return;
+      if (requestId && liveThinking.requestId !== requestId) return;
+      liveThinking = { ...liveThinking, streaming: false };
+      tui.setEntry(
+        { kind: 'thinking', text: liveThinking.text, streaming: false },
+        `thinking:${liveThinking.requestId}`,
+        `assistant:${liveThinking.requestId}`,
+      );
+    }
+
+    const upsertSatellite = (next: OrbitalSatellite) => {
+      const idx = satellites.findIndex((s) => s.id === next.id);
+      if (idx >= 0) {
+        const prev = satellites[idx]!;
+        satellites[idx] = {
+          ...prev,
+          ...next,
+          ...(next.task === undefined && prev.task !== undefined ? { task: prev.task } : {}),
+        };
+      } else {
+        satellites.push(next);
+      }
+    };
+
+    const thinkingStartedAt = Date.now();
+    let currentThinking: ThinkingPhase | undefined = {
+      label: 'Saturn Orbiting',
+      startedAt: thinkingStartedAt,
+      tone: 'thinking',
+    };
+    const countRunningWorkers = () =>
+      satellites.filter(
+        (s) =>
+          s.role === 'worker' &&
+          ['running', 'running:ro', 'queued', 'waiting', 'waiting_approval'].includes(s.status),
+      ).length;
+    const formatTeamOrbitLabel = (count: number) =>
+      count === 1 ? 'Coordinator Idle · 1 Worker Active' : `Coordinator Idle · ${count} Workers Active`;
+
+    tui.updateTelemetry({
+      activeRun: true,
+      pauseReason: undefined,
+      thinking: currentThinking,
+      runStartedAt: runStarts.get(runId),
+      satellites: [...satellites],
+      inboxCount,
+    });
+
+    try {
+      const result = await runObserver.follow({
+        runId,
+        after: initialAfter,
+        interactiveProgress: true,
+        approvals,
+        onReconnect(message) {
+          clearDraft();
+          tui.appendEntry('system', message);
+        },
+        onPage(page, newEvents) {
+          const viewKey = currentViewKey();
+          const viewChanged = renderedViewGeneration !== viewGeneration || activeViewKey !== viewKey;
+          if (viewChanged) {
+            renderedViewGeneration = viewGeneration;
+            activeViewKey = viewKey;
+            activeDraft = undefined;
+            liveThinking = undefined;
+            toolEntries.clear();
+            searchActive = false;
+            searchRollouts = 0;
+            searchMaxRollouts = 0;
+            currentThinking = {
+              label: 'Saturn Orbiting',
+              startedAt: Date.now(),
+              tone: 'thinking',
+            };
+          }
+          const events = page.events ?? [];
+          let telemetryDirty = viewChanged;
+          let reportedError = false;
+
+          for (const event of newEvents) {
+            if (event.type === 'run.failed' && event.error) reportedError = true;
+            if (event.type === 'run.failed' && event.checkpoint) latestRunPausedOrCheckpoint = true;
+            if (event.occurredAt) {
+              if (event.type === 'run.started') {
+                const startedAt = Date.parse(event.occurredAt);
+                runStarts.set(runId, startedAt);
+                tui.updateTelemetry({ runStartedAt: startedAt });
+              }
+              if (isTerminalRunEventType(event.type)) terminalAt = Date.parse(event.occurredAt);
+            }
+
+            if (
+              event.type === 'tool.call.settled' &&
+              (event.toolName === 'todo_write' || event.toolName === 'review_numeric_data') &&
+              (!event.memberId || event.memberId === 'main') &&
+              event.toolStatus === 'success' &&
+              Array.isArray(event.todos)
+            ) {
+              todos = [...event.todos];
+              telemetryDirty = true;
+            }
+
+            if (event.type === 'run.team.planned') {
+              if (event.decision === 'team' && event.team?.members?.length) {
+                for (const member of event.team.members) {
+                  upsertSatellite({
+                    id: member.id,
+                    role: 'worker',
+                    status: 'queued',
+                    task: member.task,
+                    parentMemberId: member.parent,
+                  });
+                }
+                telemetryDirty = true;
+              }
+            } else if (event.type === 'run.search.started') {
+              searchActive = true;
+              searchRollouts = 0;
+              searchMaxRollouts = event.maxRollouts ?? 0;
+              currentThinking = {
+                label: searchMaxRollouts
+                  ? `Trajectory Search [0/${searchMaxRollouts}] · ${event.trigger ?? 'search'}`
+                  : `Trajectory Search · ${event.trigger ?? 'search'}`,
+                startedAt: thinkingStartedAt,
+                tone: 'planner',
+              };
+              telemetryDirty = true;
+            } else if (event.type === 'run.search.branch.created') {
+              searchRollouts += 1;
+              const branchId = event.branchId ?? `b${searchRollouts}`;
+              upsertSatellite({
+                id: branchId,
+                role: 'worker',
+                status: event.degradedToReadonly ? 'running:ro' : 'running',
+                ...(event.hypothesis ? { task: event.hypothesis } : {}),
+              });
+              if (searchActive) {
+                currentThinking = {
+                  label: searchMaxRollouts
+                    ? `Trajectory Search [${searchRollouts}/${searchMaxRollouts}] · ${branchId}`
+                    : `Trajectory Search [${searchRollouts}] · ${branchId}`,
+                  startedAt: thinkingStartedAt,
+                  tone: 'planner',
+                };
+              }
+              telemetryDirty = true;
+            } else if (event.type === 'run.search.branch.evaluated') {
+              if (event.branchId) {
+                upsertSatellite({
+                  id: event.branchId,
+                  role: 'worker',
+                  status: event.verdict ?? 'evaluated',
+                });
+                telemetryDirty = true;
+              }
+            } else if (event.type === 'run.search.converged') {
+              searchActive = false;
+              if (event.winnerBranchId) {
+                upsertSatellite({
+                  id: event.winnerBranchId,
+                  role: 'worker',
+                  status: 'winner',
+                });
+              }
+              currentThinking = {
+                label: 'Saturn Orbiting',
+                startedAt: thinkingStartedAt,
+                tone: 'thinking',
+              };
+              telemetryDirty = true;
+            } else if (event.memberId && event.memberId !== 'planner') {
+              const existing = satellites.find((s) => s.id === event.memberId);
+              const role = existing?.role ?? (event.memberId === 'main' ? 'main' : 'worker');
+              if (
+                event.type === 'turn.started' ||
+                event.type === 'turn.resumed' ||
+                event.type === 'tool.call.requested'
+              ) {
+                upsertSatellite({ id: event.memberId, role, status: 'running' });
+                telemetryDirty = true;
+              } else if (event.type === 'turn.paused') {
+                upsertSatellite({
+                  id: event.memberId,
+                  role,
+                  status: event.reason === 'approval' ? 'waiting_approval' : 'paused',
+                });
+                telemetryDirty = true;
+              } else if (event.type === 'turn.interrupted') {
+                upsertSatellite({ id: event.memberId, role, status: 'interrupted' });
+                telemetryDirty = true;
+              } else if (event.type === 'turn.failed') {
+                upsertSatellite({ id: event.memberId, role, status: 'failed' });
+                telemetryDirty = true;
+              } else if (
+                event.type === 'turn.completed' &&
+                role === 'worker' &&
+                !['solved', 'promising', 'pruned', 'winner'].includes(existing?.status ?? '')
+              ) {
+                upsertSatellite({ id: event.memberId, role, status: 'completed' });
+                telemetryDirty = true;
+              } else if (event.type === 'turn.completed' && role === 'main') {
+                clearDraft();
+                const activeWorkers = countRunningWorkers();
+                upsertSatellite({ id: 'main', role: 'main', status: 'idle' });
+                if (activeWorkers > 0) {
+                  currentThinking = {
+                    label: formatTeamOrbitLabel(activeWorkers),
+                    startedAt: thinkingStartedAt,
+                    tone: 'team',
+                  };
+                }
+                telemetryDirty = true;
+              }
+            }
+
+            if (event.type === 'run.team.message.sent') {
+              inboxCount += 1;
+              telemetryDirty = true;
+            }
+
+            if (event.type === 'tool.call.started') {
+              currentThinking = {
+                label: `Running ${event.toolName ?? 'tool'}`,
+                startedAt: Date.now(),
+                tone: 'tool',
+              };
+              telemetryDirty = true;
+            } else if (event.type === 'model.requested' && (!event.memberId || event.memberId === 'main')) {
+              currentThinking = {
+                label: 'Saturn Orbiting',
+                startedAt: thinkingStartedAt,
+                tone: 'thinking',
+              };
+              telemetryDirty = true;
+            } else if (event.type === 'tool.call.settled') {
+              const runningWorkers = countRunningWorkers();
+              currentThinking = searchActive
+                ? {
+                    label: searchMaxRollouts
+                      ? `Trajectory Search [${searchRollouts}/${searchMaxRollouts}]`
+                      : `Trajectory Search [${searchRollouts}]`,
+                    startedAt: thinkingStartedAt,
+                    tone: 'planner',
+                  }
+                : !page.liveAgents && runningWorkers > 0
+                  ? {
+                      label: formatTeamOrbitLabel(runningWorkers),
+                      startedAt: thinkingStartedAt,
+                      tone: 'team',
+                    }
+                  : {
+                      label: 'Saturn Orbiting',
+                      startedAt: thinkingStartedAt,
+                      tone: 'thinking',
+                    };
+              telemetryDirty = true;
+            }
+
+            const memberView = state.member;
+            if (!showTeamEvent(event, memberView)) continue;
+            if (event.type === 'message.assistant.added' || event.type === 'tool.call.requested') {
+              finalizeThinking(event.type === 'message.assistant.added' ? event.requestId : undefined);
+            }
+            if (event.requestId && (event.type === 'model.responded' || event.type === 'model.failed')) {
+              const summary = event.type === 'model.responded' ? event.text : event.reasoningSummary;
+              if (summary?.trim()) {
+                tui.setEntry(
+                  { kind: 'thinking', text: summary, streaming: false },
+                  `thinking:${event.requestId}`,
+                  `assistant:${event.requestId}`,
+                );
+              } else if (event.error?.code === 'steered') {
+                tui.removeEntry(`thinking:${event.requestId}`);
+              } else {
+                finalizeThinking(event.requestId);
+              }
+              if (liveThinking?.requestId === event.requestId) liveThinking = undefined;
+              if (event.type === 'model.responded' && summary?.trim()) continue;
+            }
+            if (event.type === 'message.user.added') {
+              if (!event.messageId) continue;
+              const key = messageEntryKey(event.messageId);
+              if (memberView || event.steering) {
+                if (event.text) tui.setEntry({ kind: 'user', text: event.text }, key);
+              } else if (pendingInputKey && (!event.memberId || event.memberId === 'main')) {
+                tui.rekeyEntry(pendingInputKey, key);
+                pendingInputKey = undefined;
+              }
+              continue;
+            }
+            const isMemberReply = memberView && event.type === 'message.assistant.added';
+            const entry: ConversationEntry | undefined = isMemberReply
+              ? event.text
+                ? { text: renderAssistantText(event.text) }
+                : undefined
+              : renderConversationEvent(event);
+            const messageKey = event.messageId
+              ? messageEntryKey(event.messageId)
+              : event.type === 'message.assistant.added' && event.requestId
+                ? `assistant:${event.requestId}`
+                : undefined;
+            if (activeDraft && event.requestId === activeDraft.requestId) {
+              if (event.type === 'model.failed' || (messageKey && (!entry || event.messageId))) clearDraft();
+              else if (messageKey) activeDraft = undefined;
+            }
+            if (entry) {
+              const next = {
+                kind: entry.block ?? (isMemberReply ? ('assistant' as const) : eventEntryKind(event)),
+                ...entry,
+              };
+              if (event.toolCallId && event.type.startsWith('tool.call.')) {
+                const previous = toolEntries.get(event.toolCallId);
+                const detailParts = [previous?.detail, next.detail].filter(
+                  (part, idx, arr): part is string => Boolean(part) && arr.indexOf(part) === idx,
+                );
+                const grouped: OrbitalEntry = {
+                  ...next,
+                  text: event.type === 'tool.call.settled' ? next.text : next.text || previous?.text || '',
+                  ...(detailParts.length ? { detail: detailParts.join('\n') } : {}),
+                };
+                toolEntries.set(event.toolCallId, grouped);
+                tui.setEntry(grouped, `tool:${runId}:${event.toolCallId}`);
+              } else {
+                tui.setEntry(next, messageKey ?? `event:${runId}:${event.position}`);
+              }
+            }
+          }
+          for (const { memberId } of page.pendingApprovals ?? []) {
+            if (!memberId || memberId === 'planner') continue;
+            const existing = satellites.find(({ id }) => id === memberId);
+            if (existing?.status === 'waiting_approval') continue;
+            upsertSatellite({
+              id: memberId,
+              role: memberId === 'main' ? 'main' : 'worker',
+              status: 'waiting_approval',
+            });
+            telemetryDirty = true;
+          }
+          for (const [memberId, agent] of Object.entries(page.liveAgents ?? {})) {
+            if (memberId === 'planner') continue;
+            if (agent.agentSessionId) liveMemberSessions.set(memberId, agent.agentSessionId);
+            if (!agent.phase && !agent.memberId && !agent.agentSessionId) continue;
+            if (satellites.some(({ id }) => id === memberId)) continue;
+            upsertSatellite({ id: memberId, role: 'worker', status: 'running' });
+            telemetryDirty = true;
+          }
+          if (events.length && Date.now() - lastSummaryRefresh >= 750) void refreshSummary();
+          const sandboxLifecycleEvent = events.some(
+            (event) =>
+              event.type === 'run.started' ||
+              event.type === 'turn.started' ||
+              event.type === 'turn.completed' ||
+              event.type === 'turn.failed' ||
+              event.type === 'turn.interrupted' ||
+              (event.type === 'tool.call.settled' && event.toolName === 'spawn_team'),
+          );
+          if (sandboxLifecycleEvent || Date.now() - lastHostStatusRefresh >= 2000) {
+            void refreshHostStatus(modelRead.signal);
+          }
+
+          const draft = state.member ? undefined : page.draft;
+          const rawLiveAgent = page.liveAgents?.[state.member?.id ?? 'main'];
+          const liveAgent =
+            state.member &&
+            rawLiveAgent?.agentSessionId &&
+            rawLiveAgent.agentSessionId !== state.member.agentSessionId
+              ? undefined
+              : rawLiveAgent;
+          const assistantStarted = Boolean(
+            draft && liveAgent?.requestId && draft.requestId === liveAgent.requestId && draft.text.length > 0,
+          );
+          if (
+            !page.hasMore &&
+            liveAgent?.requestId &&
+            liveAgent.reasoningSummary?.trim() &&
+            (liveAgent.phase === 'thinking' || liveAgent.phase === 'streaming')
+          ) {
+            if (liveThinking && liveThinking.requestId !== liveAgent.requestId) {
+              finalizeThinking();
+            }
+            const { requestId, reasoningSummary } = liveAgent;
+            const isStreaming = liveAgent.phase === 'thinking' && !assistantStarted;
+            if (
+              liveThinking?.memberKey !== viewKey ||
+              liveThinking?.requestId !== requestId ||
+              liveThinking.text !== reasoningSummary ||
+              liveThinking.streaming !== isStreaming
+            ) {
+              liveThinking = {
+                requestId,
+                text: reasoningSummary,
+                streaming: isStreaming,
+                memberKey: viewKey,
+              };
+              tui.setEntry(
+                { kind: 'thinking', text: reasoningSummary, streaming: isStreaming },
+                `thinking:${requestId}`,
+                `assistant:${requestId}`,
+              );
+            }
+          } else if (
+            liveThinking?.streaming &&
+            (!liveAgent || liveAgent.phase !== 'thinking' || assistantStarted)
+          ) {
+            finalizeThinking();
+          }
+          const draftStreaming = Boolean(
+            draft &&
+              !page.hasMore &&
+              (draft.requestId !== activeDraft?.requestId || draft.revision !== activeDraft.revision),
+          );
+          if (draft && draftStreaming) {
+            finalizeThinking(draft.requestId);
+            if (draft.requestId !== activeDraft?.requestId) clearDraft();
+            tui.setEntry(
+              { kind: 'assistant', text: renderAssistantText(draft.text) },
+              `assistant:${draft.requestId}`,
+            );
+            activeDraft = { requestId: draft.requestId, revision: draft.revision, memberKey: viewKey };
+            if (currentThinking?.label !== 'Saturn Transmitting') {
+              currentThinking = {
+                label: 'Saturn Transmitting',
+                startedAt: thinkingStartedAt,
+                tone: 'thinking',
+              };
+              telemetryDirty = true;
+            }
+          } else if (!page.liveAgents) {
+            const runningWorkers = countRunningWorkers();
+            if (runningWorkers > 0 && currentThinking?.tone !== 'tool' && !activeDraft) {
+              const teamLabel = formatTeamOrbitLabel(runningWorkers);
+              if (currentThinking?.tone !== 'team' || currentThinking.label !== teamLabel) {
+                currentThinking = {
+                  label: teamLabel,
+                  startedAt: thinkingStartedAt,
+                  tone: 'team',
+                };
+                telemetryDirty = true;
+              }
+            } else if (runningWorkers === 0 && currentThinking?.tone === 'team') {
+              currentThinking = {
+                label: 'Saturn Orbiting',
+                startedAt: thinkingStartedAt,
+                tone: 'thinking',
+              };
+              telemetryDirty = true;
+            }
+          }
+
+          const activeMemberKey = state.member?.id ?? 'main';
+          if (telemetryDirty || page.liveAgents || page.telemetry) {
+            retainedContextTelemetry = mergeAgentContextMetrics(
+              retainedContextTelemetry,
+              page.telemetry?.[activeMemberKey],
+              page.liveAgents?.[activeMemberKey],
+            );
+            tui.updateTelemetry({
+              satellites: [...satellites],
+              inboxCount,
+              todos: [...todos],
+              thinking: currentThinking,
+              liveAgents: page.liveAgents,
+              usage: retainedContextTelemetry,
+            });
+          }
+          return reportedError;
+        },
+      });
+
+      if (exiting || !result) return;
+
+      if (result.detached) {
+        tui.setEntry({
+          kind: 'system',
+          text: '[已分离] 已暂停跟随当前任务，输入 /attach 可继续查看',
+          detail: `[Detached] Run ${runId} (cursor=${result.cursor}). Use /attach ${runId} to resume watching.`,
+        });
+        return;
+      }
+
+      if (result.status === 'paused') {
+        pauseReason = result.pauseReason ?? 'unknown';
+        latestRunPausedOrCheckpoint = true;
+        tui.setEntry({
+          kind: 'system',
+          text: `[已暂停] 原因：${pauseReason}，核对后使用 /reconcile 或 /resume 继续`,
+          detail: `[Paused] Run ${runId} reason=${pauseReason}. Use /reconcile or /resume after verification.`,
+        });
+        return;
+      }
+
+      const { status } = result;
+      terminalStatus = status;
+      if (status === 'failed' && !result.reportedError) {
+        const details = await sendHostCommand(state.workdir, {
+          type: 'run.query',
+          runId,
+        });
+        if (!exiting && details.error)
+          tui.appendEntry('error', `Error: ${formatDiagnosticReference(details.error)}`);
+      }
+    } finally {
+      if (sandboxTimer) clearInterval(sandboxTimer);
+      modelRead.abort();
+      await approvals.close();
+      if (interruptingRun === runId) interruptingRun = undefined;
+      followingRun = undefined;
+      liveMemberSessions.clear();
+      runningModel = undefined;
+      if (!exiting) {
+        const startedAt = runStarts.get(runId);
+        if (terminalAt !== undefined && startedAt !== undefined) {
+          tui.setEntry(
+            { kind: 'system', text: '任务用时 ' + formatDuration(terminalAt - startedAt) },
+            'duration:' + runId,
+          );
+        }
+        syncTuiTelemetry();
+        finalizeThinking();
+        clearDraft();
+        for (let i = 0; i < satellites.length; i++) {
+          const sat = satellites[i]!;
+          if (sat.id === 'main') {
+            satellites[i] = {
+              ...sat,
+              status: pauseReason ? 'paused' : terminalStatus === 'failed' ? 'failed' : 'idle',
+            };
+          } else if (sat.status === 'running' || sat.status === 'running:ro' || sat.status === 'queued') {
+            satellites[i] = {
+              ...sat,
+              status: pauseReason
+                ? 'paused'
+                : terminalStatus === 'completed'
+                  ? 'completed'
+                  : terminalStatus === 'failed'
+                    ? 'failed'
+                    : terminalStatus === 'cancelled'
+                      ? 'cancelled'
+                      : 'idle',
+            };
+          }
+        }
+        tui.updateTelemetry({
+          activeRun: false,
+          pauseReason,
+          statusHint: undefined,
+          thinking: undefined,
+          liveAgents: undefined,
+          runStartedAt: undefined,
+          satellites: [...satellites],
+          inboxCount,
+          todos: [...todos],
+        });
+        await Promise.all([refreshSummary(), refreshHostStatus(sessionToken.signal, true)]);
+      }
+    }
+  }
+
+  async function submitAndFollow(runOptions: SubmitRunOptions): Promise<void> {
+    if (state.member) throw new Error('请返回主会话提交任务（/team --member main）');
+    await ensureConnected();
+    const workspaceId = await ensureWorkspaceId(state);
+    const createsSession = !state.sessionId;
+    const sessionId = await ensureSessionId(state);
+    if (createsSession) bindHistory(sessionId);
+
+    const input = replSubmission(state, runOptions, {
+      workspaceId,
+      sessionId,
+      modeRef: activeModeRef(state, state.host?.status),
+      streamText: true,
+    });
+
+    tui.updateTelemetry({
+      activeRun: true,
+      pauseReason: undefined,
+      thinking: { label: 'Saturn Orbiting', startedAt: Date.now(), tone: 'thinking' },
+    });
+    latestRunPausedOrCheckpoint = false;
+    let result: HostCommandResults['run.submit'];
+    pendingRun = sendHostCommand(state.workdir, { type: 'run.submit', input });
+    try {
+      result = await pendingRun;
+    } catch (error) {
+      tui.updateTelemetry({ activeRun: false, thinking: undefined });
+      throw error;
+    } finally {
+      pendingRun = undefined;
+    }
+    state.lastRunId = result.runId;
+    state.hasRunHistory = true;
+    state.runCursors.set(result.runId, '0');
+    const inputKey = `input:${result.runId}`;
+    tui.setEntry({ kind: 'user', text: runOptions.text }, inputKey);
+    tui.setEntry({ kind: 'system', text: '', detail: `Run ${result.runId} submitted.` });
+    await followRun(result.runId, '0', inputKey);
+  }
+
+  const hooks: ReplHooks = {
+    promptMcpSecret: (label) => tui.promptSecret(label),
+    write: (text) => tui.appendEntry('system', text),
+    writeLine: (text) => tui.appendEntry('system', text),
+    clearScreen: () => tui.clearEntries(),
+    submitAndFollow,
+    followRun,
+    ensureConnected,
+    refreshHostStatus: connection.refreshSnapshot,
+    isRunActive: () => Boolean(followingRun),
+    async steer(content) {
+      const agentSessionId = state.member?.agentSessionId;
+      const runId = followingRun ?? (await pendingRun)?.runId;
+      if (!runId) throw new Error('No active run to steer');
+      await sendHostCommand(state.workdir, {
+        type: 'run.steer',
+        runId,
+        content,
+        ...(agentSessionId ? { agentSessionId } : {}),
+      });
+    },
+    showSideQuestion: (question, ask) =>
+      tui.showSideQuestion(question, async (signal) => {
+        try {
+          return await ask(signal);
+        } catch (error) {
+          return formatCliError(error);
+        }
+      }),
+    isPausedOrCheckpointedRun: () =>
+      Boolean(
+        state.lastRunId && (latestRunPausedOrCheckpoint || sessionSummary?.latestRun?.status === 'paused'),
+      ),
+    pickSession: (sessions) => tui.promptResumeSession?.(sessions) ?? Promise.resolve(null),
+    promptChoice: (prompt) => tui.promptChoice(prompt),
+    switchMode: restartConnection,
+    restartHost: restartConnection,
+    getNavigationSignal: () => navigationAbort?.signal,
+    checkSessionSwitch(info) {
+      if (followingRun && info.latestRun?.id !== followingRun)
+        throw new Error('请先按 Ctrl+C 分离当前任务，再切换到其他任务的会话');
+    },
+    onSessionChanged(info) {
+      latestRunPausedOrCheckpoint = info.latestRun?.status === 'paused';
+      if (restoredSessionId !== info.id) {
+        viewGeneration += 1;
+        tui.closeSideQuestion();
+        sessionToken.abort();
+        sessionToken = new AbortController();
+        sessionSummary = undefined;
+        retainedContextTelemetry = undefined;
+        history?.loader.close();
+        history = undefined;
+        tui.clearEntries();
+        tui.updateTelemetry({ thinking: undefined, liveAgents: undefined });
+      }
+      applySummary(info, info.id, true);
+      syncTuiTelemetry();
+      announceBoardUrl(state.host?.status.boardUrl);
+      restoreSession();
+    },
+  };
+
+  function runNavigation(command: string, label?: string) {
+    const seq = ++navigationSeq;
+    navigationAbort?.abort();
+    const navAbort = new AbortController();
+    navigationAbort = navAbort;
+    tui.updateTelemetry({ statusHint: label ? `正在切换到 ${label}...` : '正在切换会话...' });
+    void handleSlashCommand(command, state, hooks)
+      .catch((error) => {
+        if (
+          !exiting &&
+          !navAbort.signal.aborted &&
+          seq === navigationSeq &&
+          !(error instanceof Error && error.name === 'AbortError')
+        ) {
+          tui.appendEntry('error', formatCliError(error));
+        }
+      })
+      .finally(() => {
+        if (navigationAbort === navAbort) navigationAbort = undefined;
+        if (!exiting && seq === navigationSeq) tui.updateTelemetry({ statusHint: undefined });
+      });
+  }
+
+  tui.onSelectSatellite?.((memberId) => {
+    if (exiting) return;
+    const currentMember = state.member?.id ?? 'main';
+    if (memberId === currentMember && !navigationAbort) return;
+    if (memberId === 'main') {
+      const parentSessionId = state.member?.parentSessionId ?? state.sessionId;
+      if (!parentSessionId) return;
+      runNavigation('/session ' + parentSessionId, 'main');
+      return;
+    }
+    const directAgentSessionId = followingRun ? liveMemberSessions.get(memberId) : undefined;
+    if (directAgentSessionId) {
+      runNavigation('/session ' + directAgentSessionId, memberId);
+      return;
+    }
+    const runId = followingRun ?? state.lastRunId;
+    if (!runId) return;
+    runNavigation(`/team ${runId} --member ${memberId}`, memberId);
+  });
+
+  tui.onNavigation?.((value) => {
+    const command = value.trim();
+    if (!followingRun || !/^\/(?:team(?:\s|$)|session\s)/.test(command)) return false;
+    runNavigation(command);
+    return true;
+  });
+
+  tui.onImmediateSubmission((value) => {
+    void handleSlashCommand(value, state, hooks).catch((error) => {
+      if (!exiting) tui.appendEntry('error', formatCliError(error));
+    });
+  });
+  tui.onSteer(async (text) => {
+    try {
+      await hooks.steer!(text);
+      return true;
+    } catch (error) {
+      if (!exiting) tui.appendEntry('error', formatCliError(error));
+      return false;
+    }
+  });
+
+  try {
+    while (!exiting) {
+      const rawLine = await tui.waitForSubmission();
+      if (rawLine === null) break;
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+
+      try {
+        if (trimmed.startsWith('/')) {
+          tui.appendEntry('user', trimmed);
+          const action = await handleSlashCommand(trimmed, state, hooks);
+          if (action === 'exit') break;
+          syncTuiTelemetry(state.host ? (state.host.owned ? 'ready' : 'attached') : 'connecting');
+        } else {
+          await submitAndFollow({ text: trimmed });
+        }
+      } catch (error) {
+        if (!trimmed.startsWith('/')) tui.appendEntry('user', trimmed);
+        tui.appendEntry('error', formatCliError(error));
+      }
+    }
+  } finally {
+    exiting = true;
+    runObserver.close();
+    navigationAbort?.abort();
+    sessionToken.abort();
+    history?.loader.close();
+    tui.leave();
+    let hostToStop = state.host;
+    if (!hostToStop && hostBootPromise) {
+      hostToStop = await hostBootPromise;
+    }
+    if (hostToStop?.owned && hostToStop.stop) {
+      await hostToStop.stop();
+    }
+    if (state.sessionId) {
+      process.stdout.write(
+        `\n会话已保存，使用以下命令恢复会话：\n  ${formatResumeCommand(state.workdir, state.sessionId)}\n`,
+      );
+    }
+  }
+}
+
+export async function startRepl(options: ReplOptions): Promise<void> {
+  const hostOptions: HostLaunchOptions = {
+    ...(options.config ? { config: options.config } : {}),
+    ...(options.profile ? { profile: options.profile } : {}),
+    ...(options.taskProfile ? { taskProfile: options.taskProfile } : {}),
+    ...(options.modeRef ? { mode: options.modeRef } : {}),
+    ...(options.allowUnsafeSandboxFallback ? { allowUnsafeSandboxFallback: true } : {}),
+  };
+
+  const isTty = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  if (isTty) {
+    await runTtyRepl(options, hostOptions);
+  } else {
+    await runPipedRepl(options, hostOptions);
+  }
+}

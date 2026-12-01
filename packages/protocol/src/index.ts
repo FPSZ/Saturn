@@ -1,0 +1,454 @@
+import { z } from 'zod';
+import {
+  contextExtensionRefPattern,
+  MAX_RUN_PROGRESS_PAGE_SIZE,
+  MAX_SESSION_EXPORT_LIMIT,
+  MAX_SESSION_HISTORY_PAGE_SIZE,
+  MAX_SESSION_LIST_LIMIT,
+  RuntimeError,
+  validatePlannerConfig,
+  validateTeamConfig,
+} from '@saturn-universe/core';
+import type {
+  HostProtocolRequest,
+  Id,
+  PlannerConfig,
+  ProtocolReply,
+  TeamConfig,
+} from '@saturn-universe/core';
+import { encodeIpcFrame, maxFrameBytes } from './ipc-framing.js';
+import { eventPositionSchema as position } from './wire-shapes.js';
+import type { Assert, Equal, Wire } from './wire-shapes.js';
+
+export { encodeIpcFrame, IpcFrameReader, maxFrameBytes, maxReplyBodyBytes } from './ipc-framing.js';
+export {
+  parseSessionExportResult,
+  parseSessionListResult,
+  parseSessionSummaryResult,
+} from './session-results.js';
+export type { SessionSummary, SessionUsageReport, SessionUsageResult } from './session-results.js';
+export { parseRunProgressResult } from './run-event-results.js';
+export type { RunQueryResult } from './run-query-result.js';
+export { parseHostStatusResult } from './host-status.js';
+export { validHostCommandResult, type HostCommandResults } from './host-results.js';
+export type { TeamInboxResult, TeamQueryResult } from './team-results.js';
+export type { HostMcpServerSummary, HostProfileSummary, HostStatusSnapshot } from './host-status.js';
+export type { ModelDisplay } from './wire-shapes.js';
+export * from './endpoint.js';
+export type {
+  AgentContextMetrics,
+  BranchWorkspaceHandleLike,
+  HostSandboxStatus,
+  LiveAgentTelemetry,
+  ModeSummary,
+  PermissionMode,
+  PlannerConfig,
+  ProtocolReply,
+  ProtocolRequest,
+  RunCompletionContext,
+  RunCompletionDecision,
+  RunCompletionDecisionKind,
+  RunContinuationConfig,
+  RunProgressApproval,
+  RunProgressLiveAgent,
+  RunProgressPage,
+  RunTimelinePage,
+  RuntimeCommand,
+  SandboxBackendKind,
+  SandboxConfig,
+  SandboxFallbackPolicy,
+  SandboxNetworkMode,
+  SandboxReadonlyMount,
+  SandboxResourceLimits,
+  SandboxRetentionMode,
+  SandboxRetentionPolicy,
+  SandboxScopeKind,
+  SearchBranchState,
+  SearchHypothesisSeed,
+  SearchTreeState,
+  SearchWorkspaceKind,
+  SessionDetails,
+  SessionExportPage,
+  SessionExportRecord,
+  SessionHistoryMessage,
+  SessionHistoryPage,
+  SessionListItem,
+  SessionUsageBucket,
+  SessionUsageCounts,
+  TeamHintConfig,
+  TeamPlanState,
+  TeamState,
+  TerminalRunStatus,
+  TodoItem,
+  TodoStatus,
+  TreeSearchConfig,
+  TreeSearchTrigger,
+  WorkerSandboxProfile,
+  WorkspaceSnapshotPort,
+} from '@saturn-universe/core';
+export {
+  contextExtensionRefPattern,
+  DEFAULT_MODE_REF,
+  DEFAULT_SESSION_EXPORT_LIMIT,
+  DEFAULT_SESSION_LIST_LIMIT,
+  isEventPosition,
+  isTerminalRunEventType,
+  isTerminalRunStatus,
+  matchesModeSelector,
+  MAX_RUN_PROGRESS_PAGE_SIZE,
+  MAX_SESSION_HISTORY_PAGE_SIZE,
+  mergeAgentContextMetrics,
+  modeSelectorPattern,
+  resolveModeSelector,
+  validatePlannerConfig,
+} from '@saturn-universe/core';
+
+const id = z.string().min(1).max(200);
+const brandedId = <K extends string>() => id.transform((value) => value as Id<K>);
+const positive = z.number().int().positive().safe();
+const nonnegative = z.number().int().nonnegative().safe();
+const schema = z.record(z.string(), z.json());
+const model = z.strictObject({ providerId: id, modelId: id, profileRef: id });
+const responses = z.strictObject({
+  storage: z.literal('local_stateless'),
+  reasoning: z
+    .strictObject({
+      effort: z.string().optional(),
+      summary: z.string().optional(),
+      context: z.string().optional(),
+    })
+    .optional(),
+  parallelToolCalls: z.boolean().optional(),
+  metadata: z.record(z.string(), z.string()).optional(),
+  extensionOptions: schema.optional(),
+});
+const team = z.strictObject({
+  rootId: id.optional(),
+  members: z.array(
+    z.strictObject({
+      id,
+      parent: id,
+      task: z.string(),
+      sandboxProfile: z.enum(['default', 'readonly', 'build']).optional(),
+      workSubpath: z.string().optional(),
+    }),
+  ),
+  concurrency: positive.optional(),
+});
+const teamHint = z.strictObject({
+  force: z.boolean().optional(),
+  concurrency: positive.optional(),
+  maxMembers: positive.optional(),
+});
+const searchTrigger = z.enum(['planning_phase', 'consecutive_failures', 'stagnation', 'model_fork']);
+const search = z.strictObject({
+  mode: z.enum(['off', 'selective']),
+  triggers: z.array(searchTrigger).optional(),
+  branchFactor: positive.optional(),
+  maxRollouts: positive.optional(),
+  maxDepth: positive.optional(),
+  concurrency: positive.optional(),
+  maxBudgetRatio: z.number().gt(0).lte(1).optional(),
+  maxBranchSteps: positive.optional(),
+  isolation: z.enum(['readonly', 'isolated']).optional(),
+  maxCopyBytes: positive.optional(),
+});
+const planner = z.strictObject({
+  mode: z.enum(['auto', 'force_team']),
+  maxMembers: positive.optional(),
+  concurrency: positive.optional(),
+  search: search.optional(),
+});
+const continuation = z.strictObject({
+  enabled: z.boolean().optional(),
+  maxTurns: z.number().int().nonnegative().safe().optional(),
+});
+const config = z.strictObject({
+  modeRef: id,
+  model: model.optional(),
+  policyVersion: id,
+  toolSetVersion: id,
+  streamText: z.boolean().optional(),
+  workerReasoningEffort: id.optional(),
+  disabledSkills: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
+  limits: z.strictObject({
+    maxModelAttempts: nonnegative,
+    maxToolCalls: nonnegative,
+    maxSteps: nonnegative,
+    maxTotalTokens: nonnegative,
+    subagentMaxModelAttempts: nonnegative.optional(),
+    wallTimeMs: positive.optional(),
+    subagentWallTimeMs: positive.optional(),
+    modelTimeoutMs: positive,
+    streamIdleTimeoutMs: positive.optional(),
+    requestTotalTimeoutMs: positive.optional(),
+    toolTimeoutMs: positive,
+    shellTimeoutMs: positive.optional(),
+    maxParallelTools: positive,
+  }),
+  retry: z.strictObject({
+    modelMaxAttemptsPerCall: positive,
+    toolMaxAttemptsPerCall: positive,
+    baseDelayMs: positive,
+    maxDelayMs: positive,
+  }),
+  responses,
+  team: team.optional(),
+  teamMaxDepth: positive.optional(),
+  agentDepth: nonnegative.optional(),
+  teamAsyncCoordinator: z.boolean().optional(),
+  coordinatorPollIntervalMs: nonnegative.optional(),
+  workerSoftCheckpointMs: nonnegative.optional(),
+  teamMaxActiveDepth1: positive.optional(),
+  teamMaxConcurrency: positive.optional(),
+  teamHint: teamHint.optional(),
+  planner: planner.optional(),
+  continuation: continuation.optional(),
+  search: search.optional(),
+});
+const artifact = z
+  .strictObject({
+    artifactId: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    mediaType: id.regex(/^\S+$/),
+    byteLength: z.number().int().nonnegative().safe(),
+  })
+  .refine((value) => value.artifactId === `sha256:${value.sha256}`);
+const content = z.array(
+  z.discriminatedUnion('type', [
+    z.strictObject({ type: z.literal('text'), text: z.string() }),
+    z.strictObject({ type: z.literal('image'), artifact, alt: z.string().optional() }),
+    z.strictObject({ type: z.literal('file'), artifact, name: id }),
+  ]),
+);
+const failure = z.strictObject({ code: id, message: z.string(), retryable: z.boolean() });
+const toolResult = z.strictObject({
+  toolCallId: brandedId<'tool-call'>(),
+  effect: z.enum(['none', 'applied', 'unknown']),
+  evidenceRef: z.string().optional(),
+  outcome: z.discriminatedUnion('status', [
+    z.strictObject({ status: z.literal('success'), content, data: z.json().optional() }),
+    z.strictObject({
+      status: z.enum(['error', 'denied', 'cancelled']),
+      error: failure,
+      data: z.json().optional(),
+    }),
+  ]),
+});
+
+export function parseReconciliationToolResult(value: unknown) {
+  const result = toolResult.safeParse(value);
+  return result.success ? result.data : undefined;
+}
+
+const decision = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('completed'), result: toolResult, evidenceRef: id }),
+  z.strictObject({ kind: z.literal('not_applied'), evidenceRef: id }),
+  z.strictObject({ kind: z.literal('abandon_unknown'), acceptedBy: id, reason: z.string() }),
+]);
+const commandSchema = z.discriminatedUnion('type', [
+  z.strictObject({
+    type: z.literal('surface.compact'),
+    runId: brandedId<'run'>(),
+    throughTurnId: brandedId<'turn'>().optional(),
+    summary: z.string().trim().min(1).max(4096).optional(),
+  }),
+  z.strictObject({ type: z.literal('session.usage'), sessionId: brandedId<'session'>() }),
+  z.strictObject({
+    type: z.literal('session.list'),
+    workspaceId: brandedId<'workspace'>().optional(),
+    limit: z.number().int().min(1).max(MAX_SESSION_LIST_LIMIT).optional(),
+  }),
+  z.strictObject({
+    type: z.literal('session.export'),
+    sessionId: brandedId<'session'>(),
+    after: position.optional(),
+    through: position.optional(),
+    limit: z.number().int().min(1).max(MAX_SESSION_EXPORT_LIMIT).optional(),
+  }),
+  z.strictObject({
+    type: z.literal('run.progress'),
+    runId: brandedId<'run'>(),
+    after: position,
+    limit: z.number().int().min(1).max(MAX_RUN_PROGRESS_PAGE_SIZE),
+    interactive: z.boolean().optional(),
+  }),
+  z.strictObject({ type: z.literal('workspace.create'), rootUri: z.string().min(1) }),
+  z.strictObject({
+    type: z.literal('session.create'),
+    workspaceId: brandedId<'workspace'>(),
+    title: z.string().min(1).max(1000),
+  }),
+  z.strictObject({ type: z.literal('workspace.query') }),
+  z.strictObject({ type: z.literal('session.query'), sessionId: brandedId<'session'>() }),
+  z.strictObject({
+    type: z.literal('session.btw'),
+    sessionId: brandedId<'session'>(),
+    agentSessionId: brandedId<'agent-session'>().optional(),
+    question: z.string().trim().min(1),
+  }),
+  z.strictObject({
+    type: z.literal('session.history'),
+    sessionId: brandedId<'session'>(),
+    agentSessionId: brandedId<'agent-session'>().optional(),
+    through: position.optional(),
+    before: position.optional(),
+    limit: z.number().int().min(1).max(MAX_SESSION_HISTORY_PAGE_SIZE),
+  }),
+  z.strictObject({
+    type: z.literal('session.history.message'),
+    sessionId: brandedId<'session'>(),
+    agentSessionId: brandedId<'agent-session'>().optional(),
+    position,
+    offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  }),
+  z.strictObject({ type: z.literal('run.model'), runId: brandedId<'run'>() }),
+  z.strictObject({ type: z.literal('run.timeline'), runId: brandedId<'run'>(), after: position }),
+  z.strictObject({ type: z.literal('run.query'), runId: brandedId<'run'>() }),
+  z.strictObject({ type: z.literal('team.query'), runId: brandedId<'run'>() }),
+  z.strictObject({ type: z.literal('team.inbox'), runId: brandedId<'run'>(), memberId: id.optional() }),
+  z.strictObject({ type: z.literal('surface.query'), agentSessionId: brandedId<'agent-session'>() }),
+  z.strictObject({ type: z.literal('context.query'), runId: brandedId<'run'>() }),
+  z.strictObject({ type: z.literal('host.status') }),
+  z.strictObject({ type: z.literal('host.shutdown') }),
+  z.strictObject({
+    type: z.literal('run.submit'),
+    input: z.strictObject({
+      workspaceId: brandedId<'workspace'>(),
+      sessionId: brandedId<'session'>(),
+      content: content.min(1),
+      config: config.partial().optional(),
+      model: model.optional(),
+      profile: id.optional(),
+      taskProfile: id.optional(),
+      skillRefs: z.array(z.string().regex(contextExtensionRefPattern)).max(16).optional(),
+      workingDirectoryUri: z.string().optional(),
+      planner: planner.optional(),
+      teamHint: teamHint.optional(),
+      teamPreset: id.optional(),
+      permissionMode: z.enum(['strict', 'default', 'full']).optional(),
+    }),
+  }),
+  z.strictObject({ type: z.literal('run.cancel'), runId: brandedId<'run'>(), reason: z.string() }),
+  z.strictObject({
+    type: z.literal('run.steer'),
+    runId: brandedId<'run'>(),
+    agentSessionId: brandedId<'agent-session'>().optional(),
+    content: z.string().trim().min(1),
+  }),
+  z.strictObject({ type: z.literal('run.resume'), runId: brandedId<'run'>() }),
+  z.strictObject({
+    type: z.literal('tool.approval.resolve'),
+    resume: z.boolean().optional(),
+    decision: z.strictObject({
+      approvalId: brandedId<'approval'>(),
+      toolCallId: brandedId<'tool-call'>(),
+      approved: z.boolean(),
+      decidedBy: id,
+      decidedAt: z.string().datetime(),
+      reason: z.string(),
+    }),
+  }),
+  z.strictObject({ type: z.literal('tool.reconcile'), toolCallId: brandedId<'tool-call'>(), decision }),
+]);
+export type HostCommandInput = z.input<typeof commandSchema>;
+
+const requestSchema = z.strictObject({
+  protocolVersion: z.literal(1),
+  requestId: id,
+  commandId: brandedId<'command'>(),
+  command: commandSchema,
+});
+export function parseTeamConfig(value: unknown): TeamConfig {
+  const decoded = team.safeParse(value);
+  if (!decoded.success) throw new RuntimeError('INVALID_TEAM_CONFIG', 'Invalid team configuration shape');
+  const { rootId, members, concurrency } = decoded.data;
+  const config = {
+    ...(rootId === undefined ? {} : { rootId }),
+    members,
+    ...(concurrency === undefined ? {} : { concurrency }),
+  };
+  validateTeamConfig(config);
+  return config;
+}
+
+export function parsePlannerConfig(value: unknown): PlannerConfig {
+  const decoded = planner.safeParse(value);
+  if (!decoded.success) throw new RuntimeError('INVALID_TEAM_CONFIG', 'Invalid planner configuration shape');
+  const { mode, maxMembers, concurrency, search: rawSearch } = decoded.data;
+  const normalizedSearch = rawSearch
+    ? {
+        mode: rawSearch.mode,
+        ...(rawSearch.triggers === undefined ? {} : { triggers: rawSearch.triggers }),
+        ...(rawSearch.branchFactor === undefined ? {} : { branchFactor: rawSearch.branchFactor }),
+        ...(rawSearch.maxRollouts === undefined ? {} : { maxRollouts: rawSearch.maxRollouts }),
+        ...(rawSearch.maxDepth === undefined ? {} : { maxDepth: rawSearch.maxDepth }),
+        ...(rawSearch.concurrency === undefined ? {} : { concurrency: rawSearch.concurrency }),
+        ...(rawSearch.maxBudgetRatio === undefined ? {} : { maxBudgetRatio: rawSearch.maxBudgetRatio }),
+        ...(rawSearch.maxBranchSteps === undefined ? {} : { maxBranchSteps: rawSearch.maxBranchSteps }),
+        ...(rawSearch.isolation === undefined ? {} : { isolation: rawSearch.isolation }),
+        ...(rawSearch.maxCopyBytes === undefined ? {} : { maxCopyBytes: rawSearch.maxCopyBytes }),
+      }
+    : undefined;
+  const config = {
+    mode,
+    ...(maxMembers === undefined ? {} : { maxMembers }),
+    ...(concurrency === undefined ? {} : { concurrency }),
+    ...(normalizedSearch === undefined ? {} : { search: normalizedSearch }),
+  };
+  validatePlannerConfig(config);
+  return config;
+}
+
+export function decodeCommand(text: string): HostProtocolRequest {
+  if (new TextEncoder().encode(text).byteLength > maxFrameBytes)
+    throw new RuntimeError('INVALID_COMMAND', 'frame exceeds 8 MiB');
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new RuntimeError('INVALID_COMMAND', 'invalid JSON');
+  }
+  const decoded = requestSchema.safeParse(value);
+  if (!decoded.success) throw new RuntimeError('INVALID_COMMAND', 'invalid protocol version or command');
+  // JSON cannot contain undefined; Zod optional output types include it explicitly.
+  // ProtocolSchemaMatchesCore checks equality of the normalized wire shapes.
+  return decoded.data as HostProtocolRequest;
+}
+export function encodeReply(reply: ProtocolReply): string {
+  return encodeIpcFrame(reply);
+}
+const replySchema = z.discriminatedUnion('ok', [
+  z.strictObject({ requestId: id, ok: z.literal(true), result: z.json() }),
+  z.strictObject({ requestId: id, ok: z.literal(false), error: failure }),
+]);
+export function decodeReply(text: string): ProtocolReply {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new RuntimeError('INVALID_REPLY', 'invalid Host reply');
+  }
+  const decoded = replySchema.safeParse(value);
+  if (!decoded.success) throw new RuntimeError('INVALID_REPLY', 'invalid Host reply');
+  return decoded.data;
+}
+export type ProtocolSchemaMatchesCore = [
+  Assert<Equal<Wire<z.output<typeof requestSchema>>, Wire<HostProtocolRequest>>>,
+  Assert<Equal<Wire<z.output<typeof replySchema>>, Wire<ProtocolReply>>>,
+];
+export * from './provider-credentials.js';
+export * from './skills.js';
+export * from './mcp-config.js';
+export { redactExportValue } from './redaction.js';
+export {
+  geminiModelPath,
+  lookupModelMetadata,
+  normalizeProviderBaseUrl,
+  normalizeProviderProtocol,
+  providerCredentialKey,
+  providerIdPattern,
+  providerPresets,
+  providerProtocols,
+} from '@saturn-universe/core';
+export type { ModelMetadata, ModelPricing, ProviderProtocol, ProviderPreset } from '@saturn-universe/core';

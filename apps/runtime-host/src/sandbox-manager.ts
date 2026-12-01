@@ -1,0 +1,1924 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, realpathSync } from 'node:fs';
+import {
+  chmod,
+  copyFile,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  unlink,
+} from 'node:fs/promises';
+import path from 'node:path';
+import { RuntimeError, validateWorkSubpath } from '@saturn-universe/core';
+import type {
+  AgentSessionId,
+  HostSandboxStatus,
+  LoggerPort,
+  ModeDefinition,
+  RunId,
+  SandboxBackendKind,
+  SandboxConfig,
+  SandboxNetworkMode,
+  SandboxReadonlyMount,
+  WorkerSandboxProfile,
+} from '@saturn-universe/core';
+import {
+  computeDirectoryBytes,
+  createContainerSandboxBackend,
+  createDockerContainerRunner,
+  createHostExecutionBackend,
+  DEFAULT_ALLOWED_TARGET_CAPABILITIES,
+  isContainedPath,
+  validateReadonlyMount,
+  validateTargetCapabilities,
+  validateTargetName,
+  validateTargetSeedFilePath,
+} from '@saturn-universe/tools';
+import type {
+  ContainerBackendKind,
+  ContainerRunner,
+  ContainerSandboxSession,
+  ExecutionBackend,
+  TargetSeedMount,
+} from '@saturn-universe/tools';
+import { resolveSessionPaths } from './session-paths.js';
+
+export interface SandboxMetaRecord {
+  readonly version: 1;
+  readonly workspaceRoot: string;
+  readonly workspaceHash: string;
+  readonly sessionId?: string;
+  readonly runId: string;
+  readonly role: 'main' | 'worker' | 'target';
+  readonly memberId: string;
+  readonly agentSessionId: string;
+  readonly sandboxProfile: WorkerSandboxProfile | 'main' | 'target';
+  readonly backend: SandboxBackendKind;
+  readonly image: string;
+  readonly containerId: string;
+  readonly containerName: string;
+  readonly workDir: string;
+  readonly readonly: boolean;
+  readonly workSubpath?: string;
+  readonly network: SandboxNetworkMode;
+  readonly networkName?: string;
+  readonly port?: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly expiresAt?: string;
+  readonly status: 'running' | 'completed' | 'failed' | 'cancelled' | 'quota_exceeded' | 'cleaned';
+}
+
+export interface SandboxProbeContext {
+  readonly backend: string;
+  readonly image?: string;
+  readonly containerWorkDir?: string;
+  readonly network?: string;
+  readonly fallbackActive?: boolean;
+  readonly probeSummary?: string;
+  readonly capAdd?: readonly string[];
+  readonly tmpNoexec?: boolean;
+  readonly kvmActive?: boolean;
+  readonly workSubpath?: string;
+}
+
+export interface SandboxManagerOptions {
+  readonly root: string;
+  readonly mode: ModeDefinition;
+  readonly logger: LoggerPort;
+  readonly allowUnsafeFallback?: boolean;
+  readonly runner?: ContainerRunner;
+  readonly checkKvmAvailable?: () => boolean;
+}
+
+export interface SandboxTargetStartInput {
+  readonly runId: RunId;
+  readonly agentSessionId?: AgentSessionId;
+  readonly name?: string;
+  readonly command: string;
+  readonly port: number;
+  readonly capabilities?: readonly string[];
+  readonly seedFiles?: Readonly<Record<string, string>>;
+  readonly readyTimeoutMs?: number;
+}
+
+export interface SandboxTargetStartResult {
+  readonly targetId: string;
+  readonly name: string;
+  readonly host: string;
+  readonly port: number;
+  readonly network: string;
+  readonly status: 'running';
+  readonly initialLogs: string;
+}
+
+export interface SandboxTargetStopResult {
+  readonly targetId: string;
+  readonly name: string;
+  readonly status: 'stopped';
+}
+
+export interface SandboxTargetLogsResult {
+  readonly targetId: string;
+  readonly name: string;
+  readonly logs: string;
+  readonly truncated: boolean;
+}
+
+export interface SandboxMainSyncResult {
+  readonly synced: readonly string[];
+  readonly skipped: readonly string[];
+  readonly partial: boolean;
+}
+
+export interface SandboxManager {
+  readonly executionBackend: ExecutionBackend;
+  activate(signal?: AbortSignal): Promise<void>;
+  ensureMainSandbox(runId: RunId, agentSessionId: AgentSessionId, sessionId?: string): Promise<void>;
+  syncMainWorkspaceSubpaths(
+    runId: RunId,
+    subpaths: readonly string[],
+    sessionId?: string,
+  ): Promise<SandboxMainSyncResult>;
+  ensureWorkerSandbox(input: {
+    readonly runId: RunId;
+    readonly sessionId?: string;
+    readonly memberId: string;
+    readonly agentSessionId: AgentSessionId;
+    readonly parentAgentSessionId?: AgentSessionId;
+    readonly sandboxProfile?: WorkerSandboxProfile;
+    readonly workSubpath?: string;
+  }): Promise<void>;
+  isAgentIsolated(runId: RunId, agentSessionId: AgentSessionId): boolean;
+  teardownWorker(
+    runId: RunId,
+    agentSessionId: AgentSessionId,
+    status: 'completed' | 'failed' | 'interrupted',
+  ): Promise<void>;
+  teardownRun(runId: RunId, status?: string): Promise<void>;
+  getProbeContext(runId?: RunId, agentSessionId?: AgentSessionId): SandboxProbeContext | undefined;
+  isTargetServicesEnabled(): boolean;
+  isWorkerTargetServicesEnabled(): boolean;
+  startTarget(input: SandboxTargetStartInput): Promise<SandboxTargetStartResult>;
+  stopTarget(runId: RunId, name?: string, agentSessionId?: AgentSessionId): Promise<SandboxTargetStopResult>;
+  getTargetLogs(
+    runId: RunId,
+    name?: string,
+    tailLines?: number,
+    agentSessionId?: AgentSessionId,
+  ): Promise<SandboxTargetLogsResult>;
+  status(): HostSandboxStatus;
+  dispose(): Promise<void>;
+}
+
+const DEFAULT_IMAGES: Record<ContainerBackendKind, string> = {
+  docker: 'saturn-sandbox:latest',
+  gvisor: 'saturn-sandbox:latest',
+  sysbox: 'saturn-sandbox:latest',
+};
+
+const SKIPPED_SNAPSHOT_ENTRIES = new Set(['.saturn']);
+
+function isExcludedSnapshotName(name: string): boolean {
+  return SKIPPED_SNAPSHOT_ENTRIES.has(name) || /^\.env(?:\..*)?$/i.test(name);
+}
+
+export function sanitizeSandboxSegment(value: string): string {
+  const cleaned = value
+    .trim()
+    .replace(/[^A-Za-z0-9._-]/g, '_')
+    .replace(/\.\.+/g, '_');
+  if (!cleaned || cleaned === '.' || cleaned === '..') return 'unknown';
+  return cleaned.slice(0, 64);
+}
+
+export function computeWorkspaceHash(workspaceRoot: string): string {
+  const normalized = process.platform === 'win32' ? workspaceRoot.toLowerCase() : workspaceRoot;
+  return createHash('sha256').update(normalized).digest('hex').slice(0, 16);
+}
+
+async function writeMetaAtomic(metaPath: string, record: SandboxMetaRecord): Promise<void> {
+  await mkdir(path.dirname(metaPath), { recursive: true });
+  const temp = `${metaPath}.${randomUUID()}.tmp`;
+  const handle = await open(temp, 'wx', 0o600);
+  try {
+    try {
+      await handle.writeFile(JSON.stringify(record, null, 2) + '\n', 'utf8');
+    } finally {
+      await handle.close();
+    }
+    await rename(temp, metaPath);
+  } finally {
+    await unlink(temp).catch(() => {});
+  }
+}
+
+async function snapshotWorkspaceToWorkDir(
+  workspaceRoot: string,
+  workDir: string,
+  softLimitBytes?: number,
+): Promise<void> {
+  const canonicalRoot = await realpath(workspaceRoot);
+  await rm(workDir, { recursive: true, force: true });
+  await mkdir(workDir, { recursive: true });
+  let totalBytes = 0;
+
+  async function walk(srcDir: string, destDir: string): Promise<void> {
+    const entries = await readdir(srcDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (isExcludedSnapshotName(entry.name)) continue;
+      const srcPath = path.join(srcDir, entry.name);
+      const destPath = path.join(destDir, entry.name);
+      let info: Awaited<ReturnType<typeof lstat>>;
+      try {
+        info = await lstat(srcPath);
+      } catch {
+        continue;
+      }
+      if (info.isSymbolicLink()) {
+        const real = await realpath(srcPath).catch(() => undefined);
+        if (!real || !isContainedPath(canonicalRoot, real)) continue;
+        continue;
+      }
+      if (info.isDirectory()) {
+        await mkdir(destPath, { recursive: true });
+        await walk(srcPath, destPath);
+      } else if (info.isFile()) {
+        totalBytes += info.size;
+        if (softLimitBytes !== undefined && totalBytes > softLimitBytes) {
+          throw new RuntimeError(
+            'SANDBOX_DISK_LIMIT_EXCEEDED',
+            `Workspace snapshot exceeded sandbox disk soft limit (${softLimitBytes} bytes)`,
+          );
+        }
+        await copyFile(srcPath, destPath);
+        if (process.platform !== 'win32') {
+          await chmod(destPath, info.mode & 0o777).catch(() => {});
+        }
+      }
+    }
+  }
+
+  await walk(canonicalRoot, workDir);
+}
+
+async function resolveContainedSubpathDir(baseDir: string, subpath: string): Promise<string | undefined> {
+  if (!existsSync(baseDir)) return undefined;
+  const canonicalBase = await realpath(baseDir).catch(() => undefined);
+  if (!canonicalBase) return undefined;
+  const candidate = path.resolve(canonicalBase, ...subpath.split('/'));
+  if (!isContainedPath(canonicalBase, candidate)) return undefined;
+  try {
+    const realTarget = await realpath(candidate);
+    const info = await lstat(realTarget);
+    if (canonicalBase !== realTarget && isContainedPath(canonicalBase, realTarget) && info.isDirectory()) {
+      return realTarget;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+async function resolveWorkSubpathSource(
+  workspaceRoot: string,
+  rawSubpath: string,
+  sessionId?: string,
+  mainWorkDir?: string,
+): Promise<{ readonly subpath: string; readonly sourceDir: string }> {
+  let subpath: string;
+  try {
+    subpath = validateWorkSubpath(rawSubpath);
+  } catch (error) {
+    throw new RuntimeError(
+      'SANDBOX_CONFIG_INVALID',
+      error instanceof Error ? error.message : `Invalid workSubpath: ${rawSubpath}`,
+    );
+  }
+  if (sessionId) {
+    const fromAssets = await resolveContainedSubpathDir(
+      resolveSessionPaths(workspaceRoot, sessionId).assetsDir,
+      subpath,
+    );
+    if (fromAssets) return { subpath, sourceDir: fromAssets };
+  }
+  const canonicalRoot = await realpath(workspaceRoot);
+  const candidate = path.resolve(canonicalRoot, ...subpath.split('/'));
+  if (!isContainedPath(canonicalRoot, candidate)) {
+    throw new RuntimeError(
+      'SANDBOX_CONFIG_INVALID',
+      `Worker workSubpath escapes workspace root: ${rawSubpath}`,
+    );
+  }
+  const fromRoot = await resolveContainedSubpathDir(canonicalRoot, subpath);
+  if (fromRoot) return { subpath, sourceDir: fromRoot };
+  if (mainWorkDir) {
+    const fromMainSandbox = await resolveContainedSubpathDir(mainWorkDir, subpath);
+    if (fromMainSandbox) return { subpath, sourceDir: fromMainSandbox };
+  }
+  const invalidDirectory = () =>
+    new RuntimeError(
+      'SANDBOX_CONFIG_INVALID',
+      `Worker workSubpath must resolve to a directory inside workspace: ${subpath}`,
+    );
+  // Find the nearest existing ancestor without following dangling links. Resolve it
+  // before creating anything so a missing child through an outside link cannot write there.
+  let ancestor = candidate;
+  const missing: string[] = [];
+  try {
+    while (ancestor !== canonicalRoot) {
+      const info = await lstat(ancestor).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (info) break;
+      missing.unshift(path.basename(ancestor));
+      ancestor = path.dirname(ancestor);
+    }
+    const realAncestor = await realpath(ancestor);
+    if (!isContainedPath(canonicalRoot, realAncestor) || !(await lstat(realAncestor)).isDirectory())
+      throw invalidDirectory();
+    const target = path.join(realAncestor, ...missing);
+    if (missing.length > 0) await mkdir(target, { recursive: true });
+    const sourceDir = await resolveContainedSubpathDir(canonicalRoot, subpath);
+    if (sourceDir) return { subpath, sourceDir };
+  } catch {
+    throw invalidDirectory();
+  }
+  throw invalidDirectory();
+}
+
+function resolveReadonlyMounts(
+  workspaceRoot: string,
+  mounts: SandboxConfig['readonlyMounts'],
+): readonly SandboxReadonlyMount[] {
+  if (!mounts?.length) return [];
+  const resolved: SandboxReadonlyMount[] = [];
+  for (const mount of mounts) {
+    const preValidated = validateReadonlyMount(mount);
+    const hostPath = path.isAbsolute(preValidated.hostPath)
+      ? path.resolve(preValidated.hostPath)
+      : path.resolve(workspaceRoot, preValidated.hostPath);
+    const validated = validateReadonlyMount({
+      hostPath,
+      containerPath: preValidated.containerPath,
+    });
+    if (existsSync(hostPath)) {
+      const realHost = realpathSync(hostPath);
+      validateReadonlyMount({
+        hostPath: realHost,
+        containerPath: validated.containerPath,
+      });
+    }
+    resolved.push(validated);
+  }
+  return resolved;
+}
+
+export function createSandboxManager(options: SandboxManagerOptions): SandboxManager {
+  const { root, mode, logger, allowUnsafeFallback = false } = options;
+  const checkKvmAvailable =
+    options.checkKvmAvailable ?? (() => process.platform !== 'win32' && existsSync('/dev/kvm'));
+  const sandboxConfig: SandboxConfig = mode.sandbox ?? {
+    backend: 'host',
+    scope: 'none',
+    fallbackPolicy: 'fail_closed',
+  };
+  const backend = sandboxConfig.backend;
+  const scope = sandboxConfig.scope ?? (backend === 'host' ? 'none' : 'per_run_and_worker');
+  const workspaceHash = computeWorkspaceHash(root);
+  const sandboxesRoot = path.join(root, '.saturn', 'sandboxes');
+  const sessionsRoot = path.join(root, '.saturn', 'sessions');
+  const resolveSandboxesBase = (sessionId?: string) =>
+    sessionId ? resolveSessionPaths(root, sessionId).sandboxesDir : sandboxesRoot;
+  const runner = options.runner ?? createDockerContainerRunner();
+  const hostFallback = createHostExecutionBackend((wd) => wd);
+
+  let state: HostSandboxStatus['state'] = backend === 'host' || scope === 'none' ? 'disabled' : 'unavailable';
+  let fallbackActive = false;
+  let statusReason: string | undefined;
+  let disposed = false;
+  let ttlCleanupTimer: ReturnType<typeof setInterval> | undefined;
+
+  interface ActiveEntry {
+    readonly session: ContainerSandboxSession;
+    readonly metaPath: string;
+    readonly memberDir: string;
+    readonly workSubpath?: string;
+    meta: SandboxMetaRecord;
+  }
+
+  interface ActiveTargetEntry {
+    readonly name: string;
+    readonly runId: RunId;
+    readonly ownerAgentSessionId: AgentSessionId;
+    readonly containerId: string;
+    readonly containerName: string;
+    readonly networkName: string;
+    readonly port: number;
+    readonly targetDir: string;
+    readonly workDir: string;
+    readonly seedDir: string;
+    readonly metaPath: string;
+    meta: SandboxMetaRecord;
+  }
+
+  interface MemberNetworkState {
+    readonly runId: RunId;
+    readonly networkName: string;
+    readonly connectedContainers: Set<string>;
+  }
+
+  const maxConcurrentContainers = sandboxConfig.maxConcurrentContainers ?? 6;
+  const sessionsByAgentSession = new Map<AgentSessionId, ActiveEntry>();
+  const sandboxRequiredSessions = new Set<AgentSessionId>();
+  const quotaExceededSessions = new Map<
+    AgentSessionId,
+    { readonly entry: ActiveEntry; consecutiveFailures: number }
+  >();
+  const runMemberSessions = new Map<RunId, Set<AgentSessionId>>();
+  const childSessionsByParent = new Map<AgentSessionId, Set<AgentSessionId>>();
+  const parentBySession = new Map<AgentSessionId, AgentSessionId>();
+  const runProbeContext = new Map<RunId, SandboxProbeContext>();
+  const pendingAllocations = new Map<AgentSessionId, Promise<void>>();
+  const pendingRecoveries = new Map<AgentSessionId, Promise<ContainerSandboxSession | undefined>>();
+  const memberNetworks = new Map<AgentSessionId, MemberNetworkState>();
+  const memberTargets = new Map<AgentSessionId, Map<string, ActiveTargetEntry>>();
+  const pendingNetworkCreations = new Map<AgentSessionId, Promise<MemberNetworkState>>();
+  const tornDownSessions = new Set<AgentSessionId>();
+  let activeCleanup: Promise<void> | undefined;
+  let cleanupRequested = false;
+  let reservedContainers = 0;
+
+  function countActiveTargets(): number {
+    let count = 0;
+    for (const map of memberTargets.values()) count += map.size;
+    return count;
+  }
+
+  function activeContainerCount(): number {
+    return sessionsByAgentSession.size + countActiveTargets() + reservedContainers;
+  }
+
+  const resolvedImage = backend === 'host' ? undefined : (sandboxConfig.image ?? DEFAULT_IMAGES[backend]);
+  const containerBackend: ContainerBackendKind | undefined = backend === 'host' ? undefined : backend;
+  const softLimitBytes =
+    sandboxConfig.resources?.diskSoftLimitMb !== undefined
+      ? sandboxConfig.resources.diskSoftLimitMb * 1024 * 1024
+      : undefined;
+
+  async function startMemberContainer(params: {
+    readonly runId: RunId;
+    readonly memberId: string;
+    readonly workDir: string;
+    readonly containerWorkDir: string;
+    readonly readonly: boolean;
+    readonly effectiveNetwork: SandboxNetworkMode;
+    readonly readonlyMounts: readonly SandboxReadonlyMount[];
+    readonly logKvmUnavailable: boolean;
+  }): Promise<{ readonly containerId: string; readonly containerName: string; readonly kvmActive: boolean }> {
+    const safeRun = sanitizeSandboxSegment(params.runId);
+    const safeMember = sanitizeSandboxSegment(params.memberId);
+    const kvmRequested = sandboxConfig.kvm === true;
+    const kvmActive = kvmRequested && checkKvmAvailable();
+    if (kvmRequested && !kvmActive && params.logKvmUnavailable) {
+      logger.info(
+        {
+          code: 'SANDBOX_KVM_UNAVAILABLE',
+          device: '/dev/kvm',
+          modeRef: mode.ref,
+          runId: params.runId,
+          memberId: params.memberId,
+        },
+        'KVM requested but /dev/kvm is unavailable on host; continuing without KVM',
+      );
+    }
+    const posixUser =
+      process.platform !== 'win32' &&
+      containerBackend !== 'sysbox' &&
+      typeof process.getuid === 'function' &&
+      typeof process.getgid === 'function'
+        ? `${process.getuid()}:${process.getgid()}`
+        : undefined;
+    const containerName = `saturn-${workspaceHash}-${safeRun.slice(0, 12)}-${safeMember.slice(0, 16)}-${randomUUID().slice(0, 8)}`;
+    const { containerId } = await runner.startContainer({
+      backend: containerBackend!,
+      name: containerName,
+      image: resolvedImage!,
+      workDirHost: params.workDir,
+      workDirContainer: params.containerWorkDir,
+      workDirReadOnly: params.readonly,
+      network: params.effectiveNetwork,
+      ...(sandboxConfig.networkName ? { networkName: sandboxConfig.networkName } : {}),
+      ...(sandboxConfig.proxyUrl ? { proxyUrl: sandboxConfig.proxyUrl } : {}),
+      ...(sandboxConfig.capAdd ? { capAdd: sandboxConfig.capAdd } : {}),
+      ...(params.readonlyMounts.length ? { readonlyMounts: params.readonlyMounts } : {}),
+      ...(kvmActive ? { kvm: true } : {}),
+      ...(sandboxConfig.tmpfsSizeMb !== undefined ? { tmpfsSizeMb: sandboxConfig.tmpfsSizeMb } : {}),
+      ...(sandboxConfig.resources ? { resources: sandboxConfig.resources } : {}),
+      ...(posixUser ? { user: posixUser } : {}),
+      workspaceHash,
+      runId: params.runId,
+      memberId: params.memberId,
+    });
+    return { containerId, containerName, kvmActive };
+  }
+
+  async function recoverQuotaExceededSession(
+    agentSessionId: AgentSessionId,
+  ): Promise<ContainerSandboxSession | undefined> {
+    const existing = sessionsByAgentSession.get(agentSessionId)?.session;
+    if (existing) return existing;
+    const inflight = pendingRecoveries.get(agentSessionId);
+    if (inflight) return inflight;
+    const record = quotaExceededSessions.get(agentSessionId);
+    if (
+      !record ||
+      disposed ||
+      state !== 'ready' ||
+      fallbackActive ||
+      !containerBackend ||
+      !resolvedImage ||
+      tornDownSessions.has(agentSessionId)
+    ) {
+      return undefined;
+    }
+
+    const work = (async (): Promise<ContainerSandboxSession | undefined> => {
+      const stillExisting = sessionsByAgentSession.get(agentSessionId)?.session;
+      if (stillExisting) return stillExisting;
+      if (softLimitBytes !== undefined && record.consecutiveFailures >= 3) {
+        const currentBytes = await computeDirectoryBytes(record.entry.session.hostWorkDir);
+        if (currentBytes > softLimitBytes) {
+          throw new RuntimeError(
+            'SANDBOX_DISK_LIMIT_EXCEEDED',
+            `Sandbox disk soft limit still exceeded (${currentBytes} > ${softLimitBytes} bytes) after ${record.consecutiveFailures} recovery attempts; remove large files before continuing.`,
+          );
+        }
+        record.consecutiveFailures = 0;
+      }
+      if (activeContainerCount() >= maxConcurrentContainers) {
+        throw new RuntimeError(
+          'SANDBOX_CONTAINER_LIMIT_EXCEEDED',
+          `Maximum of ${maxConcurrentContainers} concurrent sandbox containers reached`,
+        );
+      }
+      let reserved = true;
+      reservedContainers += 1;
+      try {
+        const prevSession = record.entry.session;
+        const { containerId, containerName } = await startMemberContainer({
+          runId: prevSession.runId,
+          memberId: prevSession.memberId,
+          workDir: prevSession.hostWorkDir,
+          containerWorkDir: prevSession.containerWorkDir,
+          readonly: prevSession.readonly,
+          effectiveNetwork: prevSession.network,
+          readonlyMounts: prevSession.readonlyMounts,
+          logKvmUnavailable: false,
+        });
+        const nowIso = new Date().toISOString();
+        const recoveredSession: ContainerSandboxSession = {
+          ...prevSession,
+          containerId,
+        };
+        const updatedMeta: SandboxMetaRecord = {
+          ...record.entry.meta,
+          containerId,
+          containerName,
+          status: 'running',
+          updatedAt: nowIso,
+        };
+        await writeMetaAtomic(record.entry.metaPath, updatedMeta);
+        sessionsByAgentSession.set(agentSessionId, {
+          ...record.entry,
+          session: recoveredSession,
+          meta: updatedMeta,
+        });
+        reserved = false;
+        reservedContainers -= 1;
+
+        let set = runMemberSessions.get(prevSession.runId);
+        if (!set) runMemberSessions.set(prevSession.runId, (set = new Set()));
+        set.add(agentSessionId);
+
+        const memberNetwork = memberNetworks.get(agentSessionId);
+        if (memberNetwork && runner.connectNetwork) {
+          if (recoveredSession.network === 'none') {
+            await runner.disconnectNetwork?.('none', containerId).catch(() => {});
+          }
+          await runner.connectNetwork(memberNetwork.networkName, containerId);
+          memberNetwork.connectedContainers.add(containerId);
+        }
+        return recoveredSession;
+      } finally {
+        if (reserved) reservedContainers -= 1;
+      }
+    })().finally(() => {
+      pendingRecoveries.delete(agentSessionId);
+    });
+    pendingRecoveries.set(agentSessionId, work);
+    return work;
+  }
+
+  const containerBackendExecutor = createContainerSandboxBackend({
+    runner,
+    hostFallback,
+    resolveSession: (target) => {
+      if (state !== 'ready' || fallbackActive || !target?.agentSessionId) return undefined;
+      return sessionsByAgentSession.get(target.agentSessionId)?.session;
+    },
+    failClosed: (target) =>
+      Boolean(target?.agentSessionId && sandboxRequiredSessions.has(target.agentSessionId)) ||
+      (!fallbackActive && !allowUnsafeFallback && sandboxConfig.fallbackPolicy !== 'allow_host_fallback'),
+    resolveRecoveryContext: (target) => {
+      if (state !== 'ready' || fallbackActive || !target?.agentSessionId) return undefined;
+      const entry = quotaExceededSessions.get(target.agentSessionId)?.entry;
+      if (!entry) return undefined;
+      return {
+        hostWorkDir: entry.session.hostWorkDir,
+        containerWorkDir: entry.session.containerWorkDir,
+        readonly: entry.session.readonly,
+        readonlyMounts: entry.session.readonlyMounts,
+      };
+    },
+    recoverSession: async (target) => {
+      if (!target?.agentSessionId) return undefined;
+      return recoverQuotaExceededSession(target.agentSessionId);
+    },
+    onAfterCommand: async (session) => {
+      if (softLimitBytes === undefined) return;
+      const bytes = await computeDirectoryBytes(session.hostWorkDir);
+      const softWarnBytes = Math.floor(softLimitBytes * 0.8);
+      if (bytes <= softLimitBytes) {
+        quotaExceededSessions.delete(session.agentSessionId);
+        if (bytes > softWarnBytes) {
+          const usedMb = (bytes / (1024 * 1024)).toFixed(1);
+          const limitMb = (softLimitBytes / (1024 * 1024)).toFixed(1);
+          const pct = Math.round((bytes / softLimitBytes) * 100);
+          return `[SANDBOX DISK WARNING] /workspace is using ${usedMb} MiB / ${limitMb} MiB (${pct}%). Remove unused large attachments or temporary files soon to avoid container termination.`;
+        }
+        return;
+      }
+      const entry = sessionsByAgentSession.get(session.agentSessionId);
+      const memberNetwork = memberNetworks.get(session.agentSessionId);
+      if (memberNetwork?.connectedContainers.has(session.containerId)) {
+        await runner.disconnectNetwork?.(memberNetwork.networkName, session.containerId).catch(() => {});
+        memberNetwork.connectedContainers.delete(session.containerId);
+      }
+      await runner.removeContainer(session.containerId).catch(() => {});
+      sessionsByAgentSession.delete(session.agentSessionId);
+      runMemberSessions.get(session.runId)?.delete(session.agentSessionId);
+      if (entry) {
+        const updated: SandboxMetaRecord = {
+          ...entry.meta,
+          status: 'quota_exceeded',
+          updatedAt: new Date().toISOString(),
+        };
+        entry.meta = updated;
+        await writeMetaAtomic(entry.metaPath, updated).catch(() => {});
+        const prevFailures = quotaExceededSessions.get(session.agentSessionId)?.consecutiveFailures ?? 0;
+        quotaExceededSessions.set(session.agentSessionId, {
+          entry,
+          consecutiveFailures: prevFailures + 1,
+        });
+      }
+      throw new RuntimeError(
+        'SANDBOX_DISK_LIMIT_EXCEEDED',
+        `Sandbox disk soft limit exceeded (${bytes} > ${softLimitBytes} bytes); container ${session.containerId} terminated. A recovery container mounting the same /workspace will start on your next shell call—delete large files in /workspace immediately.`,
+      );
+    },
+  });
+
+  const executionBackend: ExecutionBackend =
+    backend === 'host' || scope === 'none' ? hostFallback : containerBackendExecutor;
+
+  function applyFallbackOrThrow(
+    code: 'SANDBOX_UNAVAILABLE' | 'SANDBOX_IMAGE_MISSING',
+    message: string,
+  ): void {
+    const canFallback = allowUnsafeFallback || sandboxConfig.fallbackPolicy === 'allow_host_fallback';
+    if (!canFallback) {
+      state = 'unavailable';
+      statusReason = message;
+      throw new RuntimeError(code, message);
+    }
+    state = 'fallback_host';
+    fallbackActive = true;
+    statusReason = message;
+    logger.error(
+      { code, backend, modeRef: mode.ref, image: resolvedImage ?? null },
+      `WARNING: Sandbox unavailable (${message}); falling back to UNSAFE HOST EXECUTION.`,
+    );
+  }
+
+  async function listSandboxRoots(): Promise<string[]> {
+    const roots = [sandboxesRoot];
+    try {
+      for (const sessionEntry of await readdir(sessionsRoot, { withFileTypes: true })) {
+        if (sessionEntry.isDirectory()) {
+          roots.push(path.join(sessionsRoot, sessionEntry.name, 'sandboxes'));
+        }
+      }
+    } catch {
+      // No session directories yet.
+    }
+    return roots;
+  }
+
+  async function collectRunMetaPaths(runDir: string): Promise<string[]> {
+    const metas = [path.join(runDir, 'main', 'meta.json')];
+    try {
+      const workersDir = path.join(runDir, 'workers');
+      for (const worker of await readdir(workersDir)) {
+        metas.push(path.join(workersDir, worker, 'meta.json'));
+      }
+    } catch {
+      // No workers directory
+    }
+    try {
+      const targetsDir = path.join(runDir, 'targets');
+      for (const targetOrMember of await readdir(targetsDir)) {
+        const directMeta = path.join(targetsDir, targetOrMember, 'meta.json');
+        if (existsSync(directMeta)) {
+          metas.push(directMeta);
+        } else {
+          try {
+            for (const subTarget of await readdir(path.join(targetsDir, targetOrMember))) {
+              metas.push(path.join(targetsDir, targetOrMember, subTarget, 'meta.json'));
+            }
+          } catch {
+            // Ignore non-directory target entries
+          }
+        }
+      }
+    } catch {
+      // No targets directory
+    }
+    return metas;
+  }
+
+  async function cleanExpiredRunsInRoot(baseRoot: string): Promise<void> {
+    let runDirs: string[];
+    try {
+      runDirs = await readdir(baseRoot);
+    } catch {
+      return;
+    }
+    const now = Date.now();
+    for (const runEntry of runDirs) {
+      if (disposed) return;
+      const runDir = path.join(baseRoot, runEntry);
+      const metas = await collectRunMetaPaths(runDir);
+      let allExpiredOrCleaned = true;
+      let sawAnyMeta = false;
+      for (const metaPath of metas) {
+        if (disposed) return;
+        try {
+          const parsed = JSON.parse(await readFile(metaPath, 'utf8')) as Partial<SandboxMetaRecord>;
+          sawAnyMeta = true;
+          const expired = parsed.expiresAt !== undefined && Date.parse(parsed.expiresAt) <= now;
+          if (parsed.status === 'running' || !expired) {
+            allExpiredOrCleaned = false;
+          } else {
+            await rm(path.dirname(metaPath), { recursive: true, force: true }).catch(() => {});
+          }
+        } catch {
+          // Ignore missing/unreadable meta
+        }
+      }
+      if (!disposed && sawAnyMeta && allExpiredOrCleaned) {
+        await rm(runDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  }
+
+  async function pruneRetainedRunWorkDirs(baseRoot: string, keepRecent = 2): Promise<void> {
+    if (disposed || sandboxConfig.retention?.mode !== 'ttl') return;
+    let runDirs: string[];
+    try {
+      runDirs = await readdir(baseRoot);
+    } catch {
+      return;
+    }
+    const completedRuns: { runDir: string; updatedAtMs: number; metas: string[] }[] = [];
+    for (const runEntry of runDirs) {
+      if (disposed) return;
+      const runDir = path.join(baseRoot, runEntry);
+      const metas = await collectRunMetaPaths(runDir);
+      let anyRunning = false;
+      let latestMs = 0;
+      let hasMeta = false;
+      for (const metaPath of metas) {
+        try {
+          const parsed = JSON.parse(await readFile(metaPath, 'utf8')) as Partial<SandboxMetaRecord>;
+          hasMeta = true;
+          if (
+            parsed.status === 'running' ||
+            (parsed.runId && runMemberSessions.get(parsed.runId as RunId)?.size)
+          ) {
+            anyRunning = true;
+            break;
+          }
+          const ts = Date.parse(parsed.updatedAt ?? parsed.createdAt ?? '');
+          if (Number.isFinite(ts) && ts > latestMs) latestMs = ts;
+        } catch {
+          // Ignore missing/unreadable meta
+        }
+      }
+      if (hasMeta && !anyRunning) {
+        completedRuns.push({ runDir, updatedAtMs: latestMs, metas });
+      }
+    }
+    completedRuns.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+    for (const oldRun of completedRuns.slice(keepRecent)) {
+      if (disposed) return;
+      for (const metaPath of oldRun.metas) {
+        if (disposed) return;
+        await rm(path.join(path.dirname(metaPath), 'work'), { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  }
+
+  async function cleanExpiredTtlDirectories(): Promise<void> {
+    if (disposed) return;
+    const roots = await listSandboxRoots();
+    for (const baseRoot of roots) {
+      if (disposed) return;
+      await cleanExpiredRunsInRoot(baseRoot);
+      if (disposed) return;
+      await pruneRetainedRunWorkDirs(baseRoot);
+    }
+  }
+
+  function scheduleCleanupDirectories(targetRoot?: string): void {
+    if (disposed) return;
+    if (activeCleanup) {
+      cleanupRequested = true;
+      return;
+    }
+    activeCleanup = (async () => {
+      try {
+        if (targetRoot) {
+          await pruneRetainedRunWorkDirs(targetRoot);
+        } else {
+          await cleanExpiredTtlDirectories();
+        }
+      } catch {
+        // Best-effort background retention cleanup
+      } finally {
+        activeCleanup = undefined;
+        if (cleanupRequested && !disposed) {
+          cleanupRequested = false;
+          scheduleCleanupDirectories();
+        }
+      }
+    })();
+  }
+
+  async function allocateMemberSandbox(params: {
+    runId: RunId;
+    sessionId?: string;
+    role: 'main' | 'worker';
+    memberId: string;
+    agentSessionId: AgentSessionId;
+    parentAgentSessionId?: AgentSessionId;
+    sandboxProfile: WorkerSandboxProfile | 'main';
+    workSubpath?: string;
+  }): Promise<void> {
+    if (disposed || state !== 'ready' || fallbackActive || !containerBackend || !resolvedImage) return;
+    if (sessionsByAgentSession.has(params.agentSessionId)) return;
+    const inflight = pendingAllocations.get(params.agentSessionId);
+    if (inflight) return inflight;
+
+    const work = (async () => {
+      if (sessionsByAgentSession.has(params.agentSessionId)) return;
+      if (activeContainerCount() >= maxConcurrentContainers) {
+        throw new RuntimeError(
+          'SANDBOX_CONTAINER_LIMIT_EXCEEDED',
+          `Maximum of ${maxConcurrentContainers} concurrent sandbox containers reached`,
+        );
+      }
+      let reserved = true;
+      reservedContainers += 1;
+      try {
+        const effectiveSessionId = params.sessionId ?? findMainSessionForRun(params.runId)?.meta.sessionId;
+        const safeRun = sanitizeSandboxSegment(params.runId);
+        const safeMember = sanitizeSandboxSegment(params.memberId);
+        const runSandboxesRoot = resolveSandboxesBase(effectiveSessionId);
+        const memberDir =
+          params.role === 'main'
+            ? path.join(runSandboxesRoot, safeRun, 'main')
+            : path.join(runSandboxesRoot, safeRun, 'workers', safeMember);
+        const workDir = path.join(memberDir, 'work');
+        const metaPath = path.join(memberDir, 'meta.json');
+
+        const inheritedSubpath =
+          params.workSubpath ??
+          (params.parentAgentSessionId
+            ? sessionsByAgentSession.get(params.parentAgentSessionId)?.workSubpath
+            : undefined);
+        const isCtfMode = mode.ref === 'ctf@1' || mode.ref.startsWith('ctf@');
+        if (isCtfMode && params.role === 'worker' && !inheritedSubpath?.trim()) {
+          throw new RuntimeError(
+            'SANDBOX_CONFIG_INVALID',
+            `Worker "${params.memberId}" in ctf@1 mode requires a non-empty workSubpath; refusing to snapshot the entire workspace root`,
+          );
+        }
+        const mainWorkDir =
+          params.role === 'worker'
+            ? (findMainSessionForRun(params.runId)?.session.hostWorkDir ??
+              path.join(runSandboxesRoot, safeRun, 'main', 'work'))
+            : undefined;
+        const resolvedSubpath =
+          inheritedSubpath !== undefined
+            ? await resolveWorkSubpathSource(root, inheritedSubpath, effectiveSessionId, mainWorkDir)
+            : undefined;
+        if (resolvedSubpath) {
+          await snapshotWorkspaceToWorkDir(resolvedSubpath.sourceDir, workDir, softLimitBytes);
+        } else if (isCtfMode && params.role === 'main' && effectiveSessionId) {
+          const assetsDir = resolveSessionPaths(root, effectiveSessionId).assetsDir;
+          if (existsSync(assetsDir) && (await lstat(assetsDir).catch(() => undefined))?.isDirectory()) {
+            await snapshotWorkspaceToWorkDir(assetsDir, workDir, softLimitBytes);
+          } else {
+            await rm(workDir, { recursive: true, force: true });
+            await mkdir(workDir, { recursive: true });
+          }
+        } else {
+          await snapshotWorkspaceToWorkDir(root, workDir, softLimitBytes);
+        }
+
+        const readonly = params.sandboxProfile === 'readonly';
+        const effectiveNetwork: SandboxNetworkMode = readonly ? 'none' : (sandboxConfig.network ?? 'none');
+        const containerWorkDir = '/workspace';
+        const readonlyMounts = resolveReadonlyMounts(root, sandboxConfig.readonlyMounts);
+        const { containerId, containerName, kvmActive } = await startMemberContainer({
+          runId: params.runId,
+          memberId: params.memberId,
+          workDir,
+          containerWorkDir,
+          readonly,
+          effectiveNetwork,
+          readonlyMounts,
+          logKvmUnavailable: true,
+        });
+
+        const nowIso = new Date().toISOString();
+        const ttlHours =
+          sandboxConfig.retention?.mode === 'ttl' ? (sandboxConfig.retention.ttlHours ?? 24) : undefined;
+        const meta: SandboxMetaRecord = {
+          version: 1,
+          workspaceRoot: root,
+          workspaceHash,
+          ...(effectiveSessionId !== undefined ? { sessionId: effectiveSessionId } : {}),
+          runId: params.runId,
+          role: params.role,
+          memberId: params.memberId,
+          agentSessionId: params.agentSessionId,
+          sandboxProfile: params.sandboxProfile,
+          backend,
+          image: resolvedImage,
+          containerId,
+          containerName,
+          workDir,
+          readonly,
+          ...(resolvedSubpath ? { workSubpath: resolvedSubpath.subpath } : {}),
+          network: effectiveNetwork,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          ...(ttlHours !== undefined
+            ? { expiresAt: new Date(Date.now() + ttlHours * 3600 * 1000).toISOString() }
+            : {}),
+          status: 'running',
+        };
+        await writeMetaAtomic(metaPath, meta);
+
+        const session: ContainerSandboxSession = {
+          runId: params.runId,
+          agentSessionId: params.agentSessionId,
+          memberId: params.memberId,
+          containerId,
+          hostWorkDir: workDir,
+          containerWorkDir,
+          readonly,
+          readonlyMounts,
+          backend: containerBackend,
+          image: resolvedImage,
+          network: effectiveNetwork,
+        };
+        sessionsByAgentSession.set(params.agentSessionId, {
+          session,
+          metaPath,
+          memberDir,
+          ...(resolvedSubpath ? { workSubpath: resolvedSubpath.subpath } : {}),
+          meta,
+        });
+        sandboxRequiredSessions.add(params.agentSessionId);
+        reserved = false;
+        reservedContainers -= 1;
+
+        let set = runMemberSessions.get(params.runId);
+        if (!set) runMemberSessions.set(params.runId, (set = new Set()));
+        set.add(params.agentSessionId);
+
+        if (params.parentAgentSessionId) {
+          let children = childSessionsByParent.get(params.parentAgentSessionId);
+          if (!children) {
+            children = new Set();
+            childSessionsByParent.set(params.parentAgentSessionId, children);
+          }
+          children.add(params.agentSessionId);
+          parentBySession.set(params.agentSessionId, params.parentAgentSessionId);
+        }
+
+        if (params.role === 'main') {
+          let probeSummary: string | undefined;
+          try {
+            const probe = await runner.execCaptureBuffer(
+              containerId,
+              ['/usr/local/bin/saturn-sandbox-probe'],
+              {
+                workdir: containerWorkDir,
+                maxBytes: 16384,
+                timeoutMs: 5000,
+              },
+            );
+            if (probe.exitCode === 0 && probe.stdout.length > 0) {
+              probeSummary = probe.stdout.toString('utf8').replace(/\s+/g, ' ').trim().slice(0, 1024);
+            }
+          } catch {
+            // Probe binary is optional in custom/minimal images.
+          }
+          runProbeContext.set(params.runId, {
+            backend,
+            image: resolvedImage,
+            containerWorkDir,
+            network: effectiveNetwork,
+            fallbackActive: false,
+            ...(sandboxConfig.capAdd?.length ? { capAdd: sandboxConfig.capAdd } : {}),
+            tmpNoexec: true,
+            ...(kvmActive ? { kvmActive: true } : {}),
+            ...(probeSummary ? { probeSummary } : {}),
+          });
+        }
+      } finally {
+        if (reserved) reservedContainers -= 1;
+      }
+    })().finally(() => {
+      pendingAllocations.delete(params.agentSessionId);
+    });
+
+    pendingAllocations.set(params.agentSessionId, work);
+    return work;
+  }
+
+  function isTargetServicesEnabled(): boolean {
+    return (
+      !disposed &&
+      state === 'ready' &&
+      !fallbackActive &&
+      backend !== 'host' &&
+      scope !== 'none' &&
+      Boolean(sandboxConfig.allowTargetServices)
+    );
+  }
+
+  function isWorkerTargetServicesEnabled(): boolean {
+    return isTargetServicesEnabled() && Boolean(sandboxConfig.workerAllowTargetServices);
+  }
+
+  function buildMemberNetworkName(runId: RunId, agentSessionId: AgentSessionId): string {
+    const safeRunShort = sanitizeSandboxSegment(runId)
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '_')
+      .slice(0, 12);
+    const sessionHash = createHash('sha256').update(agentSessionId).digest('hex').slice(0, 8);
+    return `saturn-net-${workspaceHash.slice(0, 8)}-${safeRunShort || 'run'}-${sessionHash}`;
+  }
+
+  function findMainSessionForRun(runId: RunId): ActiveEntry | undefined {
+    const sessionIds = runMemberSessions.get(runId);
+    if (!sessionIds) return undefined;
+    for (const id of sessionIds) {
+      const entry = sessionsByAgentSession.get(id);
+      if (entry?.meta.role === 'main') return entry;
+    }
+    return undefined;
+  }
+
+  function resolveTargetOwner(runId: RunId, agentSessionId?: AgentSessionId): ActiveEntry {
+    if (agentSessionId !== undefined) {
+      const entry = sessionsByAgentSession.get(agentSessionId);
+      if (!entry || entry.session.runId !== runId) {
+        throw new RuntimeError(
+          'SANDBOX_UNAVAILABLE',
+          `No active sandbox session "${agentSessionId}" found for run "${runId}"`,
+        );
+      }
+      return entry;
+    }
+    const mainEntry = findMainSessionForRun(runId);
+    if (!mainEntry) {
+      throw new RuntimeError(
+        'SANDBOX_UNAVAILABLE',
+        `No active main sandbox session found for run "${runId}"`,
+      );
+    }
+    return mainEntry;
+  }
+
+  async function ensureMemberInternalNetwork(ownerEntry: ActiveEntry): Promise<MemberNetworkState> {
+    if (!runner.createInternalNetwork || !runner.connectNetwork) {
+      throw new RuntimeError(
+        'SANDBOX_UNAVAILABLE',
+        'Container runner does not support isolated internal network management',
+      );
+    }
+    const ownerSessionId = ownerEntry.session.agentSessionId;
+    const existing = memberNetworks.get(ownerSessionId);
+    let networkState: MemberNetworkState;
+    if (existing) {
+      networkState = existing;
+    } else {
+      const inflight = pendingNetworkCreations.get(ownerSessionId);
+      if (inflight) {
+        networkState = await inflight;
+      } else {
+        const promise = (async () => {
+          const networkName = buildMemberNetworkName(ownerEntry.session.runId, ownerSessionId);
+          await runner.createInternalNetwork!(networkName, {
+            'saturn.managed': 'true',
+            'saturn.workspace': workspaceHash,
+            'saturn.run': ownerEntry.session.runId,
+            'saturn.run_id': ownerEntry.session.runId,
+            'saturn.agent_session': ownerSessionId,
+            'saturn.member': ownerEntry.session.memberId,
+          });
+          const created: MemberNetworkState = {
+            runId: ownerEntry.session.runId,
+            networkName,
+            connectedContainers: new Set<string>(),
+          };
+          memberNetworks.set(ownerSessionId, created);
+          return created;
+        })().finally(() => {
+          pendingNetworkCreations.delete(ownerSessionId);
+        });
+        pendingNetworkCreations.set(ownerSessionId, promise);
+        networkState = await promise;
+      }
+    }
+
+    const containerId = ownerEntry.session.containerId;
+    if (!networkState.connectedContainers.has(containerId)) {
+      if (ownerEntry.session.network === 'none') {
+        await runner.disconnectNetwork?.('none', containerId).catch(() => {});
+      }
+      await runner.connectNetwork(networkState.networkName, containerId);
+      networkState.connectedContainers.add(containerId);
+    }
+    return networkState;
+  }
+
+  async function writeSeedMounts(
+    seedDir: string,
+    seedFiles: Readonly<Record<string, string>> | undefined,
+  ): Promise<readonly TargetSeedMount[]> {
+    await rm(seedDir, { recursive: true, force: true });
+    if (!seedFiles) return [];
+    const entries = Object.entries(seedFiles);
+    if (entries.length === 0) return [];
+    if (entries.length > 16) {
+      throw new RuntimeError(
+        'SANDBOX_TARGET_SEED_PATH_INVALID',
+        'At most 16 seedFiles are allowed per target',
+      );
+    }
+    await mkdir(seedDir, { recursive: true });
+    const seenContainerPaths = new Set<string>();
+    const mounts: TargetSeedMount[] = [];
+    let index = 0;
+    for (const [rawContainerPath, content] of entries) {
+      const containerPath = validateTargetSeedFilePath(rawContainerPath);
+      if (seenContainerPaths.has(containerPath)) {
+        throw new RuntimeError(
+          'SANDBOX_TARGET_SEED_PATH_INVALID',
+          `Duplicate normalized seedFiles path: "${containerPath}"`,
+        );
+      }
+      if (typeof content !== 'string') {
+        throw new RuntimeError(
+          'SANDBOX_TARGET_SEED_PATH_INVALID',
+          `Seed file content for "${containerPath}" must be a string`,
+        );
+      }
+      if (Buffer.byteLength(content, 'utf8') > 1024 * 1024) {
+        throw new RuntimeError(
+          'SANDBOX_TARGET_SEED_PATH_INVALID',
+          `Seed file "${containerPath}" exceeds 1 MiB limit`,
+        );
+      }
+      seenContainerPaths.add(containerPath);
+      const pathHash = createHash('sha256').update(containerPath).digest('hex').slice(0, 12);
+      const hostPath = path.join(seedDir, `${index}-${pathHash}`);
+      index += 1;
+      const handle = await open(hostPath, 'wx', 0o644);
+      try {
+        await handle.writeFile(content, 'utf8');
+      } finally {
+        await handle.close();
+      }
+      mounts.push({ hostPath, containerPath });
+    }
+    return mounts;
+  }
+
+  async function finalizeTargetEntry(entry: ActiveTargetEntry): Promise<void> {
+    await runner.removeContainer(entry.containerId).catch(() => {});
+    await rm(entry.seedDir, { recursive: true, force: true }).catch(() => {});
+    const updated: SandboxMetaRecord = {
+      ...entry.meta,
+      status: 'cleaned',
+      updatedAt: new Date().toISOString(),
+    };
+    entry.meta = updated;
+    await writeMetaAtomic(entry.metaPath, updated).catch(() => {});
+  }
+
+  async function teardownMemberTargetsAndNetwork(agentSessionId: AgentSessionId): Promise<void> {
+    const targetsMap = memberTargets.get(agentSessionId);
+    if (targetsMap && targetsMap.size > 0) {
+      const entries = [...targetsMap.values()];
+      targetsMap.clear();
+      await Promise.all(entries.map((entry) => finalizeTargetEntry(entry)));
+    }
+    memberTargets.delete(agentSessionId);
+
+    const networkState = memberNetworks.get(agentSessionId);
+    if (networkState) {
+      for (const containerId of networkState.connectedContainers) {
+        await runner.disconnectNetwork?.(networkState.networkName, containerId).catch(() => {});
+      }
+      networkState.connectedContainers.clear();
+      await runner.removeNetwork?.(networkState.networkName).catch(() => {});
+      memberNetworks.delete(agentSessionId);
+    }
+  }
+
+  async function teardownRunTargetsAndNetwork(runId: RunId): Promise<void> {
+    const ownerIds = new Set<AgentSessionId>();
+    for (const id of runMemberSessions.get(runId) ?? []) ownerIds.add(id);
+    for (const [ownerId, net] of memberNetworks.entries()) {
+      if (net.runId === runId) ownerIds.add(ownerId);
+    }
+    for (const [ownerId, targetsMap] of memberTargets.entries()) {
+      for (const entry of targetsMap.values()) {
+        if (entry.runId === runId) {
+          ownerIds.add(ownerId);
+          break;
+        }
+      }
+    }
+    await Promise.all([...ownerIds].map((ownerId) => teardownMemberTargetsAndNetwork(ownerId)));
+  }
+
+  async function finalizeEntry(
+    agentSessionId: AgentSessionId,
+    terminalStatus: SandboxMetaRecord['status'],
+  ): Promise<void> {
+    const quotaEntry = quotaExceededSessions.get(agentSessionId)?.entry;
+    quotaExceededSessions.delete(agentSessionId);
+    sandboxRequiredSessions.delete(agentSessionId);
+    const entry = sessionsByAgentSession.get(agentSessionId);
+    tornDownSessions.add(agentSessionId);
+    if (!entry) {
+      if (quotaEntry && sandboxConfig.retention?.mode === 'on_success' && terminalStatus === 'completed') {
+        await rm(quotaEntry.session.hostWorkDir, { recursive: true, force: true }).catch(() => {});
+      }
+      return;
+    }
+    sessionsByAgentSession.delete(agentSessionId);
+    const memberNetwork = memberNetworks.get(agentSessionId);
+    if (memberNetwork?.connectedContainers.has(entry.session.containerId)) {
+      await runner.disconnectNetwork?.(memberNetwork.networkName, entry.session.containerId).catch(() => {});
+      memberNetwork.connectedContainers.delete(entry.session.containerId);
+    }
+    await runner.removeContainer(entry.session.containerId).catch(() => {});
+    const nowIso = new Date().toISOString();
+    const updated: SandboxMetaRecord = {
+      ...entry.meta,
+      status: terminalStatus,
+      updatedAt: nowIso,
+    };
+    entry.meta = updated;
+    await writeMetaAtomic(entry.metaPath, updated).catch(() => {});
+    if (sandboxConfig.retention?.mode === 'on_success' && terminalStatus === 'completed') {
+      await rm(entry.session.hostWorkDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  async function teardownWorkerInternal(
+    runId: RunId,
+    agentSessionId: AgentSessionId,
+    status: 'completed' | 'failed' | 'interrupted',
+    visited: Set<AgentSessionId>,
+  ): Promise<void> {
+    if (visited.has(agentSessionId)) return;
+    visited.add(agentSessionId);
+
+    const children = [...(childSessionsByParent.get(agentSessionId) ?? [])];
+    for (const childId of children) {
+      await teardownWorkerInternal(runId, childId, status, visited);
+    }
+    childSessionsByParent.delete(agentSessionId);
+    const parentId = parentBySession.get(agentSessionId);
+    if (parentId) {
+      childSessionsByParent.get(parentId)?.delete(agentSessionId);
+      parentBySession.delete(agentSessionId);
+    }
+
+    await teardownMemberTargetsAndNetwork(agentSessionId);
+    const mappedStatus: SandboxMetaRecord['status'] =
+      status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'cancelled';
+    await finalizeEntry(agentSessionId, mappedStatus);
+    runMemberSessions.get(runId)?.delete(agentSessionId);
+  }
+
+  return {
+    executionBackend,
+
+    async activate(signal) {
+      if (backend === 'host' || scope === 'none') {
+        state = 'disabled';
+        fallbackActive = false;
+        statusReason = undefined;
+        return;
+      }
+      signal?.throwIfAborted();
+      const check = await runner.checkRuntime(backend);
+      if (!check.ok) {
+        applyFallbackOrThrow(
+          'SANDBOX_UNAVAILABLE',
+          check.reason ?? `Sandbox runtime "${backend}" is unavailable`,
+        );
+        return;
+      }
+      signal?.throwIfAborted();
+
+      const orphans = await runner
+        .listManagedContainers({ 'saturn.managed': 'true', 'saturn.workspace': workspaceHash })
+        .catch(() => []);
+      for (const orphan of orphans) {
+        await runner.removeContainer(orphan.id).catch(() => {});
+      }
+      const orphanNetworks = await runner
+        .listManagedNetworks?.({ 'saturn.managed': 'true', 'saturn.workspace': workspaceHash })
+        .catch(() => []);
+      for (const orphanNet of orphanNetworks ?? []) {
+        await runner.removeNetwork?.(orphanNet.name).catch(() => {});
+      }
+      signal?.throwIfAborted();
+
+      if (!resolvedImage || !(await runner.hasImage(resolvedImage))) {
+        applyFallbackOrThrow(
+          'SANDBOX_IMAGE_MISSING',
+          `Sandbox image "${resolvedImage ?? '(unspecified)'}" is missing locally`,
+        );
+        return;
+      }
+
+      state = 'ready';
+      fallbackActive = false;
+      statusReason = undefined;
+      scheduleCleanupDirectories();
+      if (!ttlCleanupTimer && sandboxConfig.retention?.mode === 'ttl') {
+        ttlCleanupTimer = setInterval(() => {
+          scheduleCleanupDirectories();
+        }, 30 * 60_000);
+        ttlCleanupTimer.unref?.();
+      }
+    },
+
+    async ensureMainSandbox(runId, agentSessionId, sessionId) {
+      await allocateMemberSandbox({
+        runId,
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        role: 'main',
+        memberId: 'main',
+        agentSessionId,
+        sandboxProfile: 'main',
+      });
+    },
+
+    async syncMainWorkspaceSubpaths(runId, subpaths, sessionId) {
+      if (disposed || state !== 'ready' || fallbackActive || !containerBackend) {
+        return { synced: [], skipped: [], partial: false };
+      }
+      const mainEntry = findMainSessionForRun(runId);
+      if (!mainEntry) {
+        return { synced: [], skipped: [], partial: false };
+      }
+      const unique = [...new Set(subpaths)];
+      if (unique.length === 0) {
+        return { synced: [], skipped: [], partial: false };
+      }
+      const effectiveSessionId = mainEntry.meta.sessionId ?? sessionId;
+      const resolvedTargets: { subpath: string; sourceDir: string; destDir: string }[] = [];
+      for (const rawSubpath of unique) {
+        const { subpath, sourceDir } = await resolveWorkSubpathSource(root, rawSubpath, effectiveSessionId);
+        const destDir = path.resolve(mainEntry.session.hostWorkDir, ...subpath.split('/'));
+        if (!isContainedPath(mainEntry.session.hostWorkDir, destDir)) {
+          throw new RuntimeError(
+            'SANDBOX_CONFIG_INVALID',
+            `Worker workSubpath escapes main sandbox workDir: ${rawSubpath}`,
+          );
+        }
+        resolvedTargets.push({ subpath, sourceDir, destDir });
+      }
+
+      const budgetBytes = softLimitBytes !== undefined ? Math.floor(softLimitBytes * 0.85) : undefined;
+      let usedBytes =
+        budgetBytes !== undefined ? await computeDirectoryBytes(mainEntry.session.hostWorkDir) : 0;
+      const synced: string[] = [];
+      const skipped: string[] = [];
+      let partial = false;
+
+      for (const { subpath, sourceDir, destDir } of resolvedTargets) {
+        if (budgetBytes !== undefined && existsSync(destDir)) {
+          const priorBytes = await computeDirectoryBytes(destDir);
+          usedBytes = Math.max(0, usedBytes - priorBytes);
+        }
+        await rm(destDir, { recursive: true, force: true });
+        await mkdir(destDir, { recursive: true });
+        let subpathPartial = false;
+
+        const walkSync = async (srcDir: string, targetDir: string): Promise<void> => {
+          const entries = await readdir(srcDir, { withFileTypes: true });
+          for (const entry of entries) {
+            if (isExcludedSnapshotName(entry.name)) continue;
+            const srcPath = path.join(srcDir, entry.name);
+            const destPath = path.join(targetDir, entry.name);
+            let info: Awaited<ReturnType<typeof lstat>>;
+            try {
+              info = await lstat(srcPath);
+            } catch {
+              continue;
+            }
+            if (info.isSymbolicLink()) continue;
+            if (info.isDirectory()) {
+              await mkdir(destPath, { recursive: true });
+              await walkSync(srcPath, destPath);
+            } else if (info.isFile()) {
+              if (budgetBytes !== undefined && usedBytes + info.size > budgetBytes) {
+                const isSmallDescription = /\.(?:md|txt)$/iu.test(entry.name) && info.size <= 1_048_576;
+                if (!isSmallDescription || usedBytes + info.size > softLimitBytes!) {
+                  subpathPartial = true;
+                  partial = true;
+                  continue;
+                }
+              }
+              await copyFile(srcPath, destPath);
+              if (process.platform !== 'win32') {
+                await chmod(destPath, info.mode & 0o777).catch(() => {});
+              }
+              usedBytes += info.size;
+            }
+          }
+        };
+
+        await walkSync(sourceDir, destDir);
+        synced.push(subpath);
+        if (subpathPartial) skipped.push(subpath);
+      }
+
+      return { synced, skipped, partial };
+    },
+
+    async ensureWorkerSandbox({
+      runId,
+      sessionId,
+      memberId,
+      agentSessionId,
+      parentAgentSessionId,
+      sandboxProfile = 'default',
+      workSubpath,
+    }) {
+      await allocateMemberSandbox({
+        runId,
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        role: 'worker',
+        memberId,
+        agentSessionId,
+        ...(parentAgentSessionId !== undefined ? { parentAgentSessionId } : {}),
+        sandboxProfile,
+        ...(workSubpath !== undefined ? { workSubpath } : {}),
+      });
+    },
+
+    isAgentIsolated(runId, agentSessionId) {
+      if (
+        disposed ||
+        state !== 'ready' ||
+        fallbackActive ||
+        backend === 'host' ||
+        scope === 'none' ||
+        tornDownSessions.has(agentSessionId)
+      ) {
+        return false;
+      }
+      const entry = sessionsByAgentSession.get(agentSessionId);
+      if (entry) return entry.session.runId === runId;
+      return scope === 'per_run_and_worker';
+    },
+
+    async teardownWorker(runId, agentSessionId, status) {
+      await teardownWorkerInternal(runId, agentSessionId, status, new Set());
+    },
+
+    async teardownRun(runId, status) {
+      await teardownRunTargetsAndNetwork(runId);
+      const sessionIds = [...(runMemberSessions.get(runId) ?? [])];
+      const runSessionId = sessionIds
+        .map((id) => sessionsByAgentSession.get(id)?.meta.sessionId)
+        .find((id) => typeof id === 'string' && id.length > 0);
+      const mappedStatus: SandboxMetaRecord['status'] =
+        status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'cancelled';
+      await Promise.all(sessionIds.map((id) => finalizeEntry(id, mappedStatus)));
+      for (const id of sessionIds) {
+        childSessionsByParent.delete(id);
+        const parentId = parentBySession.get(id);
+        if (parentId) {
+          childSessionsByParent.get(parentId)?.delete(id);
+          parentBySession.delete(id);
+        }
+      }
+      runMemberSessions.delete(runId);
+      runProbeContext.delete(runId);
+      scheduleCleanupDirectories(resolveSandboxesBase(runSessionId));
+    },
+
+    getProbeContext(runId, agentSessionId) {
+      if (backend === 'host' || scope === 'none') return undefined;
+      const base =
+        runId && runProbeContext.has(runId)
+          ? runProbeContext.get(runId)!
+          : {
+              backend,
+              ...(resolvedImage ? { image: resolvedImage } : {}),
+              containerWorkDir: '/workspace',
+              ...(sandboxConfig.network ? { network: sandboxConfig.network } : {}),
+              fallbackActive,
+              ...(sandboxConfig.capAdd?.length ? { capAdd: sandboxConfig.capAdd } : {}),
+              tmpNoexec: true,
+            };
+      const sessionWorkSubpath = agentSessionId
+        ? sessionsByAgentSession.get(agentSessionId)?.workSubpath
+        : undefined;
+      return sessionWorkSubpath ? { ...base, workSubpath: sessionWorkSubpath } : base;
+    },
+
+    isTargetServicesEnabled,
+    isWorkerTargetServicesEnabled,
+
+    async startTarget(input) {
+      if (!isTargetServicesEnabled() || !containerBackend || !resolvedImage) {
+        throw new RuntimeError(
+          'SANDBOX_TARGET_DISABLED',
+          'Target service containers are only available when container sandbox and allowTargetServices are enabled',
+        );
+      }
+      if (!runner.startTargetContainer || !runner.inspectContainerState || !runner.getContainerLogs) {
+        throw new RuntimeError(
+          'SANDBOX_UNAVAILABLE',
+          'Configured container runner does not support target service containers',
+        );
+      }
+      const ownerEntry = resolveTargetOwner(input.runId, input.agentSessionId);
+      if (ownerEntry.meta.role === 'worker' && !isWorkerTargetServicesEnabled()) {
+        throw new RuntimeError(
+          'SANDBOX_TARGET_DISABLED',
+          'Target service containers are disabled for worker sandboxes (enable sandbox.worker_allow_target_services)',
+        );
+      }
+      if (ownerEntry.session.readonly) {
+        throw new RuntimeError(
+          'SANDBOX_TARGET_DISABLED',
+          'Read-only worker sandboxes cannot launch target service containers',
+        );
+      }
+
+      const targetName = validateTargetName(input.name);
+      if (typeof input.command !== 'string' || !input.command.trim() || input.command.length > 4096) {
+        throw new RuntimeError(
+          'INVALID_ARGUMENTS',
+          'Target command must be a non-empty string (<= 4096 chars)',
+        );
+      }
+      if (!Number.isInteger(input.port) || input.port < 1024 || input.port > 65535) {
+        throw new RuntimeError('INVALID_ARGUMENTS', 'Target port must be an integer between 1024 and 65535');
+      }
+
+      const ownerSessionId = ownerEntry.session.agentSessionId;
+      const maxTargets = sandboxConfig.maxTargetsPerRun ?? 2;
+      let targetsForMember = memberTargets.get(ownerSessionId);
+      if (targetsForMember?.has(targetName)) {
+        throw new RuntimeError(
+          'SANDBOX_TARGET_ALREADY_EXISTS',
+          `Target container "${targetName}" is already running for member "${ownerEntry.session.memberId}"; call sandbox_target_down first`,
+        );
+      }
+      if ((targetsForMember?.size ?? 0) >= maxTargets) {
+        throw new RuntimeError(
+          'SANDBOX_TARGET_LIMIT_EXCEEDED',
+          `Maximum of ${maxTargets} concurrent target containers per member exceeded`,
+        );
+      }
+      if (activeContainerCount() >= maxConcurrentContainers) {
+        throw new RuntimeError(
+          'SANDBOX_CONTAINER_LIMIT_EXCEEDED',
+          `Maximum of ${maxConcurrentContainers} concurrent sandbox containers reached`,
+        );
+      }
+
+      const allowedCaps = sandboxConfig.allowedTargetCapabilities ?? DEFAULT_ALLOWED_TARGET_CAPABILITIES;
+      const validatedCaps = validateTargetCapabilities(input.capabilities, allowedCaps);
+      const readyTimeoutMs = Math.max(500, Math.min(60_000, Math.floor(input.readyTimeoutMs ?? 10_000)));
+
+      const safeRun = sanitizeSandboxSegment(input.runId);
+      const safeOwner = sanitizeSandboxSegment(ownerEntry.session.memberId);
+      const runSandboxesRoot = resolveSandboxesBase(ownerEntry.meta.sessionId);
+      const targetDir = path.join(runSandboxesRoot, safeRun, 'targets', safeOwner, targetName);
+      const workDir = path.join(targetDir, 'work');
+      const seedDir = path.join(targetDir, 'seeds');
+      const metaPath = path.join(targetDir, 'meta.json');
+
+      await snapshotWorkspaceToWorkDir(ownerEntry.session.hostWorkDir, workDir, softLimitBytes);
+      if (process.platform !== 'win32' && validatedCaps.length > 0) {
+        await chmod(workDir, 0o777).catch(() => {});
+      }
+
+      let reserved = true;
+      reservedContainers += 1;
+      let startedContainerId: string | undefined;
+      try {
+        const seedMounts = await writeSeedMounts(seedDir, input.seedFiles);
+        const networkState = await ensureMemberInternalNetwork(ownerEntry);
+        const posixUser =
+          validatedCaps.length === 0 &&
+          process.platform !== 'win32' &&
+          containerBackend !== 'sysbox' &&
+          typeof process.getuid === 'function' &&
+          typeof process.getgid === 'function'
+            ? `${process.getuid()}:${process.getgid()}`
+            : undefined;
+        const containerName = `saturn-target-${workspaceHash.slice(0, 8)}-${safeRun.slice(0, 8)}-${safeOwner.slice(0, 10)}-${targetName.slice(0, 14)}-${randomUUID().slice(0, 6)}`;
+        const started = await runner.startTargetContainer({
+          backend: containerBackend,
+          name: containerName,
+          image: resolvedImage,
+          workDirHost: workDir,
+          workDirContainer: '/workspace',
+          networkName: networkState.networkName,
+          networkAlias: targetName,
+          command: input.command,
+          capAdd: validatedCaps,
+          allowedCapabilities: allowedCaps,
+          seedMounts,
+          ...(sandboxConfig.tmpfsSizeMb !== undefined ? { tmpfsSizeMb: sandboxConfig.tmpfsSizeMb } : {}),
+          ...(sandboxConfig.resources ? { resources: sandboxConfig.resources } : {}),
+          ...(posixUser ? { user: posixUser } : {}),
+          workspaceHash,
+          runId: input.runId,
+          targetName,
+          extraLabels: {
+            'saturn.agent_session': ownerSessionId,
+            'saturn.owner_member': ownerEntry.session.memberId,
+          },
+        });
+        startedContainerId = started.containerId;
+
+        const deadline = Date.now() + readyTimeoutMs;
+        let running = false;
+        while (true) {
+          const inspected = await runner.inspectContainerState(startedContainerId);
+          if (inspected.running) {
+            running = true;
+            break;
+          }
+          if (
+            inspected.exists &&
+            inspected.status &&
+            inspected.status !== 'created' &&
+            inspected.status !== 'restarting'
+          ) {
+            const logResult = await runner
+              .getContainerLogs(startedContainerId, { tailLines: 40, maxBytes: 8192 })
+              .catch(() => ({ logs: '', truncated: false }));
+            throw new RuntimeError(
+              'SANDBOX_TARGET_EXITED',
+              `Target container "${targetName}" exited prematurely (status=${inspected.status}, exitCode=${inspected.exitCode ?? 'unknown'})${logResult.logs ? `\n${logResult.logs}` : ''}`,
+            );
+          }
+          if (Date.now() >= deadline) {
+            break;
+          }
+          await new Promise<void>((resolve) => setTimeout(resolve, 100));
+        }
+
+        if (!running) {
+          const logResult = await runner
+            .getContainerLogs(startedContainerId, { tailLines: 40, maxBytes: 8192 })
+            .catch(() => ({ logs: '', truncated: false }));
+          throw new RuntimeError(
+            'SANDBOX_TARGET_START_TIMEOUT',
+            `Target container "${targetName}" did not become ready within ${readyTimeoutMs}ms${logResult.logs ? `\n${logResult.logs}` : ''}`,
+          );
+        }
+
+        const initialLogResult = await runner
+          .getContainerLogs(startedContainerId, { tailLines: 40, maxBytes: 8192 })
+          .catch(() => ({ logs: '', truncated: false }));
+
+        const nowIso = new Date().toISOString();
+        const ttlHours =
+          sandboxConfig.retention?.mode === 'ttl' ? (sandboxConfig.retention.ttlHours ?? 24) : undefined;
+        const meta: SandboxMetaRecord = {
+          version: 1,
+          workspaceRoot: root,
+          workspaceHash,
+          runId: input.runId,
+          role: 'target',
+          memberId: `target:${targetName}`,
+          agentSessionId: ownerSessionId,
+          sandboxProfile: 'target',
+          backend,
+          image: resolvedImage,
+          containerId: startedContainerId,
+          containerName,
+          workDir,
+          readonly: false,
+          network: 'internal',
+          networkName: networkState.networkName,
+          port: input.port,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          ...(ttlHours !== undefined
+            ? { expiresAt: new Date(Date.now() + ttlHours * 3600 * 1000).toISOString() }
+            : {}),
+          status: 'running',
+        };
+        await writeMetaAtomic(metaPath, meta);
+
+        targetsForMember = memberTargets.get(ownerSessionId);
+        if (!targetsForMember) {
+          targetsForMember = new Map();
+          memberTargets.set(ownerSessionId, targetsForMember);
+        }
+        targetsForMember.set(targetName, {
+          name: targetName,
+          runId: input.runId,
+          ownerAgentSessionId: ownerSessionId,
+          containerId: startedContainerId,
+          containerName,
+          networkName: networkState.networkName,
+          port: input.port,
+          targetDir,
+          workDir,
+          seedDir,
+          metaPath,
+          meta,
+        });
+        reserved = false;
+        reservedContainers -= 1;
+
+        return {
+          targetId: startedContainerId,
+          name: targetName,
+          host: targetName,
+          port: input.port,
+          network: networkState.networkName,
+          status: 'running',
+          initialLogs: initialLogResult.logs,
+        };
+      } catch (error) {
+        if (reserved) {
+          reserved = false;
+          reservedContainers -= 1;
+        }
+        if (startedContainerId) {
+          await runner.removeContainer(startedContainerId).catch(() => {});
+        }
+        await rm(seedDir, { recursive: true, force: true }).catch(() => {});
+        throw error;
+      }
+    },
+
+    async stopTarget(runId, name, agentSessionId) {
+      if (!isTargetServicesEnabled()) {
+        throw new RuntimeError(
+          'SANDBOX_TARGET_DISABLED',
+          'Target service containers are not enabled for this sandbox',
+        );
+      }
+      const targetName = validateTargetName(name);
+      const ownerId = agentSessionId ?? findMainSessionForRun(runId)?.session.agentSessionId;
+      const targetsForOwner = ownerId ? memberTargets.get(ownerId) : undefined;
+      const entry = targetsForOwner?.get(targetName);
+      if (!entry || entry.runId !== runId) {
+        throw new RuntimeError(
+          'SANDBOX_TARGET_NOT_FOUND',
+          `No active target container named "${targetName}" in run "${runId}"`,
+        );
+      }
+      targetsForOwner!.delete(targetName);
+      if (targetsForOwner!.size === 0 && ownerId) memberTargets.delete(ownerId);
+      await finalizeTargetEntry(entry);
+      return {
+        targetId: entry.containerId,
+        name: targetName,
+        status: 'stopped',
+      };
+    },
+
+    async getTargetLogs(runId, name, tailLines = 80, agentSessionId) {
+      if (!isTargetServicesEnabled()) {
+        throw new RuntimeError(
+          'SANDBOX_TARGET_DISABLED',
+          'Target service containers are not enabled for this sandbox',
+        );
+      }
+      if (!runner.getContainerLogs) {
+        throw new RuntimeError(
+          'SANDBOX_UNAVAILABLE',
+          'Configured container runner does not support target container logs',
+        );
+      }
+      const targetName = validateTargetName(name);
+      const ownerId = agentSessionId ?? findMainSessionForRun(runId)?.session.agentSessionId;
+      const entry = ownerId ? memberTargets.get(ownerId)?.get(targetName) : undefined;
+      if (!entry || entry.runId !== runId) {
+        throw new RuntimeError(
+          'SANDBOX_TARGET_NOT_FOUND',
+          `No active target container named "${targetName}" in run "${runId}"`,
+        );
+      }
+      const boundedTail = Math.max(1, Math.min(500, Math.floor(tailLines)));
+      const result = await runner.getContainerLogs(entry.containerId, {
+        tailLines: boundedTail,
+        maxBytes: 16_384,
+      });
+      return {
+        targetId: entry.containerId,
+        name: targetName,
+        logs: result.logs,
+        truncated: result.truncated,
+      };
+    },
+
+    status(): HostSandboxStatus {
+      return {
+        backend,
+        scope,
+        state,
+        ...(resolvedImage ? { image: resolvedImage } : {}),
+        activeContainers: sessionsByAgentSession.size + countActiveTargets(),
+        fallbackActive,
+        ...(statusReason ? { reason: statusReason } : {}),
+      };
+    },
+
+    async dispose() {
+      disposed = true;
+      cleanupRequested = false;
+      if (ttlCleanupTimer) {
+        clearInterval(ttlCleanupTimer);
+        ttlCleanupTimer = undefined;
+      }
+      await activeCleanup?.catch(() => {});
+      const ownerIds = new Set<AgentSessionId>([
+        ...memberTargets.keys(),
+        ...memberNetworks.keys(),
+        ...sessionsByAgentSession.keys(),
+      ]);
+      await Promise.all([...ownerIds].map((ownerId) => teardownMemberTargetsAndNetwork(ownerId)));
+      const activeIds = new Set<AgentSessionId>([
+        ...sessionsByAgentSession.keys(),
+        ...quotaExceededSessions.keys(),
+      ]);
+      await Promise.all([...activeIds].map((id) => finalizeEntry(id, 'cancelled')));
+      quotaExceededSessions.clear();
+      sandboxRequiredSessions.clear();
+      runMemberSessions.clear();
+      childSessionsByParent.clear();
+      parentBySession.clear();
+      runProbeContext.clear();
+      memberTargets.clear();
+      memberNetworks.clear();
+      tornDownSessions.clear();
+    },
+  };
+}

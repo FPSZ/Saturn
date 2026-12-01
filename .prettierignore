@@ -1,0 +1,14 @@
+node_modules/
+.tmp/
+.tools/
+.pnpm-store/
+.npm-cache/
+dist/
+coverage/
+scripts/generated/
+**/src/generated/
+*.generated.ts
+
+packages/storage/src/schema.ts
+
+pnpm-lock.yaml

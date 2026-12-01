@@ -1,0 +1,258 @@
+import type { Context } from '@deepseek-ai/cordis';
+import { canonicalJson, RuntimeError } from '@saturn-universe/core';
+import type { Hash, HostCommand, ModelRef, ProviderProfile, RunConfig } from '@saturn-universe/core';
+import { createModelGateway, GatewayError, ProviderRegistry } from '@saturn-universe/model';
+import type { CredentialVault } from '@saturn-universe/model';
+import type { ModelDisplay } from '@saturn-universe/protocol';
+import {
+  catalogRegistrations,
+  profileModel,
+  resolveRunDefaults,
+  selectProfile,
+} from '../provider-catalog.js';
+import type { ProviderCatalog, ProviderProfileConfig } from '../provider-catalog.js';
+import { registerPluginContribution } from './plugin-contributions.js';
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    saturnModel: ReturnType<typeof createModelService>;
+  }
+}
+
+export interface ModelResponsesOptions {
+  readonly catalog: ProviderCatalog | undefined;
+  readonly entryProfile: string | undefined;
+  readonly profile: string | undefined;
+  readonly taskProfile: string | undefined;
+  readonly credential: (ref: string) => string | undefined;
+  readonly hash: Hash;
+}
+
+type RunModelInput = Pick<
+  Extract<HostCommand, { type: 'run.submit' }>['input'],
+  'model' | 'config' | 'profile' | 'taskProfile'
+>;
+
+export function createModelResponsesPlugin(options: ModelResponsesOptions) {
+  return {
+    name: 'model-responses',
+    apply(ctx: Context) {
+      ctx.provide('saturnModel', createModelService(ctx, options));
+    },
+  };
+}
+
+function createModelService(ctx: Context, options: ModelResponsesOptions) {
+  const { catalog, entryProfile, taskProfile, credential, hash } = options;
+  const providers = new ProviderRegistry();
+  const registerRaw = providers.register.bind(providers);
+  const contributed = new Set<string>();
+  const retired = new Set<string>();
+  const register = (profile: ProviderProfile): (() => void) => ctx.effect(() => registerRaw(profile));
+  if (catalog) for (const profile of catalogRegistrations(catalog)) register(profile);
+  const defaultModel: ModelRef | undefined =
+    catalog && (catalog.profiles.length || entryProfile || taskProfile)
+      ? profileModel(
+          selectProfile(catalog, {
+            ...(entryProfile ? { entryProfile } : {}),
+            ...(taskProfile ? { taskProfile } : {}),
+          }),
+        )
+      : undefined;
+
+  function requireCredential(ref: string): string {
+    const value = credential(ref);
+    if (!value?.trim()) throw new RuntimeError('CREDENTIAL_UNAVAILABLE', 'Credential reference unavailable');
+    return value;
+  }
+  const vault: CredentialVault = {
+    async resolve(ref) {
+      return requireCredential(ref);
+    },
+  };
+  const gateway = createModelGateway(providers, vault);
+
+  function requireActive(model: ModelRef) {
+    if (!providers.isActive(model.profileRef))
+      throw new RuntimeError('PLUGIN_INACTIVE', `Model profile ${model.profileRef} is inactive`);
+  }
+
+  function selectRunModel(input: RunModelInput) {
+    if (
+      input.model &&
+      input.config?.model &&
+      canonicalJson(input.model) !== canonicalJson(input.config.model)
+    )
+      throw new RuntimeError('INVALID_CONFIG', 'Run model selections conflict');
+    const explicitModel = input.model ?? input.config?.model;
+    if (explicitModel && (input.profile !== undefined || input.taskProfile !== undefined))
+      throw new RuntimeError('INVALID_CONFIG', 'Run selectors are mutually exclusive');
+    if (!catalog && (input.profile || input.taskProfile || options.profile || taskProfile))
+      throw new RuntimeError('INVALID_CONFIG', 'Profiles require TOML configuration');
+    const requestTaskProfile =
+      input.taskProfile ?? (!explicitModel && !input.profile ? taskProfile : undefined);
+    const isContribution =
+      explicitModel && (contributed.has(explicitModel.profileRef) || retired.has(explicitModel.profileRef));
+    const selected =
+      catalog && !isContribution
+        ? selectProfile(catalog, {
+            ...(explicitModel ? { model: explicitModel } : {}),
+            ...(input.profile ? { profile: input.profile } : {}),
+            ...(entryProfile ? { entryProfile } : {}),
+            ...(requestTaskProfile ? { taskProfile: requestTaskProfile } : {}),
+          })
+        : undefined;
+    const model = selected ? profileModel(selected) : (explicitModel ?? defaultModel);
+    if (!model || (!isContribution && !catalog))
+      throw new RuntimeError('INVALID_CONFIG', 'Run model does not match configured Provider');
+    if (selected) requireCredential(selected.credentialRef);
+    requireActive(model);
+    const resolvedModel = providers.resolve(model);
+    if (isContribution) requireCredential(resolvedModel.profile.apiKeyRef);
+    return { model, resolvedModel, profileReasoningEffort: selected?.defaultReasoningEffort };
+  }
+
+  function resolveFrozenModel(config: RunConfig) {
+    const model = config.model;
+    const expected = config.pluginBindings?.modelProvider;
+    const unavailable = () =>
+      new RuntimeError(
+        'PLUGIN_VERSION_UNAVAILABLE',
+        `Model profile ${expected?.profileRef ?? model.profileRef} is unavailable or changed`,
+      );
+    let resolved: ReturnType<typeof providers.resolve>;
+    try {
+      resolved = providers.resolve(model);
+    } catch (error) {
+      if (error instanceof GatewayError) throw unavailable();
+      throw error;
+    }
+    const { binding } = resolved;
+    if (
+      (config.providerBinding && hash(config.providerBinding) !== hash(binding)) ||
+      (expected &&
+        (expected.profileRef !== model.profileRef ||
+          expected.providerId !== binding.profileId ||
+          expected.revision !== binding.profileRevision ||
+          (expected.compatibilityKey !== undefined &&
+            expected.compatibilityKey !== binding.compatibilityKey)))
+    )
+      throw unavailable();
+    return resolved;
+  }
+
+  function modelDisplay(model: ModelRef, effort?: string): ModelDisplay {
+    if (effort) return { modelId: model.modelId, reasoningEffort: effort };
+    try {
+      if (providers.resolve(model).capabilities.responses?.reasoningModel)
+        return { modelId: model.modelId, reasoningEffort: 'auto' };
+    } catch (error) {
+      if (!(error instanceof RuntimeError)) throw error;
+    }
+    return { modelId: model.modelId };
+  }
+
+  function defaultModelDisplay(model: ModelRef, profileReasoningEffort?: string) {
+    const { capabilities } = providers.resolve(model);
+    const options = {
+      capabilities,
+      ...(profileReasoningEffort ? { profileReasoningEffort } : {}),
+    };
+    const reasoning = resolveRunDefaults(model, catalog?.runDefaults, options).responses.reasoning;
+    return {
+      ...modelDisplay(model, reasoning?.effort),
+      defaultReasoningEffort:
+        resolveRunDefaults(model, undefined, options).responses.reasoning?.effort ?? null,
+      contextWindow: capabilities.contextWindow,
+      reasoningModel: capabilities.responses.reasoningModel,
+      reasoningEfforts: [...capabilities.responses.reasoningEfforts],
+    };
+  }
+
+  function pricingForModel(model: ModelRef) {
+    const profile = catalog?.profiles.find((p) => {
+      const ref = profileModel(p);
+      return (
+        ref.providerId === model.providerId &&
+        ref.modelId === model.modelId &&
+        ref.profileRef === model.profileRef
+      );
+    });
+    return profile ? profilePricing(profile) : {};
+  }
+
+  function profilePricing(profile: ProviderProfileConfig) {
+    return profile.pricing
+      ? {
+          pricing: profile.pricing,
+          ...(profile.pricingSource ? { pricingSource: profile.pricingSource } : {}),
+        }
+      : {};
+  }
+
+  function registerProfile(profile: ProviderProfile, hostEffect: boolean): () => void {
+    const ref = `${profile.id}@${profile.revision}`;
+    return registerPluginContribution({ kind: 'model', ref }, (managed) => {
+      const deactivate = hostEffect && !managed ? register(profile) : registerRaw(profile);
+      if (hostEffect || managed) contributed.add(ref);
+      return {
+        deactivate,
+        activate: () => providers.activate(ref),
+        release(rememberInactive) {
+          if (rememberInactive) retired.add(ref);
+          contributed.delete(ref);
+          providers.release(ref);
+        },
+      };
+    });
+  }
+  providers.register = (profile) => registerProfile(profile, false);
+
+  return {
+    providers,
+    gateway,
+    defaultModel,
+    registerProfile: (profile: ProviderProfile) => registerProfile(profile, true),
+    releaseProfile(profileRef: string): void {
+      contributed.delete(profileRef);
+      providers.release(profileRef);
+    },
+    requireActive,
+    selectRunModel,
+    resolveFrozenModel,
+    verifyCheckpointCredential(config: RunConfig) {
+      requireCredential(resolveFrozenModel(config).profile.apiKeyRef);
+    },
+    modelDisplay,
+    defaultModelDisplay,
+    pricingForModel,
+    statusSummary() {
+      return {
+        configuredProfiles: catalog?.profiles.length ?? 0,
+        ...(catalog
+          ? {
+              ...(catalog.defaultProfile ? { defaultProfile: catalog.defaultProfile } : {}),
+              ...(defaultModel
+                ? {
+                    selectedProfile: catalog.profiles.find(
+                      (p) => canonicalJson(profileModel(p)) === canonicalJson(defaultModel),
+                    )!.name,
+                  }
+                : {}),
+              profiles: catalog.profiles.map((p) => ({
+                name: p.name,
+                providerId: p.providerId,
+                revision: p.revision,
+                codecVersion: p.codecVersion,
+                ...(p.protocol ? { protocol: p.protocol } : {}),
+                ...defaultModelDisplay(profileModel(p), p.defaultReasoningEffort),
+                capabilityDigest: providers.resolve(profileModel(p)).binding.capabilityDigest,
+                ...profilePricing(p),
+                ready: Boolean(credential(p.credentialRef)?.trim()),
+              })),
+            }
+          : {}),
+      };
+    },
+  };
+}

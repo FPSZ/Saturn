@@ -1,0 +1,167 @@
+import { describe, expect, it, vi } from 'vitest';
+import { probeProviderEndpoint } from './provider-discovery.js';
+
+const key = 'fixture-key';
+const json = (data: unknown) => Response.json(data);
+
+describe('provider endpoint discovery', () => {
+  it('lists OpenAI models without sending an inference request', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(
+      json({
+        data: [
+          { id: 'openai/gpt-5.4', context_length: 272000, top_provider: { max_completion_tokens: 32000 } },
+          { id: key },
+        ],
+      }),
+    );
+    const result = await probeProviderEndpoint('https://relay.example/v1/', key, { fetch });
+    expect(result).toEqual({
+      protocol: 'openai-responses',
+      confidence: 'inferred',
+      models: [
+        {
+          id: 'openai/gpt-5.4',
+          contextWindow: 272000,
+          maxOutputTokens: 32000,
+          reasoningEfforts: expect.arrayContaining(['high']),
+          pricing: { inputPerMillion: 2.5, cachedInputPerMillion: 0.25, outputPerMillion: 15 },
+        },
+      ],
+    });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(
+      'https://relay.example/v1/models',
+      expect.objectContaining({
+        headers: { Authorization: `Bearer ${key}` },
+        signal: expect.any(AbortSignal),
+        redirect: 'error',
+      }),
+    );
+  });
+
+  it('detects Anthropic and prefers its token capacity data', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(
+      json({
+        data: [
+          {
+            id: 'claude-sonnet-4-5-20250929',
+            display_name: 'Claude Sonnet',
+            max_input_tokens: 150000,
+            max_tokens: 12000,
+          },
+        ],
+      }),
+    );
+    expect(await probeProviderEndpoint('https://api.anthropic.com/v1', key, { fetch })).toMatchObject({
+      protocol: 'anthropic',
+      confidence: 'detected',
+      models: [
+        {
+          displayName: 'Claude Sonnet',
+          contextWindow: 150000,
+          maxOutputTokens: 12000,
+          pricing: { outputPerMillion: 15 },
+        },
+      ],
+    });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(
+      'https://api.anthropic.com/v1/models',
+      expect.objectContaining({
+        headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
+      }),
+    );
+  });
+
+  it('detects Gemini and filters out models without generateContent', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(
+      json({
+        models: [
+          {
+            name: 'models/gemini-4-argon',
+            displayName: 'Gemini 4 Argon',
+            inputTokenLimit: 100000,
+            outputTokenLimit: 8192,
+            supportedGenerationMethods: ['generateContent'],
+          },
+          { name: 'models/embedding', supportedGenerationMethods: ['embedContent'] },
+        ],
+      }),
+    );
+    expect(
+      await probeProviderEndpoint('https://generativelanguage.googleapis.com/v1beta', key, { fetch }),
+    ).toMatchObject({
+      protocol: 'gemini',
+      confidence: 'detected',
+      models: [
+        {
+          id: 'gemini-4-argon',
+          displayName: 'Gemini 4 Argon',
+          contextWindow: 100000,
+          maxOutputTokens: 8192,
+          pricing: { inputPerMillion: 2 },
+        },
+      ],
+    });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(
+      'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000',
+      expect.objectContaining({
+        headers: { 'x-goog-api-key': key },
+      }),
+    );
+  });
+
+  it('tries the next protocol when a custom endpoint rejects Bearer auth', async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 401 }))
+      .mockResolvedValueOnce(json({ data: [{ id: 'claude-opus-4-6' }] }));
+    expect(await probeProviderEndpoint('https://relay.example/v1', key, { fetch })).toMatchObject({
+      protocol: 'anthropic',
+      confidence: 'detected',
+      models: [{ id: 'claude-opus-4-6' }],
+    });
+  });
+
+  it('retains model metadata from an OpenAI-compatible listing', async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(json({ models: [{ id: 'gateway/codex/gpt-5.3-codex' }] }));
+    const result = await probeProviderEndpoint('https://relay.example', key, { fetch });
+    expect(result).toMatchObject({
+      protocol: 'openai-responses',
+      confidence: 'inferred',
+      models: [{ id: 'gateway/codex/gpt-5.3-codex', contextWindow: 400000, maxOutputTokens: 128000 }],
+    });
+    expect(JSON.stringify(result)).not.toContain(key);
+  });
+
+  it('degrades gracefully after a network failure', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockRejectedValue(new Error(key));
+    const result = await probeProviderEndpoint('https://api.deepseek.com/v1', key, { fetch });
+    expect(result).toMatchObject({
+      protocol: 'openai-chat',
+      confidence: 'unknown',
+      models: [],
+      warning: expect.any(String),
+    });
+    expect(JSON.stringify(result)).not.toContain(key);
+  });
+
+  it('uses a single 8 second timeout budget and stops probing on expiry', async () => {
+    const abort = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(abort.signal);
+    const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async (_url, init) => {
+      abort.abort(new DOMException(key, 'TimeoutError'));
+      init?.signal?.throwIfAborted();
+      throw new Error('Expected an aborted signal');
+    });
+    try {
+      const result = await probeProviderEndpoint('https://relay.example', key, { fetch });
+      expect(result).toMatchObject({ confidence: 'unknown', models: [] });
+      expect(JSON.stringify(result)).not.toContain(key);
+      expect(timeout).toHaveBeenCalledExactlyOnceWith(8000);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+});

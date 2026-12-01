@@ -1,0 +1,347 @@
+import { readFile, rm } from 'node:fs/promises';
+import { parse, stringify, type TomlTable } from 'smol-toml';
+import {
+  credentialRefSchema,
+  lookupModelMetadata,
+  normalizeProviderBaseUrl,
+  normalizeProviderProtocol,
+  parseDotenvText,
+  providerCredentialKey,
+  resolveCredentialMap,
+  userAuthCredentialsPath,
+  userConfigPath,
+  type ProviderProtocol,
+} from '@saturn-universe/protocol';
+import { AuthError } from './cli-diagnostics.js';
+import type { DiscoveredModel } from './provider-discovery.js';
+import { atomicWriteText } from './config-file.js';
+import { withUserConfigLock } from './config-lock.js';
+
+interface LoginConfig {
+  readonly providerId: string;
+  readonly baseUrl: string;
+  readonly protocol: ProviderProtocol;
+  readonly apiKey: string;
+  readonly credentialRef?: string;
+  readonly models: readonly string[];
+  readonly defaultModel?: string;
+  readonly discovered: readonly DiscoveredModel[];
+}
+
+interface ConfiguredProfile {
+  readonly name: string;
+  readonly modelId: string;
+  readonly providerId: string;
+  readonly protocol: ProviderProtocol;
+  readonly baseUrl: string;
+  readonly credentialRef: string;
+  readonly revision: string;
+  readonly codecVersion: number;
+  readonly layered: boolean;
+}
+
+function table(value: unknown): TomlTable {
+  if (value === undefined) return {};
+  if (value && typeof value === 'object' && [null, Object.prototype].includes(Object.getPrototypeOf(value)))
+    return value as TomlTable;
+  throw new AuthError('Could not read provider tables in config.toml.');
+}
+
+function own(table: TomlTable, key: string) {
+  return Object.hasOwn(table, key) ? table[key] : undefined;
+}
+
+function configuredProfiles(config: TomlTable): ConfiguredProfile[] {
+  const read = (name: string, providerId: unknown, modelId: unknown, entry: TomlTable, layered: boolean) => {
+    const {
+      base_url: url,
+      protocol = 'openai-responses',
+      credential_ref: credentialRef,
+      revision = '1',
+      codec_version: codecVersion = 1,
+    } = entry;
+    const baseUrl = typeof url === 'string' ? normalizeProviderBaseUrl(url) : undefined;
+    const normalizedProtocol = typeof protocol === 'string' ? normalizeProviderProtocol(protocol) : undefined;
+    const credential = credentialRefSchema.safeParse(credentialRef);
+    if (
+      typeof providerId !== 'string' ||
+      typeof modelId !== 'string' ||
+      !baseUrl ||
+      !credential.success ||
+      typeof revision !== 'string' ||
+      (codecVersion !== 1 && codecVersion !== 2) ||
+      !normalizedProtocol
+    )
+      throw new AuthError('Could not read provider tables in config.toml.');
+    return {
+      name,
+      providerId: providerId.trim(),
+      modelId: modelId.trim(),
+      baseUrl,
+      credentialRef: credential.data,
+      revision: revision.trim(),
+      codecVersion,
+      protocol: normalizedProtocol,
+      layered,
+    };
+  };
+  const profiles = Object.entries(table(config.profiles)).map(([name, value]) => {
+    const entry = table(value);
+    return read(name, entry.provider_id, entry.model_id, entry, false);
+  });
+  for (const [providerId, value] of Object.entries(table(config.providers))) {
+    const entry = table(value);
+    if (!Array.isArray(entry.models) || !entry.models.length)
+      throw new AuthError('Could not read provider models in config.toml.');
+    for (const model of entry.models) {
+      if (typeof model !== 'string') throw new AuthError('Could not read provider models in config.toml.');
+      profiles.push(read(`${providerId}/${model.trim()}`, providerId, model, entry, true));
+    }
+  }
+  return profiles;
+}
+
+function validateProfileBindings(config: TomlTable, profiles: readonly ConfiguredProfile[]) {
+  const names = new Set<string>();
+  const identities = new Set<string>();
+  const revisions = new Map<string, string>();
+  for (const p of profiles) {
+    if (names.has(p.name)) throw new AuthError('A generated profile name already exists in config.toml.');
+    names.add(p.name);
+    const identity = JSON.stringify([p.providerId, p.revision, p.modelId]);
+    const ref = `${p.providerId}@${p.revision}`;
+    const binding = JSON.stringify([p.baseUrl, p.credentialRef, p.codecVersion, p.protocol]);
+    if (identities.has(identity) || (revisions.has(ref) && revisions.get(ref) !== binding))
+      throw new AuthError('A provider revision conflicts with an existing profile in config.toml.');
+    identities.add(identity);
+    revisions.set(ref, binding);
+  }
+  if (
+    Object.values(table(config.task_profiles)).some(
+      (ref) => typeof ref !== 'string' || !names.has(ref.trim()),
+    )
+  )
+    throw new AuthError('A task profile references a model that would be removed.');
+}
+
+async function readOptional(file: string): Promise<string | undefined> {
+  try {
+    return await readFile(file, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+async function readConfig(env: NodeJS.ProcessEnv): Promise<TomlTable> {
+  try {
+    const text = await readOptional(userConfigPath(env));
+    if (text === undefined) return { version: 1 };
+    const config = parse(text);
+    if (config.version === 1) return config;
+  } catch {
+    // TOML errors may include snippets of the source file.
+  }
+  throw new AuthError('Could not read config.toml.');
+}
+
+function updateCredential(text: string, key: string, value?: string): string {
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const assignment = new RegExp(`^\\s*(?:export \\s*)?${key}\\s*=`);
+  const kept = lines.filter((line) => !assignment.test(line));
+  while (kept.at(-1) === '') kept.pop();
+  if (value !== undefined) {
+    // The Host's dotenv parser preserves characters inside matching outer quotes.
+    kept.push(`${key}=${/^["']/.test(value) ? `"${value}"` : value}`);
+  }
+  return kept.length
+    ? kept.join(text.includes('\r\n') ? '\r\n' : '\n') + (text.includes('\r\n') ? '\r\n' : '\n')
+    : '';
+}
+
+const authConfigBusy = () => new AuthError('Another auth update is in progress in SATURN_HOME.');
+
+async function commitAuthUpdate(
+  env: NodeJS.ProcessEnv,
+  key: string,
+  value: string | undefined,
+  config?: TomlTable,
+) {
+  const nextConfig = config && stringify(config);
+  // Check serialization before changing the credential layer.
+  if (nextConfig !== undefined) parse(nextConfig);
+  const credentialPath = userAuthCredentialsPath(env);
+  const previous = await readOptional(credentialPath);
+  const entries = parseDotenvText(previous ?? '');
+  const changed = value !== undefined || entries.has(key);
+  if (changed) await atomicWriteText(credentialPath, updateCredential(previous ?? '', key, value), 0o600);
+  try {
+    if (nextConfig !== undefined) await atomicWriteText(userConfigPath(env), nextConfig, 0o600);
+  } catch (error) {
+    if (changed) {
+      if (previous === undefined) await rm(credentialPath, { force: true });
+      else await atomicWriteText(credentialPath, previous, 0o600);
+    }
+    throw error;
+  }
+}
+
+export async function saveProviderLogin(input: LoginConfig, env: NodeJS.ProcessEnv): Promise<void> {
+  await withUserConfigLock({ env, timeoutError: authConfigBusy }, async () => {
+    const config = await readConfig(env);
+    const providers = table(config.providers);
+    const previous = table(own(providers, input.providerId));
+    const priorOverrides = table(previous.model_overrides);
+    const credentialKey = providerCredentialKey(input.providerId);
+    const credentialRef = input.credentialRef ?? `env:${credentialKey}`;
+    if (
+      configuredProfiles(config).some(
+        (p) =>
+          p.providerId !== input.providerId &&
+          (p.credentialRef === credentialRef ||
+            (p.layered && providerCredentialKey(p.providerId) === credentialKey)),
+      )
+    )
+      throw new AuthError('The credential name is already used by another provider.');
+
+    const discovered = new Map(input.discovered.map((model) => [model.id, model]));
+    const overrides = Object.fromEntries(
+      input.models.flatMap((id) => {
+        const model = discovered.get(id);
+        const metadata = lookupModelMetadata(id);
+        const previous = table(own(priorOverrides, id));
+        const values = {
+          ...(model?.contextWindow !== undefined && metadata?.contextWindow !== model.contextWindow
+            ? { context_window: model.contextWindow }
+            : {}),
+          ...(model?.maxOutputTokens !== undefined && metadata?.maxOutputTokens !== model.maxOutputTokens
+            ? { max_output_tokens: model.maxOutputTokens }
+            : {}),
+          ...(model?.reasoningModel !== undefined ? { reasoning_model: model.reasoningModel } : {}),
+          ...(model?.reasoningModel !== false && model?.reasoningEfforts?.length
+            ? { reasoning_efforts: [...model.reasoningEfforts] }
+            : {}),
+          ...(model?.defaultReasoningEffort
+            ? { default_reasoning_effort: model.defaultReasoningEffort }
+            : {}),
+          ...(model?.priceSource === 'models.dev' && model.pricing
+            ? {
+                pricing: {
+                  input_per_million: model.pricing.inputPerMillion,
+                  output_per_million: model.pricing.outputPerMillion,
+                  ...(model.pricing.cachedInputPerMillion === undefined
+                    ? {}
+                    : { cached_input_per_million: model.pricing.cachedInputPerMillion }),
+                },
+              }
+            : {}),
+          ...previous,
+        };
+        return Object.keys(values).length ? [[id, values]] : [];
+      }),
+    );
+    delete previous.model_overrides;
+    const models = [...input.models];
+    const entry = {
+      ...previous,
+      base_url: input.baseUrl,
+      protocol: input.protocol,
+      credential_ref: credentialRef,
+      models,
+      ...(Object.keys(overrides).length ? { model_overrides: overrides } : {}),
+    };
+    config.providers = { ...providers, [input.providerId]: entry };
+    const profiles = configuredProfiles(config);
+    validateProfileBindings(config, profiles);
+    if (input.defaultModel || !profiles.some((p) => p.name === config.default_profile)) {
+      config.default_profile = `${input.providerId}/${input.defaultModel ?? models[0]}`;
+    }
+    if (input.credentialRef) await atomicWriteText(userConfigPath(env), stringify(config), 0o600);
+    else await commitAuthUpdate(env, credentialKey, input.apiKey, config);
+  });
+}
+
+export async function removeProviderLogin(
+  providerId: string,
+  keepConfig: boolean,
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  await withUserConfigLock({ env, timeoutError: authConfigBusy }, async () => {
+    const config = await readConfig(env);
+    const providers = table(config.providers);
+    const exists = Object.hasOwn(providers, providerId);
+    const key = providerCredentialKey(providerId);
+    const profiles = configuredProfiles(config);
+    if (
+      profiles.some(
+        (p) =>
+          p.providerId !== providerId &&
+          (p.credentialRef === `env:${key}` || (p.layered && providerCredentialKey(p.providerId) === key)),
+      )
+    )
+      throw new AuthError('The credential name is used by another provider.');
+
+    if (keepConfig || !exists) {
+      await commitAuthUpdate(env, key, undefined);
+      return;
+    }
+    const removed = new Set(
+      profiles.filter((p) => p.layered && p.providerId === providerId).map((p) => p.name),
+    );
+    delete providers[providerId];
+    const remaining = profiles.filter((p) => !removed.has(p.name));
+    const current = typeof config.default_profile === 'string' ? config.default_profile.trim() : '';
+    if (removed.has(current)) {
+      const replacement = remaining[0];
+      if (replacement) config.default_profile = replacement.name;
+      else delete config.default_profile;
+    }
+    const tasks = table(config.task_profiles);
+    for (const [name, profile] of Object.entries(tasks)) {
+      if (typeof profile === 'string' && removed.has(profile.trim())) delete tasks[name];
+    }
+    await commitAuthUpdate(env, key, undefined, config);
+  });
+}
+
+export async function listProviderLogins(env: NodeJS.ProcessEnv, root: string) {
+  const config = await readConfig(env);
+  const profiles = configuredProfiles(config);
+  if (!profiles.length) return [];
+  const { values } = await resolveCredentialMap(root, env);
+  const secrets = profiles
+    .map((p) => values.get(p.credentialRef.slice(4)))
+    .filter((key): key is string => !!key);
+  const clean = (value: string) => {
+    for (const secret of secrets) value = value.replaceAll(secret, '[redacted]');
+    return value.replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
+  };
+  return profiles.map((p) => ({
+    id: clean(p.providerId),
+    profile: clean(p.name),
+    model: clean(p.modelId),
+    configured: Boolean(values.get(p.credentialRef.slice(4))?.trim()),
+    supported: true,
+    selected: p.name === config.default_profile,
+    removable: p.layered,
+  }));
+}
+
+export async function chooseDefault(profile: string, root: string, env: NodeJS.ProcessEnv) {
+  await withUserConfigLock({ env, timeoutError: authConfigBusy }, async () => {
+    const config = await readConfig(env);
+    const item = configuredProfiles(config).find((p) => p.name === profile);
+    if (!item || !(await resolveCredentialMap(root, env)).values.get(item.credentialRef.slice(4))?.trim())
+      throw new AuthError('这个模型尚未就绪，请先检查服务和密钥。');
+    config.default_profile = profile;
+    await atomicWriteText(userConfigPath(env), stringify(config), 0o600);
+  });
+}
+
+export async function configuredEndpoint(profile: string, root: string, env: NodeJS.ProcessEnv) {
+  const item = configuredProfiles(await readConfig(env)).find((p) => p.name === profile);
+  if (!item) throw new AuthError('请选择支持对话的模型。');
+  const key = (await resolveCredentialMap(root, env)).values.get(item.credentialRef.slice(4));
+  if (!key?.trim()) throw new AuthError('尚未填写这个服务的密钥。');
+  return { baseUrl: item.baseUrl, model: item.modelId, key, protocol: item.protocol };
+}

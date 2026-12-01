@@ -1,0 +1,37 @@
+Saturn
+Copyright (c) 2026 mick0960
+Official Repository: https://github.com/mick0960/Saturn
+
+1. Licensing Overview
+---------------------
+- Core Runtime, Host, CLI, and built-in plugins (`apps/*`, `packages/*` except
+  `packages/plugin-sdk`, `plugins/*`): licensed under the GNU Affero General
+  Public License v3.0 (`AGPL-3.0-only`). See `LICENSE` in the repository root.
+- Plugin SDK (`packages/plugin-sdk`, published as `@saturn-universe/plugin-sdk`): licensed
+  under the Apache License, Version 2.0 (`Apache-2.0`). See
+  `packages/plugin-sdk/LICENSE`.
+- Commercial Dual Licensing: available separately for proprietary or closed-source
+  commercial use. See `COMMERCIAL_LICENSE.md`.
+
+2. Attribution Requirement
+--------------------------
+All redistributions, forks, modified versions, and derivative works of Saturn—in
+source or binary form, or when made available over a network under AGPL-3.0
+Section 13—must:
+  a) Preserve all original copyright notices, `LICENSE` files, and this `NOTICE`
+     file intact; and
+  b) Display clear attribution to the upstream project and author in documentation
+     and product notices:
+
+       Based on Saturn by mick0960 (https://github.com/mick0960/Saturn)
+
+3. Trademark and Branding Notice
+--------------------------------
+The name "Saturn", associated wordmarks, Braille/ASCII emblems, and project
+branding remain the exclusive marks of mick0960. Neither the AGPL-3.0 license
+nor the Apache-2.0 license grants rights to use these marks beyond factual
+attribution ("Based on Saturn by mick0960").
+
+Modified forks, derivative distributions, or hosted services built from Saturn
+must choose a distinct product name and must NOT present themselves as official
+Saturn or imply endorsement, sponsorship, or affiliation with mick0960.

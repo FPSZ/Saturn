@@ -1,0 +1,2387 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import type { HostStatusSnapshot, LiveAgentTelemetry } from '@saturn-universe/protocol';
+import { hostStatusFixture } from '../test-fixtures/host-status.js';
+import { CliError } from './cli-diagnostics.js';
+import type { ManagedHost } from './host-launcher.js';
+import { createReplHostConnection } from './repl-host.js';
+import type { OrbitalTelemetryPatch, OrbitalTuiOptions, OrbitalViewModel } from './tui.js';
+import { renderOrbitalFrame } from './tui.js';
+import { renderConversationEvent, renderRunDetails, renderUsageCard } from './renderer.js';
+import type { RenderProgressEvent } from './renderer.js';
+import type { CliOutput } from './results.js';
+
+it('renders invalid team parent errors as configuration errors and keeps the original detail', () => {
+  const entry = renderConversationEvent({
+    type: 'tool.call.settled',
+    position: '1',
+    toolName: 'spawn_team',
+    toolStatus: 'error',
+    error: {
+      code: 'INVALID_TEAM_CONFIG',
+      diagnosticId: 'diagnostic',
+      message: 'unknown parent owner for team member reviewer',
+    },
+  });
+  expect(entry?.text).toBe('✕ spawn_team · 团队配置无效 · 成员 reviewer 引用了未定义的父级 owner');
+  expect(entry?.tone).toBe('error');
+  expect(entry?.text).not.toContain('diagnostic');
+  expect(entry?.detail).toContain('INVALID_TEAM_CONFIG unknown parent owner for team member reviewer');
+});
+
+it('replaces a tool call with its Skill block and retains the arguments and full result in details', async () => {
+  submissions = ['task', null];
+  const body = 'manifest line\n'.repeat(1200) + 'MANIFEST_END';
+  const args = '{"kind":"json","value":{"action":"load","skill":"docs"}}';
+  mocks.attach.mockImplementationOnce(async (_root, _options, output) => {
+    for (const event of [
+      { position: '20', type: 'tool.call.requested', toolArguments: args },
+      { position: '21', type: 'tool.call.started' },
+      {
+        position: '22',
+        type: 'tool.call.settled',
+        toolStatus: 'success',
+        toolOutput: body,
+        toolBlock: { kind: 'skill', action: 'load', skill: 'docs' },
+      },
+    ] as const)
+      progress(output, { ...event, toolName: 'skill', toolCallId: 'skill-call' });
+    return { cursor: '22', status: 'completed' };
+  });
+  await startRepl({ workdir: process.cwd() });
+  const [entry] = setEntry.mock.calls.filter(([, key]) => key === 'tool:run-1:skill-call').at(-1)!;
+  expect(entry).toMatchObject({ kind: 'skill', text: '◈ SKILL · 已加载 docs' });
+  expect(entry.detail).toContain(args);
+  expect(entry.detail).toContain(body);
+});
+
+it.each([
+  ['security_record_fact', { kind: 'fact' }, '◆ LEDGER · 事实已写入'],
+  ['security_record_hypothesis', { kind: 'hypothesis' }, '◇ LEDGER · 假设已写入'],
+] as const)('renders %s without optional metadata', (toolName, toolBlock, text) => {
+  expect(
+    renderConversationEvent({
+      position: '1',
+      type: 'tool.call.settled',
+      toolStatus: 'success',
+      toolName,
+      toolBlock,
+      toolOutput: 'Recorded result',
+    }),
+  ).toMatchObject({ block: 'ledger', text, detail: expect.stringContaining('Recorded result') });
+});
+
+const mocks = vi.hoisted(() => ({
+  attach: vi.fn(),
+  ensureHost: vi.fn(),
+  restartHost: vi.fn(),
+  stopHost: vi.fn(),
+  send: vi.fn(),
+  slash: vi.fn(),
+  createTui: vi.fn(),
+}));
+vi.mock('./attach.js', () => ({ attach: mocks.attach }));
+vi.mock('./host-command.js', async (original) => ({
+  ...(await original<typeof import('./host-command.js')>()),
+  sendHostCommand: mocks.send,
+}));
+vi.mock('./host-launcher.js', async (original) => ({
+  ...(await original<typeof import('./host-launcher.js')>()),
+  ensureHost: mocks.ensureHost,
+  restartHost: mocks.restartHost,
+  stopHost: mocks.stopHost,
+}));
+vi.mock('./slash-commands.js', async (original) => ({
+  ...(await original<typeof import('./slash-commands.js')>()),
+  handleSlashCommand: mocks.slash,
+  ensureWorkspaceId: vi.fn(async (state?: { workspaceId?: string }) => {
+    if (state) state.workspaceId ??= 'ws';
+    return 'ws';
+  }),
+  ensureSessionId: vi.fn(async (state?: { sessionId?: string }) => {
+    if (state) state.sessionId ??= 'session';
+    return state?.sessionId ?? 'session';
+  }),
+}));
+vi.mock('./tui.js', async (original) => ({
+  ...(await original<typeof import('./tui.js')>()),
+  createOrbitalTui: mocks.createTui,
+}));
+import { formatResumeCommand, showTeamEvent, startRepl } from './repl.js';
+
+let model: OrbitalViewModel;
+let submissions: (string | null)[];
+let snapshots: OrbitalViewModel[];
+let selectSatelliteHandler: ((memberId: string) => void | Promise<void>) | undefined;
+let interruptHandler: (() => void) | undefined;
+let olderHistoryHandler: (() => void) | undefined;
+const approval = vi.fn();
+const promptChoice = vi.fn();
+const promptSecret = vi.fn();
+const enterTui = vi.fn();
+const leaveTui = vi.fn();
+const appendEntry = vi.fn();
+const setEntry = vi.fn();
+const prependHistory = vi.fn();
+const rekeyEntry = vi.fn();
+let stdinTty: PropertyDescriptor | undefined;
+let stdoutTty: PropertyDescriptor | undefined;
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  mocks.attach.mockReset();
+  stdinTty = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
+  stdoutTty = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
+  Object.defineProperty(process.stdin, 'isTTY', { configurable: true, value: true });
+  Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true });
+  snapshots = [];
+  submissions = ['task', null];
+  mocks.ensureHost.mockResolvedValue({ owned: false, status: hostStatusFixture({ workspaceTools: true }) });
+  mocks.send.mockImplementation(async (_root, command) =>
+    command.type === 'run.submit'
+      ? { runId: 'run-1' }
+      : command.type === 'session.query'
+        ? { id: command.sessionId, runCount: 1, turnCount: 1 }
+        : command.type === 'session.history'
+          ? { through: '0', messages: [] }
+          : { workspaceTools: true },
+  );
+  mocks.createTui.mockImplementation((options: OrbitalTuiOptions) => {
+    model = { ...options.initialModel, entries: [], scrollOffset: 0, buffer: '', cursor: 0, color: false };
+    selectSatelliteHandler = undefined;
+    interruptHandler = undefined;
+    olderHistoryHandler = undefined;
+    return {
+      enter: enterTui,
+      leave: leaveTui,
+      appendEntry,
+      setEntry,
+      rekeyEntry,
+      removeEntry() {},
+      clearEntries() {},
+      onDetach() {},
+      onImmediateSubmission() {},
+      onSteer() {},
+      closeSideQuestion() {},
+      onInterrupt(handler: () => void) {
+        interruptHandler = handler;
+      },
+      promptResumeSession: vi.fn(async (items) => items[0]?.id ?? null),
+      promptChoice,
+      promptSecret,
+      onOlderHistory(handler: () => void) {
+        olderHistoryHandler = handler;
+      },
+      onSelectSatellite(handler: (memberId: string) => void | Promise<void>) {
+        selectSatelliteHandler = handler;
+      },
+      prependHistory,
+      updateTelemetry(patch: OrbitalTelemetryPatch) {
+        model = { ...model, ...patch };
+        snapshots.push(model);
+      },
+      async waitForSubmission() {
+        return submissions.shift() ?? null;
+      },
+      promptApproval: approval,
+    };
+  });
+});
+afterEach(() => {
+  if (stdinTty) Object.defineProperty(process.stdin, 'isTTY', stdinTty);
+  else Reflect.deleteProperty(process.stdin, 'isTTY');
+  if (stdoutTty) Object.defineProperty(process.stdout, 'isTTY', stdoutTty);
+  else Reflect.deleteProperty(process.stdout, 'isTTY');
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
+
+it('keeps paused reason and commands visible while releasing input, then clears it on resume', async () => {
+  submissions = ['task', '/usage', '/resume', null];
+  mocks.attach
+    .mockResolvedValueOnce({ cursor: '1', status: 'paused', pauseReason: 'tool_outcome_unknown' })
+    .mockResolvedValueOnce({ cursor: '2', status: 'completed' });
+  mocks.slash.mockImplementation(async (_line, _state, hooks) => {
+    expect(model.activeRun).toBe(false);
+    expect(model.satellites[0]?.status).toBe('paused');
+    const frame = renderOrbitalFrame(model, 120, 25).lines.join('\n');
+    expect(frame).toContain('tool_outcome_unknown');
+    expect(frame).not.toContain('/query');
+    expect(frame).toContain('/resume /reconcile');
+    if (_line === '/usage') return 'continue';
+    await hooks.followRun('run-1', '1');
+    return 'continue';
+  });
+  await startRepl({ workdir: process.cwd() });
+  expect(model.pauseReason).toBeUndefined();
+  expect(model.activeRun).toBe(false);
+  expect(model.satellites[0]?.status).toBe('idle');
+  expect(snapshots.some((snapshot) => snapshot.activeRun && snapshot.pauseReason !== undefined)).toBe(false);
+});
+
+it('clears a previous pause when a new task starts', async () => {
+  submissions = ['task', 'new task', null];
+  mocks.attach
+    .mockResolvedValueOnce({ cursor: '1', status: 'paused', pauseReason: 'tool_outcome_unknown' })
+    .mockImplementationOnce(async () => {
+      expect(model.pauseReason).toBeUndefined();
+      expect(model.activeRun).toBe(true);
+      expect(model.satellites[0]?.status).toBe('running');
+      return { cursor: '2', status: 'completed' };
+    });
+  await startRepl({ workdir: process.cwd() });
+  expect(mocks.attach).toHaveBeenCalledTimes(2);
+  expect(model.pauseReason).toBeUndefined();
+  expect(model.satellites[0]?.status).toBe('idle');
+});
+
+it('returns completed runs to idle without a paused label', async () => {
+  mocks.attach.mockResolvedValue({ cursor: '1', status: 'completed' });
+  await startRepl({ workdir: process.cwd() });
+  expect(model.satellites[0]?.status).toBe('idle');
+  expect(model.activeRun).toBe(false);
+  expect(renderOrbitalFrame(model, 120, 25).lines.join('\n')).not.toContain('已暂停');
+});
+
+function progress(output: (frame: CliOutput) => void, event: RenderProgressEvent) {
+  output({
+    ok: true,
+    type: 'progress',
+    result: { cursor: event.position, status: 'running', events: [event] },
+  });
+}
+
+it('keeps an active agent running through failed steps and model retries', async () => {
+  mocks.attach.mockImplementation(async (_root, _args, output) => {
+    const error = { code: 'FIXTURE_FAILURE', diagnosticId: 'fixture' };
+    progress(output, { position: '1', type: 'step.failed', memberId: 'main', error });
+    progress(output, {
+      position: '2',
+      type: 'model.failed',
+      memberId: 'main',
+      requestId: 'failed-attempt',
+      error: {
+        code: 'transport',
+        diagnosticId: 'fixture',
+        phase: 'awaiting_headers',
+        elapsedMs: 42,
+        underlyingCode: 'ECONNRESET',
+        causes: [{ message: 'fetch failed' }, { code: 'ECONNRESET', message: 'read ECONNRESET' }],
+      },
+    });
+    expect(model.satellites[0]?.status).toBe('running');
+    return { cursor: '2', status: 'completed' };
+  });
+  await startRepl({ workdir: process.cwd() });
+  expect(model.satellites[0]?.status).toBe('idle');
+  expect(setEntry).toHaveBeenCalledWith(
+    expect.objectContaining({
+      text: '',
+      detail: expect.stringMatching(
+        /transport \(ECONNRESET\).*awaiting_headers.*42ms.*fetch failed.*read ECONNRESET/,
+      ),
+    }),
+    'event:run-1:2',
+  );
+});
+
+it('keeps the failed Run status visible after tracking ends', async () => {
+  mocks.attach.mockResolvedValue({ cursor: '1', status: 'failed' });
+  await startRepl({ workdir: process.cwd() });
+  expect(model.satellites[0]?.status).toBe('failed');
+  expect(model.activeRun).toBe(false);
+});
+
+it('renders the same readable diagnostic in streamed and committed assistant text', async () => {
+  const message = '工具返回 `PROGRAM_NOT_FOUND`，校验尚未完成。';
+  const expected = '工具返回 “所需程序不可用”，校验尚未完成。';
+  mocks.attach.mockImplementation(async (_root, _args, output: (frame: CliOutput) => void) => {
+    output({
+      ok: true,
+      type: 'progress',
+      result: { cursor: '0', status: 'running', draft: { requestId: 'r1', revision: 1, text: message } },
+    });
+    progress(output, {
+      position: '1',
+      type: 'message.assistant.added',
+      memberId: 'main',
+      requestId: 'r1',
+      text: message,
+    });
+    return { cursor: '1', status: 'completed' };
+  });
+  await startRepl({ workdir: process.cwd() });
+  const replies = setEntry.mock.calls.filter(([, key]) => key === 'assistant:r1');
+  expect(replies.map(([entry]) => entry.text)).toEqual([expected, expected]);
+});
+
+it('upserts a single thinking block across live updates and settles it above the response', async () => {
+  mocks.attach.mockImplementation(async (_root, _args, output: (frame: CliOutput) => void) => {
+    const page = (reasoningSummary: string) =>
+      output({
+        ok: true,
+        type: 'progress',
+        result: {
+          cursor: '1',
+          status: 'running',
+          liveAgents: {
+            main: {
+              memberId: 'main',
+              agentSessionId: 'as' as LiveAgentTelemetry['agentSessionId'],
+              phase: 'thinking',
+              stepCount: 1,
+              requestId: 'r1' as NonNullable<LiveAgentTelemetry['requestId']>,
+              reasoningSummary,
+            },
+          },
+        },
+      });
+    page('Checking');
+    page('Checking evidence');
+    page('Checking evidence');
+    progress(output, { position: '2', type: 'model.responded', requestId: 'r1', text: 'Evidence checked.' });
+    progress(output, {
+      position: '3',
+      type: 'message.assistant.added',
+      requestId: 'r1',
+      messageId: 'm1',
+      text: 'Done',
+    });
+    return { cursor: '3', status: 'completed' };
+  });
+  await startRepl({ workdir: process.cwd() });
+  const entries = setEntry.mock.calls.filter(
+    ([entry]) => entry.kind === 'thinking' || entry.kind === 'assistant',
+  );
+  expect(entries).toEqual([
+    [{ kind: 'thinking', text: 'Checking', streaming: true }, 'thinking:r1', 'assistant:r1'],
+    [{ kind: 'thinking', text: 'Checking evidence', streaming: true }, 'thinking:r1', 'assistant:r1'],
+    [{ kind: 'thinking', text: 'Evidence checked.', streaming: false }, 'thinking:r1', 'assistant:r1'],
+    [{ kind: 'assistant', text: 'Done' }, 'message:m1'],
+  ]);
+});
+
+it('does not reinsert the previous agent thinking block after switching views', async () => {
+  const member = {
+    id: 'worker',
+    parentSessionId: 'session',
+    agentSessionId: 'as-worker' as LiveAgentTelemetry['agentSessionId'],
+  };
+  let switched = false;
+  mocks.slash.mockImplementation(async (line, state, hooks) => {
+    if (line === '/session as-worker') {
+      state.sessionId = member.agentSessionId;
+      state.member = member;
+      hooks.onSessionChanged?.({
+        id: member.agentSessionId,
+        member,
+        latestRun: { id: 'run-1', status: 'running' },
+      });
+      switched = true;
+    }
+    return 'continue';
+  });
+  mocks.attach.mockImplementationOnce(async (_root, _options, output) => {
+    const page = (worker: LiveAgentTelemetry) =>
+      output({
+        ok: true,
+        type: 'progress',
+        result: {
+          runId: 'run-1',
+          status: 'running',
+          cursor: '1',
+          through: '1',
+          hasMore: false,
+          events: [],
+          pendingApprovals: [],
+          liveAgents: {
+            main: {
+              memberId: 'main',
+              agentSessionId: 'as-main',
+              phase: 'thinking',
+              stepCount: 1,
+              requestId: 'main-request',
+              reasoningSummary: 'Main session marker',
+            },
+            worker,
+          },
+        },
+      } as never);
+
+    page({
+      memberId: 'worker',
+      agentSessionId: member.agentSessionId,
+      phase: 'idle',
+      stepCount: 1,
+    });
+    expect(selectSatelliteHandler).toBeDefined();
+    selectSatelliteHandler!('worker');
+    await vi.waitFor(() => expect(switched).toBe(true));
+
+    const before = setEntry.mock.calls.length;
+    page({
+      memberId: 'worker',
+      agentSessionId: member.agentSessionId,
+      phase: 'idle',
+      stepCount: 1,
+    });
+    const updates = setEntry.mock.calls.slice(before);
+    expect(
+      updates.some(([entry, key]) => key === 'thinking:main-request' && entry.text === 'Main session marker'),
+    ).toBe(false);
+    return { cursor: '1', status: 'completed' };
+  });
+
+  await startRepl({ workdir: process.cwd() });
+  expect(switched).toBe(true);
+});
+
+it('renders precise reported tokens and keeps unknown requests outside the cost estimate', () => {
+  const total = {
+    inputTokens: 643900,
+    outputTokens: 45884,
+    cachedInputTokens: 0,
+    reasoningTokens: 0,
+    unknownUsageRequests: 3,
+  };
+  const card = renderUsageCard({
+    total,
+    main: total,
+    subagent: { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, reasoningTokens: 0 },
+    pricing: { inputPerMillion: 1, outputPerMillion: 10 },
+  });
+  expect(card).toMatch(/合计:.*Input 643,900.*Output 45,884.*用量未知 3 次请求/);
+  expect(card).toContain('$1.103');
+});
+
+it('uses the worker turn state and leaves unresolved workers idle on detach', async () => {
+  mocks.attach.mockImplementation(async (_root, _args, output) => {
+    progress(output, { position: '1', type: 'turn.started', memberId: 'worker' });
+    progress(output, {
+      position: '2',
+      type: 'message.assistant.added',
+      memberId: 'worker',
+      text: 'Checking',
+    });
+    expect(model.satellites.find(({ id }) => id === 'worker')?.status).toBe('running');
+    progress(output, { position: '3', type: 'turn.completed', memberId: 'worker' });
+    expect(model.satellites.find(({ id }) => id === 'worker')?.status).toBe('completed');
+    progress(output, { position: '4', type: 'turn.started', memberId: 'other' });
+    return { cursor: '4', detached: true };
+  });
+  await startRepl({ workdir: process.cwd() });
+  expect(model.satellites.find(({ id }) => id === 'other')?.status).toBe('idle');
+});
+
+it.each(['y', 'd'] as const)(
+  'handles approval %s without mislabeling active approval as paused',
+  async (decision) => {
+    mocks.attach
+      .mockResolvedValueOnce({ cursor: '1', status: 'paused', pauseReason: 'approval' })
+      .mockResolvedValueOnce({ cursor: '2', status: 'completed' });
+    mocks.send.mockImplementation(async (_root, command) =>
+      command.type === 'run.submit'
+        ? { runId: 'run-1' }
+        : command.type === 'run.query'
+          ? {
+              tools: [
+                {
+                  call: { id: 'call-1', toolName: 'start_process' },
+                  approval: { status: 'pending', request: { approvalId: 'approval-1' } },
+                },
+              ],
+            }
+          : {},
+    );
+    approval.mockImplementation(async () => {
+      expect(model.pauseReason).toBeUndefined();
+      return decision;
+    });
+    await startRepl({ workdir: process.cwd() });
+    expect(model.activeRun).toBe(false);
+    expect(model.pauseReason).toBe(decision === 'd' ? 'approval' : undefined);
+    expect(model.satellites[0]?.status).toBe(decision === 'd' ? 'paused' : 'idle');
+  },
+);
+
+it('queues member approval overlays while attach is running and updates the satellite on resume', async () => {
+  const pending = {
+    approvalId: 'approval-worker-a',
+    toolCallId: 'call-worker-a',
+    turnId: 'turn-worker-a',
+    memberId: 'workerA',
+    toolName: 'edit_file',
+    resources: ['notes.txt'],
+    reason: 'Allow file edit',
+    expiresAt: '2026-11-25T00:00:00.000Z',
+  };
+  const second = {
+    ...pending,
+    approvalId: 'approval-worker-b',
+    toolCallId: 'call-worker-b',
+    turnId: 'turn-worker-b',
+    memberId: 'workerB',
+  };
+  let choose!: (decision: 'y') => void;
+  approval.mockImplementationOnce((item) => {
+    const frame = renderOrbitalFrame({ ...model, approvalPrompt: item }, 120, 25).lines.join('\n');
+    expect(frame).toContain('Approval Required [workerA]');
+    expect(frame).toMatch(/◉ workerA +approval/);
+    expect(frame).toMatch(/⠋ workerB +thinking/);
+    expect(model.activeRun).toBe(true);
+    return new Promise((resolve) => {
+      choose = resolve;
+    });
+  });
+  approval.mockResolvedValueOnce('n');
+  mocks.attach.mockImplementation(async (_root, _args, output: (frame: CliOutput) => void) => {
+    progress(output, { position: '1', type: 'turn.started', memberId: 'workerA' });
+    progress(output, { position: '2', type: 'turn.started', memberId: 'workerB' });
+    const page = (cursor: string, pendingApprovals: (typeof pending)[], events: RenderProgressEvent[] = []) =>
+      output({ ok: true, type: 'progress', result: { cursor, status: 'running', pendingApprovals, events } });
+    page('3', [pending], [{ position: '3', type: 'turn.paused', reason: 'approval', memberId: 'workerA' }]);
+    page(
+      '4',
+      [pending, second],
+      [{ position: '4', type: 'turn.paused', reason: 'approval', memberId: 'workerB' }],
+    );
+    expect(approval).toHaveBeenCalledTimes(1);
+    choose('y');
+    await vi.waitFor(() =>
+      expect(
+        mocks.send.mock.calls
+          .filter(([, command]) => command.type === 'tool.approval.resolve')
+          .map(([, command]) => command.decision),
+      ).toMatchObject([
+        { approvalId: pending.approvalId, approved: true },
+        { approvalId: second.approvalId, approved: false },
+      ]),
+    );
+    page('4', [pending, second]);
+    page('5', [], [{ position: '5', type: 'turn.resumed', memberId: 'workerA' }]);
+    expect(model.satellites.find(({ id }) => id === 'workerA')?.status).toBe('running');
+    expect(approval).toHaveBeenCalledTimes(2);
+    return { cursor: '5', status: 'completed' };
+  });
+  await startRepl({ workdir: process.cwd() });
+  expect(mocks.attach).toHaveBeenCalledTimes(1);
+});
+
+it('shows actual settled outcomes, errors and invocation arguments in query details', () => {
+  const output = renderRunDetails({
+    tools: [
+      {
+        call: {
+          id: 'call-1',
+          toolName: 'run_process',
+          arguments: { kind: 'json', value: { program: 'node', args: ['check.cjs'] } },
+        },
+        status: 'settled',
+        result: {
+          effect: 'unknown',
+          outcome: { status: 'error', error: { code: 'TOOL_TIMEOUT', message: 'Timed out' } },
+        },
+      },
+    ],
+  });
+  expect(output).toContain('run_process (settled)');
+  expect(output).toContain('outcome=error effect=unknown');
+  expect(output).toContain('TOOL_TIMEOUT Timed out');
+  expect(output).toContain('check.cjs');
+});
+
+it('tracks turnCount, todos, spawn_team satellites, session hydration/reset, and prints resume command on exit', async () => {
+  const stdoutWrites: string[] = [];
+  const writeSpy = vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+    stdoutWrites.push(String(chunk));
+    return true;
+  });
+  try {
+    submissions = ['task', null];
+    mocks.attach.mockImplementationOnce(async (_root, _args, output) => {
+      progress(output, { position: '1', type: 'turn.started', memberId: 'main', turnId: 't1' });
+      progress(output, { position: '2', type: 'turn.started', memberId: 'main', turnId: 't1' });
+      progress(output, { position: '3', type: 'turn.started', memberId: 'worker-a', turnId: 'tw1' });
+      progress(output, {
+        position: '4',
+        type: 'tool.call.settled',
+        memberId: 'main',
+        toolName: 'todo_write',
+        toolStatus: 'success',
+        todos: [
+          { id: '1', content: 'Inspect files', status: 'completed' },
+          { id: '2', content: 'Patch bug', status: 'in_progress' },
+        ],
+      });
+      progress(output, {
+        position: '5',
+        type: 'run.team.planned',
+        memberId: 'main',
+        decision: 'team',
+        team: { members: [{ id: 'worker-a', parent: 'main', task: 'Run check' }] },
+      });
+      expect(model.todos).toHaveLength(2);
+      expect(model.satellites.find((s) => s.id === 'worker-a')).toBeDefined();
+      return { cursor: '5', status: 'completed' };
+    });
+    await startRepl({ workdir: process.cwd() });
+    expect(model.turnCount).toBe(1);
+    expect(model.runCount).toBe(1);
+    expect(stdoutWrites.join('')).toContain('会话已保存，使用以下命令恢复会话：');
+    expect(stdoutWrites.join('')).toContain('saturn --session session');
+
+    // Resume hydrates from session.query
+    mocks.send.mockImplementation(async (_root, command) =>
+      command.type === 'session.query'
+        ? {
+            id: command.sessionId ?? 'sess-resumed',
+            runCount: command.sessionId === 'sess-other' ? 2 : 4,
+            turnCount: command.sessionId === 'sess-other' ? 5 : 9,
+            todos: [{ id: 't1', content: 'Verify', status: 'pending' }],
+          }
+        : command.type === 'session.create'
+          ? { sessionId: 'sess-new' }
+          : command.type === 'session.history'
+            ? { through: '0', messages: [] }
+            : { workspaceTools: true },
+    );
+    mocks.slash.mockImplementation(async (line, state, hooks) => {
+      await hooks.ensureConnected();
+      if (line === '/new') {
+        state.sessionId = 'sess-new';
+        hooks.onSessionChanged?.({ id: 'sess-new', runCount: 0, turnCount: 0, todos: [] });
+      } else if (line === '/session sess-other') {
+        const session = await mocks.send(state.workdir, { type: 'session.query', sessionId: 'sess-other' });
+        state.sessionId = 'sess-other';
+        hooks.onSessionChanged?.({
+          id: 'sess-other',
+          runCount: session.runCount,
+          turnCount: session.turnCount,
+          todos: session.todos,
+        });
+      }
+      return 'continue';
+    });
+    submissions = ['/usage', '/new', '/session sess-other', null];
+    await startRepl({ workdir: process.cwd(), sessionId: 'sess-resumed' });
+    // After /session sess-other: hydrated from session.query for sess-other
+    expect(model.runCount).toBe(2);
+    expect(model.turnCount).toBe(5);
+    expect(model.todos).toEqual([{ id: 't1', content: 'Verify', status: 'pending' }]);
+    // Verify initial hydration happened (4, 9) and /new reset to (0, 0, []) before /session sess-other
+    expect(snapshots.some((s) => s.runCount === 4 && s.turnCount === 9)).toBe(true);
+    expect(
+      snapshots.some(
+        (s) => s.sessionId === 'sess-new' && s.runCount === 0 && s.turnCount === 0 && s.todos.length === 0,
+      ),
+    ).toBe(true);
+  } finally {
+    writeSpy.mockRestore();
+  }
+});
+
+it.each(['page', 'chunk'])(
+  'restores the selected session despite a late %s from an earlier session',
+  async (part) => {
+    const oldMessage = { id: 'stale', runId: 'run-1', position: '1', role: 'assistant', text: 'old session' };
+    let startOldRead!: (signal: AbortSignal) => void;
+    const oldReadStarted = new Promise<AbortSignal>((resolve) => (startOldRead = resolve));
+    let releaseOldRead!: () => void;
+    const oldReadPending = new Promise<void>((resolve) => (releaseOldRead = resolve));
+    mocks.send.mockImplementation(async (_root, command, options) => {
+      if (command.type === 'session.history.message') {
+        startOldRead(options.signal);
+        await oldReadPending;
+        return { ...oldMessage, text: ' continued' };
+      }
+      if (command.type === 'session.history') {
+        if (command.sessionId === 'old') {
+          if (part === 'page') {
+            startOldRead(options.signal);
+            await oldReadPending;
+            return { through: '1', messages: [oldMessage] };
+          }
+          return { through: '1', messages: [{ ...oldMessage, nextOffset: oldMessage.text.length }] };
+        }
+        return {
+          through: '120',
+          messages: [{ id: 'a', runId: 'run-2', position: '120', role: 'assistant', text: '# Restored' }],
+        };
+      }
+      if (command.type === 'session.query') return { id: command.sessionId, cursor: '1', runCount: 1 };
+      return {};
+    });
+    const restoredEntry = { kind: 'assistant', text: '# Restored', key: 'message:a' };
+    let oldReadAborted = false;
+    mocks.slash.mockImplementationOnce(async (_line, state, hooks) => {
+      const signal = await oldReadStarted;
+      state.sessionId = 'restored';
+      hooks.onSessionChanged?.({
+        id: 'restored',
+        cursor: '120',
+        runCount: 2,
+        stepCount: 116,
+        mainTurn: { ordinal: 5, status: 'paused' },
+        latestRun: { id: 'run-2', status: 'paused', pauseReason: 'approval' },
+      });
+      oldReadAborted = signal.aborted;
+      releaseOldRead();
+      await vi.waitFor(() => expect(prependHistory).toHaveBeenLastCalledWith([restoredEntry]));
+      return 'continue';
+    });
+    submissions = ['/session restored', null];
+    try {
+      await startRepl({ workdir: process.cwd(), sessionId: 'old' });
+      expect(oldReadAborted).toBe(true);
+      expect(prependHistory).toHaveBeenCalledTimes(part === 'page' ? 1 : 2);
+      expect(setEntry).not.toHaveBeenCalledWith(expect.anything(), 'message:stale');
+      expect(model.stepCount).toBe(116);
+      expect(model.pauseReason).toBe('approval');
+    } finally {
+      releaseOldRead();
+    }
+  },
+);
+
+it('waits for the member route before loading history when an older-page request arrives early', async () => {
+  const member = { id: 'reviewer', parentSessionId: 'parent', agentSessionId: 'reviewer-session' };
+  let releaseSummary!: () => void;
+  const summaryPending = new Promise<void>((resolve) => (releaseSummary = resolve));
+  let releaseWrongPage!: () => void;
+  const wrongPagePending = new Promise<void>((resolve) => (releaseWrongPage = resolve));
+  const requestedRoutes: { sessionId: string; agentSessionId?: string }[] = [];
+  mocks.send.mockImplementation(async (_root, command) => {
+    if (command.type === 'session.query') {
+      await summaryPending;
+      return { id: member.parentSessionId, member };
+    }
+    if (command.type === 'session.history') {
+      requestedRoutes.push({
+        sessionId: command.sessionId,
+        ...(command.agentSessionId ? { agentSessionId: command.agentSessionId } : {}),
+      });
+      if (command.sessionId !== member.parentSessionId) {
+        await wrongPagePending;
+        throw new CliError('NOT_FOUND');
+      }
+      return {
+        through: '1',
+        messages: [{ id: 'assigned', runId: 'run-1', position: '1', role: 'user', text: 'Member task' }],
+      };
+    }
+    return {};
+  });
+  mocks.slash.mockImplementationOnce(async (_line, _state, hooks) => {
+    await hooks.ensureConnected();
+    olderHistoryHandler?.();
+    releaseSummary();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    releaseWrongPage();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    return 'exit';
+  });
+  submissions = ['/check', null];
+
+  try {
+    await startRepl({ workdir: process.cwd(), sessionId: member.agentSessionId });
+    expect
+      .soft(requestedRoutes)
+      .toEqual([{ sessionId: member.parentSessionId, agentSessionId: member.agentSessionId }]);
+    expect(prependHistory).toHaveBeenCalledExactlyOnceWith([
+      { kind: 'user', text: 'Member task', key: 'message:assigned' },
+    ]);
+  } finally {
+    releaseSummary();
+    releaseWrongPage();
+  }
+});
+
+it('can read history in a session created by the first submission', async () => {
+  mocks.attach.mockImplementationOnce(async () => {
+    expect(prependHistory).not.toHaveBeenCalled();
+    olderHistoryHandler?.();
+    olderHistoryHandler?.();
+    await vi.waitFor(() => expect(prependHistory).toHaveBeenCalledExactlyOnceWith([]));
+    return { cursor: '1', status: 'completed' };
+  });
+
+  await startRepl({ workdir: process.cwd() });
+
+  const pages = mocks.send.mock.calls
+    .map(([, command]) => command)
+    .filter(({ type }) => type === 'session.history');
+  expect(pages).toEqual([expect.objectContaining({ sessionId: 'session' })]);
+});
+
+it.each(['progress poll', 'legacy approval lookup'])(
+  'cancels the %s when exiting the terminal',
+  async (read) => {
+    let startObservation!: (signal: AbortSignal | undefined) => void;
+    const observationStarted = new Promise<AbortSignal | undefined>(
+      (resolve) => (startObservation = resolve),
+    );
+    let finishObservation!: () => void;
+    const observationPending = new Promise<void>((resolve) => (finishObservation = resolve));
+    async function waitForExit(signal?: AbortSignal) {
+      startObservation(signal);
+      signal?.addEventListener('abort', finishObservation, { once: true });
+      await observationPending;
+    }
+    mocks.send.mockImplementation(async (_root, command, options) => {
+      if (command.type === 'session.query')
+        return { id: command.sessionId, latestRun: { id: 'run-1', status: 'running' } };
+      if (command.type === 'session.history') return { through: '0', messages: [] };
+      if (command.type === 'run.query') {
+        await waitForExit(options?.signal);
+        options?.signal?.throwIfAborted();
+      }
+      return {};
+    });
+    mocks.attach.mockImplementationOnce(async (_root, _args, _output, signal: AbortSignal) => {
+      if (read === 'legacy approval lookup')
+        return { cursor: '1', status: 'paused', pauseReason: 'approval' };
+      await waitForExit(signal);
+      return { cursor: '1', detached: true };
+    });
+    mocks.slash.mockImplementationOnce(async () => {
+      await observationStarted;
+      return 'exit';
+    });
+    submissions = ['/exit'];
+
+    try {
+      await startRepl({ workdir: process.cwd(), sessionId: 'saved' });
+      expect((await observationStarted)?.aborted).toBe(true);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(mocks.send.mock.calls.some(([, command]) => command.type === 'run.cancel')).toBe(false);
+      expect(approval).not.toHaveBeenCalled();
+      expect(setEntry).not.toHaveBeenCalledWith(
+        expect.objectContaining({ text: expect.stringContaining('[已分离]') }),
+      );
+    } finally {
+      finishObservation();
+    }
+  },
+);
+
+it.each([
+  { name: 'joining consecutive chunks', wrongMessage: false },
+  { name: 'stopping at a mismatched message', wrongMessage: true },
+])('loads session history by $name', async ({ wrongMessage }) => {
+  const entry = { id: 'm1', runId: 'run-1', position: '1', role: 'user' } as const;
+  const requestedOffsets: number[] = [];
+  mocks.send.mockImplementation(async (_root, command) => {
+    if (command.type === 'session.query') return { id: command.sessionId };
+    if (command.type === 'session.history')
+      return { through: '1', messages: [{ ...entry, text: '题😀:', nextOffset: 4 }] };
+    if (command.type === 'session.history.message') {
+      requestedOffsets.push(command.offset);
+      return requestedOffsets.length === 1
+        ? { ...entry, ...(wrongMessage ? { id: 'other-message' } : {}), text: 'two ', nextOffset: 8 }
+        : { ...entry, text: 'end' };
+    }
+    return {};
+  });
+  mocks.slash.mockImplementationOnce(async () => {
+    await vi.waitFor(() => {
+      expect(
+        setEntry.mock.calls.some(([, key]) => key === 'message:m1') ||
+          appendEntry.mock.calls.some(([kind]) => kind === 'error'),
+      ).toBe(true);
+    });
+    return 'continue';
+  });
+  submissions = ['/check', null];
+
+  await startRepl({ workdir: process.cwd(), sessionId: 'saved' });
+
+  expect(prependHistory).toHaveBeenCalledWith([{ kind: 'user', text: '题😀:', key: 'message:m1' }]);
+  if (wrongMessage) {
+    expect(requestedOffsets).toEqual([4]);
+    expect(setEntry).not.toHaveBeenCalled();
+    expect(appendEntry).toHaveBeenCalledWith('error', expect.stringContaining('INVALID_REPLY'));
+  } else {
+    expect(requestedOffsets).toEqual([4, 8]);
+    expect(setEntry).toHaveBeenCalledWith({ kind: 'user', text: '题😀:two end' }, 'message:m1');
+  }
+});
+
+it.each([
+  { name: 'first', before: undefined },
+  { name: 'older', before: '7' },
+])('retries the same $name history page when a message chunk fails to load', async ({ before }) => {
+  const message = { id: 'older', runId: 'run-older', position: '4', role: 'user' } as const;
+  const requests: { through: string | undefined; before: string | undefined }[] = [];
+  let chunkAttempts = 0;
+  mocks.send.mockImplementation(async (_root, command) => {
+    if (command.type === 'session.query') return { id: command.sessionId };
+    if (command.type === 'session.history.message') {
+      if (++chunkAttempts === 1) throw new Error('temporary disconnect');
+      return { ...message, text: 'again' };
+    }
+    if (command.type === 'session.history') {
+      requests.push({ through: command.through, before: command.before });
+      if (command.before === before)
+        return { through: '10', nextBefore: '4', messages: [{ ...message, text: 'read ', nextOffset: 5 }] };
+      if (command.before === undefined)
+        return {
+          through: '10',
+          nextBefore: '7',
+          messages: [{ id: 'latest', runId: 'run-latest', position: '7', role: 'user', text: 'newest' }],
+        };
+      return { through: '10', messages: [] };
+    }
+    return {};
+  });
+  mocks.slash.mockImplementationOnce(async () => {
+    if (before !== undefined) {
+      await vi.waitFor(() => expect(prependHistory).toHaveBeenCalledTimes(1));
+      olderHistoryHandler?.();
+    }
+    await vi.waitFor(() =>
+      expect(appendEntry).toHaveBeenCalledWith('error', expect.stringContaining('历史加载失败')),
+    );
+    olderHistoryHandler?.();
+    await vi.waitFor(() => expect(setEntry).toHaveBeenCalled());
+    return 'continue';
+  });
+  submissions = ['/check', null];
+
+  await startRepl({ workdir: process.cwd(), sessionId: 'saved' });
+
+  expect(requests[0]).toEqual({ through: undefined, before: undefined });
+  expect(requests.slice(1)).toEqual(
+    Array.from({ length: before === undefined ? 1 : 2 }, () => ({ through: '10', before })),
+  );
+  expect(chunkAttempts).toBe(2);
+  expect(setEntry).toHaveBeenCalledWith({ kind: 'user', text: 'read again' }, 'message:older');
+});
+
+it('keeps the submitted prompt and a later steering message distinct across history pages', async () => {
+  const prompt = { id: 'original', runId: 'same-run', position: '3', role: 'user', text: 'First prompt' };
+  const steering = { id: 'follow-up', runId: 'same-run', position: '5', role: 'user' };
+  mocks.send.mockImplementation(async (_root, command) => {
+    if (command.type === 'session.query') return { id: command.sessionId };
+    if (command.type === 'session.history.message') return { ...steering, text: 'detail' };
+    if (command.type === 'session.history') {
+      if (command.before === '5') return { through: '5', messages: [prompt] };
+      return { through: '5', nextBefore: '5', messages: [{ ...steering, text: 'Later ', nextOffset: 6 }] };
+    }
+    return {};
+  });
+  mocks.slash.mockImplementationOnce(async () => {
+    await vi.waitFor(() => expect(setEntry).toHaveBeenCalled());
+    olderHistoryHandler?.();
+    await vi.waitFor(() => expect(prependHistory).toHaveBeenCalledTimes(2));
+    return 'continue';
+  });
+  submissions = ['/check', null];
+
+  await startRepl({ workdir: process.cwd(), sessionId: 'saved' });
+
+  expect
+    .soft(prependHistory)
+    .toHaveBeenNthCalledWith(1, [{ kind: 'user', text: 'Later ', key: 'message:follow-up' }]);
+  expect
+    .soft(prependHistory)
+    .toHaveBeenNthCalledWith(2, [{ kind: 'user', text: 'First prompt', key: 'message:original' }]);
+  expect(setEntry).toHaveBeenCalledWith({ kind: 'user', text: 'Later detail' }, 'message:follow-up');
+});
+
+it('binds the submitted prompt preview to its committed message identity', async () => {
+  submissions = ['A full prompt', null];
+  mocks.attach.mockImplementationOnce(async (_root, _options, output) => {
+    progress(output, {
+      position: '1',
+      type: 'message.user.added',
+      memberId: 'main',
+      messageId: 'original',
+      text: 'A full…',
+    });
+    progress(output, {
+      position: '2',
+      type: 'message.user.added',
+      memberId: 'main',
+      messageId: 'follow-up',
+      text: 'Another thought',
+      steering: true,
+    });
+    return { cursor: '2', status: 'completed' };
+  });
+
+  await startRepl({ workdir: process.cwd() });
+
+  expect(setEntry).toHaveBeenCalledWith({ kind: 'user', text: 'A full prompt' }, 'input:run-1');
+  expect(rekeyEntry).toHaveBeenCalledExactlyOnceWith('input:run-1', 'message:original');
+  expect(setEntry).toHaveBeenCalledWith({ kind: 'user', text: 'Another thought' }, 'message:follow-up');
+});
+
+it('formats resume commands based on workdir vs cwd', () => {
+  expect(formatResumeCommand('/workspace/app', 'sess-1', '/workspace/app')).toBe('saturn --session sess-1');
+  expect(formatResumeCommand('/workspace/other app', 'sess-1', '/workspace/app')).toBe(
+    `saturn -C "${process.platform === 'win32' ? '/workspace/other app' : '/workspace/other app'}" --session sess-1`,
+  );
+  if (process.platform === 'win32') {
+    expect(formatResumeCommand('d:\\workspace', 'sess-2', 'D:\\workspace')).toBe('saturn --session sess-2');
+    expect(formatResumeCommand('D:\\My Workspace\\app', 'sess-2', 'D:\\workspace')).toBe(
+      'saturn -C "D:\\My Workspace\\app" --session sess-2',
+    );
+  }
+});
+
+it('opens a member by its session ID and follows only its events while keeping team approvals visible', async () => {
+  submissions = ['/check', null];
+  mocks.send.mockImplementation(async (_root, command) => {
+    if (command.type === 'session.query')
+      return {
+        id: 'parent',
+        member: { id: 'writer', parentSessionId: 'parent', agentSessionId: 'writer-session' },
+        latestRun: { id: 'run-1', status: 'running' },
+      };
+    if (command.type === 'session.history')
+      return {
+        through: '1',
+        messages: [
+          { role: 'user', runId: 'run-1', id: 'assignment', position: '1', text: 'Write the README' },
+        ],
+      };
+    if (command.type === 'run.query')
+      return {
+        tools: [
+          {
+            memberId: 'reviewer',
+            call: { id: 'review-call', toolName: 'edit_file' },
+            approval: { status: 'pending', request: { approvalId: 'approval-1' } },
+          },
+        ],
+      };
+    return {};
+  });
+  mocks.attach.mockImplementationOnce(async (_root, _args, output) => {
+    progress(output, {
+      position: '2',
+      type: 'message.assistant.added',
+      memberId: 'main',
+      agentSessionId: 'main-session',
+      messageId: 'main-message',
+      text: 'main only',
+    });
+    const event = {
+      position: '3',
+      type: 'message.assistant.added',
+      memberId: 'writer',
+      agentSessionId: 'writer-session',
+      messageId: 'writer-message',
+      text: 'writer only',
+    };
+    progress(output, event);
+    progress(output, event);
+    return { cursor: '3', status: 'paused', pauseReason: 'approval' };
+  });
+  approval.mockResolvedValueOnce('d');
+  mocks.slash.mockImplementationOnce(async () => {
+    await vi.waitFor(() => expect(approval).toHaveBeenCalled());
+    return 'continue';
+  });
+  await startRepl({ workdir: process.cwd(), sessionId: 'writer-session' });
+  expect(mocks.send).toHaveBeenCalledWith(
+    expect.any(String),
+    expect.objectContaining({
+      type: 'session.history',
+      sessionId: 'parent',
+      agentSessionId: 'writer-session',
+    }),
+    { signal: expect.any(AbortSignal) },
+  );
+  expect(prependHistory).toHaveBeenCalledWith([
+    { kind: 'user', text: 'Write the README', key: 'message:assignment' },
+  ]);
+  expect(setEntry.mock.calls.filter(([, key]) => key === 'message:writer-message')).toHaveLength(1);
+  expect(setEntry.mock.calls.some(([, key]) => key === 'message:main-message')).toBe(false);
+  expect(approval).toHaveBeenCalledWith(
+    expect.objectContaining({ memberId: 'reviewer', toolCallId: 'review-call' }),
+    expect.any(AbortSignal),
+  );
+});
+
+it('renders shell exits as command activity and shows stderr for a non-zero exit', () => {
+  const event = {
+    type: 'tool.call.settled',
+    position: '10',
+    toolName: 'shell',
+    toolTarget: 'Run the checks',
+    toolStatus: 'success',
+  } as const;
+  expect(renderConversationEvent({ ...event, exitCode: 0 })).toMatchObject({
+    text: '',
+    activity: 'command',
+    detail: expect.stringContaining('Run the checks · exit 0'),
+  });
+  expect(
+    renderConversationEvent({
+      ...event,
+      exitCode: 7,
+      toolOutput:
+        'Process exit: 7\nOutput truncated (70000 bytes, 3 lines).\nstdout:\nchecking\nstderr:\ncheck failed',
+    }),
+  ).toMatchObject({
+    tone: 'warn',
+    text: '› Run the checks · exit 7\n  check failed',
+  });
+  expect(
+    renderConversationEvent({
+      ...event,
+      toolStatus: 'error',
+      exitSignal: 'SIGKILL',
+      error: { code: 'TIMEOUT', diagnosticId: 'fixture', message: 'Process timed out' },
+    }),
+  ).toMatchObject({ tone: 'error', text: '✕ shell · 工具执行超时' });
+});
+
+it('deduplicates toolCallId to a single slot and distinguishes non-zero command exit (warn) from true tool errors (error)', async () => {
+  // Unit checks on renderConversationEvent 3-tier classification
+  const nonZeroCmd = renderConversationEvent({
+    type: 'tool.call.settled',
+    position: '10',
+    toolCallId: 'tc-cmd-1',
+    toolName: 'run_process',
+    toolTarget: 'pnpm test',
+    toolStatus: 'error',
+    exitCode: 1,
+    error: {
+      code: 'TOOL_EXECUTION_FAILED',
+      diagnosticId: 'diag-hidden-123',
+      message: 'AssertionError: expected 1 to be 2\n    at stack line 2',
+    },
+  });
+  expect(nonZeroCmd?.tone).toBe('warn');
+  expect(nonZeroCmd?.text).toContain('› pnpm test · exit 1');
+  expect(nonZeroCmd?.text).toContain('AssertionError: expected 1 to be 2');
+  expect(nonZeroCmd?.text).not.toContain('diag-hidden-123');
+  expect(nonZeroCmd?.text).not.toContain('tc-cmd-1');
+
+  const trueError = renderConversationEvent({
+    type: 'tool.call.settled',
+    position: '11',
+    toolCallId: 'tc-err-1',
+    toolName: 'edit_file',
+    toolStatus: 'denied',
+    error: {
+      code: 'POLICY_DENIED',
+      diagnosticId: 'diag-secret-999',
+      message: '{"raw":"json"} permission denied',
+    },
+  });
+  expect(trueError?.tone).toBe('error');
+  expect(trueError?.text).toBe('✕ edit_file · 权限策略拒绝了这项操作');
+  expect(trueError?.text).not.toContain('diag-secret-999');
+  expect(trueError?.text).not.toContain('tc-err-1');
+  expect(trueError?.text).not.toContain('{"raw":"json"}');
+  expect(trueError?.detail).toContain('POLICY_DENIED');
+
+  // Integration check in startRepl: failed + settled for the same toolCallId overwrite one slot
+  submissions = ['task', null];
+  mocks.attach.mockImplementationOnce(async (_root, _args, output) => {
+    progress(output, {
+      position: '20',
+      type: 'tool.call.failed',
+      toolCallId: 'call-dup-1',
+      toolName: 'edit_file',
+      error: { code: 'TOOL_TIMEOUT', diagnosticId: 'diag-1', message: 'timed out' },
+    });
+    progress(output, {
+      position: '21',
+      type: 'tool.call.settled',
+      toolCallId: 'call-dup-1',
+      toolName: 'edit_file',
+      toolStatus: 'error',
+      error: { code: 'TOOL_TIMEOUT', diagnosticId: 'diag-1', message: 'timed out' },
+    });
+    progress(output, {
+      position: '22',
+      type: 'tool.call.settled',
+      toolCallId: 'call-cmd-1',
+      toolName: 'run_readonly_command',
+      toolTarget: 'rg foo',
+      toolStatus: 'error',
+      exitCode: 1,
+    });
+    return { cursor: '22', status: 'completed' };
+  });
+  await startRepl({ workdir: process.cwd() });
+  const dupCalls = setEntry.mock.calls.filter(([, key]) => key === 'tool:run-1:call-dup-1');
+  expect(dupCalls.length).toBeGreaterThanOrEqual(1);
+  // Final entry for call-dup-1 uses the settled true-error format (red tone)
+  const finalDup = dupCalls.at(-1)?.[0] as { kind: string; tone?: string; text: string };
+  expect(finalDup.kind).toBe('error');
+  expect(finalDup.tone).toBe('error');
+  expect(finalDup.text).toContain('✕ edit_file');
+  // Non-zero command uses kind='tool' and tone='warn' (NOT red error)
+  const cmdCall = setEntry.mock.calls.find(([, key]) => key === 'tool:run-1:call-cmd-1')?.[0] as {
+    kind: string;
+    tone?: string;
+    text: string;
+  };
+  expect(cmdCall.kind).toBe('tool');
+  expect(cmdCall.tone).toBe('warn');
+  expect(cmdCall.text).toContain('› rg foo · exit 1');
+});
+
+it('switches active satellite view via tui.onSelectSatellite and returns to main', async () => {
+  submissions = ['task', '/check', null];
+  const navigated: string[] = [];
+  mocks.attach.mockImplementationOnce(async () => ({ cursor: '1', status: 'completed' }));
+  mocks.slash.mockImplementation(async (line, state) => {
+    if (line === '/check') {
+      expect(selectSatelliteHandler).toBeDefined();
+      selectSatelliteHandler!('reviewer');
+      await vi.waitFor(() => expect(navigated).toContain('/team run-1 --member reviewer'));
+      await new Promise((r) => setTimeout(r, 0));
+      state.member = { id: 'reviewer', parentSessionId: 'session', agentSessionId: 'reviewer-as' };
+      selectSatelliteHandler!('main');
+      await vi.waitFor(() => expect(navigated).toContain('/session session'));
+      return 'continue';
+    }
+    navigated.push(line);
+    return 'continue';
+  });
+  await startRepl({ workdir: process.cwd() });
+  expect(navigated).toEqual(['/team run-1 --member reviewer', '/session session']);
+});
+
+it('keeps usage telemetry with its own member across navigation and partial progress pages', async () => {
+  const member = { id: 'reviewer', parentSessionId: 'session', agentSessionId: 'reviewer-session' };
+  mocks.slash.mockImplementation(async (_line, state, hooks) => {
+    state.sessionId = member.agentSessionId;
+    state.member = member;
+    hooks.onSessionChanged?.({ id: member.agentSessionId, member });
+    return 'continue';
+  });
+
+  const footers: string[] = [];
+  const captureFooter = () => {
+    const { lines } = renderOrbitalFrame(model, 120, 18);
+    footers.push(lines.find((line) => line.includes('CTX ') && line.includes('TPS ')) ?? '');
+  };
+  const main = {
+    memberId: 'main',
+    agentSessionId: 'main-session',
+    phase: 'idle',
+    stepCount: 1,
+    contextWindow: 20_000,
+    lastInputTokens: 6_000,
+    lastOutputTokens: 4_000,
+    lastCachedInputTokens: 4_500,
+    outputTokensPerSec: 37,
+  } as const;
+  const reviewer = {
+    memberId: member.id,
+    agentSessionId: member.agentSessionId,
+    phase: 'idle',
+    stepCount: 1,
+    contextWindow: 10_000,
+  } as const;
+  mocks.attach.mockImplementationOnce(async (_root, _options, output) => {
+    output({ ok: true, type: 'progress', result: { cursor: '1', liveAgents: { main, reviewer } } });
+    captureFooter();
+
+    selectSatelliteHandler!('reviewer');
+    await vi.waitFor(() => {
+      expect(model.teamMember).toBe('reviewer');
+      expect(model.statusHint).toBeUndefined();
+    });
+    captureFooter();
+
+    output({
+      ok: true,
+      type: 'progress',
+      result: {
+        cursor: '2',
+        liveAgents: { main, reviewer },
+        telemetry: {
+          reviewer: {
+            contextWindow: 50_000,
+            lastInputTokens: 1_500,
+            lastOutputTokens: 500,
+            outputTokensPerSec: 11,
+          },
+        },
+      },
+    });
+    captureFooter();
+
+    output({ ok: true, type: 'progress', result: { cursor: '3', liveAgents: { main } } });
+    captureFooter();
+    return { cursor: '3', status: 'completed' };
+  });
+  await startRepl({ workdir: process.cwd() });
+  expect(footers).toHaveLength(4);
+  expect(footers[0]).toContain('50%');
+  expect(footers[0]).toContain('TPS 37');
+  expect(footers[1]).toContain('[TPS --]');
+  expect(footers[1]).not.toContain('CACHE ▓');
+  expect(footers[2]).toContain('20%');
+  expect(footers[2]).toContain('TPS 11');
+  expect(footers[3]).toBe(footers[2]);
+});
+
+it('starts Host with requested modeRef and restarts Host via /mode while refreshing TUI telemetry', async () => {
+  const defaultMode = {
+    ref: 'default@1',
+    displayName: '通用开发模式',
+    description: 'Default mode',
+  };
+  const securityMode = {
+    ref: 'security@1',
+    displayName: '通用安全任务模式',
+    description: 'Security mode',
+  };
+  const availableModes = [defaultMode, securityMode];
+
+  mocks.ensureHost.mockResolvedValueOnce({
+    owned: true,
+    status: hostStatusFixture({
+      epoch: 1,
+      workspaceTools: true,
+      activeMode: defaultMode,
+      availableModes,
+    }),
+    stop: vi.fn(),
+  });
+  mocks.restartHost.mockResolvedValueOnce({
+    owned: true,
+    status: hostStatusFixture({
+      epoch: 2,
+      workspaceTools: true,
+      activeMode: securityMode,
+      availableModes,
+    }),
+    stop: vi.fn(),
+  });
+
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const tmpHome = await mkdtemp(path.join(os.tmpdir(), 'saturn-repl-mode-'));
+  vi.stubEnv('SATURN_HOME', tmpHome);
+  try {
+    const actualSlash = await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
+    mocks.slash.mockImplementation(async (line, state, hooks) => {
+      state.sessionId ??= 'sess-preserved';
+      return actualSlash.handleSlashCommand(line, state, hooks);
+    });
+
+    submissions = ['/mode security', null];
+    await startRepl({ workdir: process.cwd(), modeRef: 'default' });
+
+    expect(mocks.ensureHost).toHaveBeenCalledWith(process.cwd(), { mode: 'default' });
+    expect(mocks.restartHost).toHaveBeenCalledWith(process.cwd(), expect.objectContaining({ owned: true }), {
+      mode: 'security@1',
+    });
+    expect(model.activeMode).toEqual(securityMode);
+    expect(model.modeRef).toBe('security@1');
+    expect(renderOrbitalFrame(model, 120, 25).lines.join('\n')).toContain('通用安全任务模式 (security@1)');
+  } finally {
+    await rm(tmpHome, { recursive: true, force: true });
+  }
+});
+
+async function runPipedInput(commands: readonly string[], modeRef?: string): Promise<string> {
+  const input = new PassThrough();
+  const stdinMock = vi
+    .spyOn(process, 'stdin', 'get')
+    .mockReturnValue(input as unknown as typeof process.stdin);
+  const stdoutMock = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+  try {
+    input.write(commands.join('\n') + '\n');
+    await startRepl({ workdir: process.cwd(), modeRef });
+    return stdoutMock.mock.calls.map(([chunk]) => String(chunk)).join('');
+  } finally {
+    stdinMock.mockRestore();
+    stdoutMock.mockRestore();
+    input.destroy();
+  }
+}
+
+it.each(
+  (['TTY', 'piped'] as const).flatMap((kind) =>
+    (['completed', 'failed', 'cancelled'] as const).map((status) => ({ kind, status })),
+  ),
+)('reports time through a $status run in $kind', async ({ kind, status }) => {
+  mocks.attach.mockImplementationOnce(async (_root, _args, output) => {
+    for (const event of [
+      { type: 'run.started', position: '1', occurredAt: '2026-11-25T00:00:00Z' },
+      { type: 'run.paused', position: '2', occurredAt: '2026-11-25T00:00:04Z' },
+      { type: `run.${status}`, position: '3', occurredAt: '2026-11-25T00:00:08Z' },
+      { type: 'agent_session.archived', position: '4', occurredAt: '2026-11-25T00:00:12Z' },
+    ])
+      progress(output, event);
+    return { cursor: '4', status };
+  });
+  mocks.slash.mockResolvedValueOnce('exit');
+
+  if (kind === 'piped') {
+    const rendered = await runPipedInput(['task', '/exit']);
+    expect(rendered.match(/任务用时 [^\n]+/g)).toEqual(['任务用时 8s']);
+  } else {
+    submissions = ['task', '/exit'];
+    await startRepl({ workdir: process.cwd() });
+    expect(setEntry.mock.calls.filter(([, key]) => key === 'duration:run-1')).toEqual([
+      [{ kind: 'system', text: '任务用时 8s' }, 'duration:run-1'],
+    ]);
+  }
+});
+
+it.each(['TTY', 'piped'] as const)('resumes from the paused cursor after approval in %s', async (kind) => {
+  const message = { type: 'message.assistant.added', memberId: 'main' } as const;
+  const pending = {
+    approvalId: 'approval-1',
+    toolCallId: 'call-1',
+    turnId: 'turn-1',
+    toolName: 'edit_file',
+    resources: ['notes.txt'],
+    expiresAt: '2026-11-25T00:00:00.000Z',
+    reason: 'Allow edit',
+  };
+  const lastMessage = '9007199254740995';
+  const pausedAt = '9007199254740996';
+  const completedAt = '9007199254740997';
+  mocks.attach
+    .mockImplementationOnce(async (_root, _args, output) => {
+      progress(output, { ...message, position: lastMessage, messageId: 'first', text: 'Before approval' });
+      output({
+        ok: true,
+        type: 'progress',
+        result: { cursor: pausedAt, status: 'paused', pendingApprovals: [pending], events: [] },
+      });
+      return { cursor: pausedAt, status: 'paused', pauseReason: 'approval' };
+    })
+    .mockImplementationOnce(async (_root, _args, output) => {
+      progress(output, { ...message, position: lastMessage, messageId: 'replay', text: 'Replayed message' });
+      progress(output, { ...message, position: completedAt, messageId: 'last', text: 'After approval' });
+      return { cursor: completedAt, status: 'completed' };
+    });
+  const latestCursor = vi.fn();
+  mocks.slash.mockImplementationOnce(async (_line, state) => {
+    latestCursor(state.runCursors.get('run-1'));
+    return 'exit';
+  });
+
+  let rendered: string;
+  if (kind === 'piped') {
+    rendered = await runPipedInput(['task', 'y', '/exit']);
+  } else {
+    approval.mockResolvedValueOnce('y');
+    submissions = ['task', '/exit'];
+    await startRepl({ workdir: process.cwd() });
+    rendered = setEntry.mock.calls.map(([entry]) => entry.text).join('\n');
+  }
+
+  const requests = mocks.attach.mock.calls.map(([, args]) => args);
+  expect(requests.map(({ values }) => values.after)).toEqual(['0', pausedAt]);
+  expect(requests.map(({ interactiveProgress }) => interactiveProgress)).toEqual(
+    kind === 'TTY' ? [true, true] : [undefined, undefined],
+  );
+  expect(latestCursor).toHaveBeenCalledExactlyOnceWith(completedAt);
+  expect(
+    mocks.send.mock.calls.filter(([, command]) => command.type === 'tool.approval.resolve'),
+  ).toHaveLength(1);
+  expect(rendered).toContain('Before approval');
+  expect(rendered).toContain('After approval');
+  expect(rendered).not.toContain('Replayed message');
+});
+
+it.each(['TTY', 'piped'] as const)(
+  'reuses the last accepted launch options after a failed switch in %s',
+  async (kind) => {
+    const startupHost = { owned: false, status: hostStatusFixture({ epoch: 1, workspaceTools: true }) };
+    const replacement = { owned: false, status: hostStatusFixture({ epoch: 2, workspaceTools: true }) };
+    mocks.ensureHost.mockResolvedValueOnce(startupHost).mockResolvedValueOnce(replacement);
+    mocks.restartHost.mockRejectedValueOnce(new Error('Replacement did not start'));
+    mocks.attach.mockResolvedValueOnce({ cursor: '1', status: 'completed' });
+    mocks.slash
+      .mockImplementationOnce(async (_line, _state, hooks) => {
+        await hooks.switchMode('alternate@1');
+        return 'continue';
+      })
+      .mockResolvedValueOnce('exit');
+
+    const commands = ['/mode alternate', 'next task', '/exit'];
+    if (kind === 'piped') {
+      mocks.send.mockRejectedValueOnce(new CliError('HOST_UNAVAILABLE'));
+      await runPipedInput(commands, 'default');
+    } else {
+      submissions = commands;
+      await startRepl({ workdir: process.cwd(), modeRef: 'default' });
+    }
+
+    expect(mocks.restartHost).toHaveBeenCalledExactlyOnceWith(process.cwd(), startupHost, {
+      mode: 'alternate@1',
+    });
+    expect(mocks.ensureHost).toHaveBeenNthCalledWith(2, process.cwd(), { mode: 'default' });
+    expect(mocks.attach).toHaveBeenCalledTimes(1);
+  },
+);
+
+it('uses the replacement Host mode after reloading configuration in the piped REPL', async () => {
+  const previousMode = { ref: 'default@1', displayName: 'Default', description: '' };
+  const activeMode = { ref: 'alternate@1', displayName: 'Alternate', description: '' };
+  const startupHost = {
+    owned: false,
+    status: hostStatusFixture({ epoch: 1, workspaceTools: true, activeMode: previousMode }),
+  };
+  const replacement = {
+    owned: false,
+    status: hostStatusFixture({ epoch: 2, workspaceTools: true, activeMode }),
+  };
+  const modeAfterReload = vi.fn();
+  mocks.ensureHost.mockResolvedValueOnce(startupHost);
+  mocks.restartHost.mockResolvedValueOnce(replacement);
+  mocks.slash.mockImplementationOnce(async (_line, state, hooks) => {
+    await hooks.restartHost();
+    modeAfterReload(state.activeMode, state.modeRef);
+    return 'exit';
+  });
+
+  await runPipedInput(['/mcp trust']);
+
+  expect(mocks.restartHost).toHaveBeenCalledExactlyOnceWith(process.cwd(), startupHost, {});
+  expect(modeAfterReload).toHaveBeenCalledExactlyOnceWith(activeMode, activeMode.ref);
+});
+
+it('launches a new Host for the first submission after shutting down the startup Host', async () => {
+  const startupHost = {
+    owned: true,
+    status: hostStatusFixture({ epoch: 1, workspaceTools: true }),
+    stop: vi.fn(),
+  };
+  const replacement = {
+    owned: true,
+    status: hostStatusFixture({ epoch: 2, workspaceTools: true }),
+    stop: vi.fn(),
+  };
+  mocks.ensureHost.mockResolvedValueOnce(startupHost).mockResolvedValueOnce(replacement);
+  mocks.attach.mockResolvedValueOnce({ cursor: '1', status: 'completed' });
+  const { handleSlashCommand } =
+    await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
+  mocks.slash.mockImplementationOnce(handleSlashCommand);
+  submissions = ['/shutdown', 'next task', null];
+
+  await startRepl({ workdir: process.cwd() });
+
+  expect(mocks.stopHost).toHaveBeenCalledExactlyOnceWith(process.cwd(), startupHost);
+  expect(mocks.ensureHost).toHaveBeenCalledTimes(2);
+  expect(mocks.attach).toHaveBeenCalledTimes(1);
+  expect(replacement.stop).toHaveBeenCalledTimes(1);
+});
+
+it('retries a failed startup for a command already waiting for Host', async () => {
+  let failStartup!: () => void;
+  const startup = new Promise<ManagedHost>((_resolve, reject) => {
+    failStartup = () => reject(new Error('Startup failed'));
+  });
+  const replacement = { owned: false, status: hostStatusFixture({ epoch: 2, workspaceTools: true }) };
+  const commandHost = vi.fn();
+  mocks.ensureHost.mockReturnValueOnce(startup).mockResolvedValueOnce(replacement);
+  mocks.slash.mockImplementationOnce(async (_line, _state, hooks) => {
+    const connected = hooks.ensureConnected();
+    failStartup();
+    commandHost(await connected);
+    return 'exit';
+  });
+  submissions = ['/config check', null];
+
+  await startRepl({ workdir: process.cwd() });
+
+  expect(mocks.ensureHost).toHaveBeenCalledTimes(2);
+  expect(commandHost).toHaveBeenCalledExactlyOnceWith(replacement);
+  expect(appendEntry).toHaveBeenCalledWith('error', 'Error: Startup failed');
+  expect(model.hostPhase).toBe('attached');
+});
+
+it('inherits runDefaults from host.status at startup unless overridden in-session', async () => {
+  mocks.ensureHost.mockResolvedValueOnce({
+    owned: true,
+    status: hostStatusFixture({
+      epoch: 1,
+      workspaceTools: true,
+      defaultProfile: 'p1',
+      profiles: [{ name: 'p1', modelId: 'gpt-5', ready: true, reasoningModel: true }],
+      runDefaults: {
+        permissionMode: 'strict',
+        reasoningEffort: 'medium',
+        workerReasoningEffort: 'low',
+        modeRef: 'default@1',
+      },
+    }),
+    stop: vi.fn(),
+  });
+  mocks.attach.mockResolvedValueOnce({ cursor: '1', status: 'completed' });
+  submissions = ['hello defaults', null];
+  await startRepl({ workdir: process.cwd() });
+
+  const submitCall = mocks.send.mock.calls.find(
+    ([, command]) => (command as { type?: string }).type === 'run.submit',
+  );
+  expect(submitCall?.[1]).toMatchObject({
+    type: 'run.submit',
+    input: {
+      permissionMode: 'strict',
+      config: {
+        streamText: true,
+        responses: { storage: 'local_stateless', reasoning: { effort: 'medium' } },
+        workerReasoningEffort: 'low',
+      },
+    },
+  });
+});
+
+it('uses the selected model default immediately after escaping the effort picker', async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'saturn-repl-model-'));
+  vi.stubEnv('SATURN_HOME', home);
+  try {
+    const actualSlash = await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
+    mocks.slash.mockImplementationOnce(actualSlash.handleSlashCommand);
+    mocks.ensureHost.mockResolvedValue({
+      owned: false,
+      status: hostStatusFixture({
+        defaultProfile: 'p1',
+        runDefaults: { reasoningEffort: 'medium' },
+        profiles: [
+          { name: 'p1', reasoningEffort: 'medium', ready: true },
+          {
+            name: 'p2',
+            reasoningModel: true,
+            ready: true,
+            reasoningEfforts: ['low', 'medium'],
+            reasoningEffort: 'medium',
+            defaultReasoningEffort: 'low',
+          },
+        ],
+      }),
+    });
+    promptChoice.mockResolvedValueOnce('p2').mockResolvedValueOnce(null);
+    mocks.attach.mockResolvedValueOnce({ cursor: '1', status: 'completed' });
+    submissions = ['/model', 'use the model default', null];
+    await startRepl({ workdir: process.cwd() });
+    expect(promptChoice).toHaveBeenCalledTimes(2);
+    expect(mocks.send.mock.calls.find(([, command]) => command.type === 'run.submit')?.[1]).toMatchObject({
+      input: { profile: 'p2', config: { responses: { reasoning: { effort: 'low' } } } },
+    });
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it('runs the status commands and restarts after MCP auth without leaving the TUI', async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'saturn-repl-mcp-'));
+  vi.stubEnv('SATURN_HOME', home);
+  try {
+    const configPath = path.join(home, 'config.toml');
+    await writeFile(
+      configPath,
+      'version = 1\n[mcp_servers.fixture]\ntransport = "http"\nurl = "https://example.invalid/mcp"\n',
+    );
+    const actualSlash = await vi.importActual<typeof import('./slash-commands.js')>('./slash-commands.js');
+    const commands = ['/mcp', '/config', '/skill', '/sandbox', '/mcp auth fixture'];
+    for (const command of commands) {
+      mocks.slash.mockImplementationOnce(async (input, state, hooks) => {
+        expect(input).toBe(command);
+        expect(leaveTui).not.toHaveBeenCalled();
+        return actualSlash.handleSlashCommand(input, state, hooks);
+      });
+    }
+    const status = hostStatusFixture({
+      discoveredSkills: [],
+      sandbox: {
+        backend: 'host',
+        scope: 'none',
+        state: 'disabled',
+        activeContainers: 0,
+        fallbackActive: false,
+      },
+      mcpServers: [{ id: 'fixture', scope: 'user', discovery: 'auth_required', toolCount: 0 }],
+    });
+    mocks.ensureHost.mockResolvedValueOnce({ owned: false, status });
+    mocks.send.mockResolvedValue(status);
+    const token = 'fixture-secret-from-overlay';
+    promptSecret.mockImplementationOnce(async () => {
+      expect(leaveTui).not.toHaveBeenCalled();
+      return token;
+    });
+    mocks.restartHost.mockImplementationOnce(async () => {
+      expect(leaveTui).not.toHaveBeenCalled();
+      expect(await readFile(configPath, 'utf8')).toContain(`Bearer ${token}`);
+      return {
+        owned: false,
+        status: hostStatusFixture({
+          epoch: 2,
+          mcpServers: [{ id: 'fixture', scope: 'user', discovery: 'ready', toolCount: 2 }],
+        }),
+      };
+    });
+    submissions = [...commands, null];
+    await startRepl({ workdir: home });
+    expect(promptSecret).toHaveBeenCalledExactlyOnceWith('fixture [user] Bearer Token: ');
+    expect(enterTui).toHaveBeenCalledOnce();
+    expect(leaveTui).toHaveBeenCalledOnce();
+    for (const output of [
+      'MCP servers:',
+      '当前设置',
+      'Discovered skills:',
+      'Sandbox: host',
+      'fixture (http) · ready · 2 tools',
+    ]) {
+      expect(appendEntry).toHaveBeenCalledWith('system', expect.stringContaining(output));
+    }
+    expect(JSON.stringify(appendEntry.mock.calls)).not.toContain(token);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it('refreshes sandbox.activeContainers via host.status during active runs and returns to 0 on teardown', async () => {
+  const dockerSandbox = (activeContainers: number) => ({
+    backend: 'docker' as const,
+    scope: 'per_run_and_worker' as const,
+    state: 'ready' as const,
+    activeContainers,
+    fallbackActive: false,
+  });
+  let hostContainers = 0;
+  mocks.ensureHost.mockResolvedValueOnce({
+    owned: true,
+    status: hostStatusFixture({
+      epoch: 1,
+      workspaceTools: true,
+      sandbox: dockerSandbox(0),
+    }),
+    stop: vi.fn(),
+  });
+  mocks.send.mockImplementation(async (_root, command) => {
+    if (command.type === 'run.submit') return { runId: 'run-sb' };
+    if (command.type === 'session.query') return { id: command.sessionId, runCount: 1, turnCount: 1 };
+    if (command.type === 'session.history') return { through: '0', messages: [] };
+    if (command.type === 'host.status')
+      return hostStatusFixture({ epoch: 1, workspaceTools: true, sandbox: dockerSandbox(hostContainers) });
+    return { workspaceTools: true };
+  });
+  mocks.attach.mockImplementationOnce(async (_root, _args, output) => {
+    hostContainers = 1;
+    progress(output, { position: '1', type: 'run.started' });
+    await vi.waitFor(() => expect(model.sandbox?.activeContainers).toBe(1));
+    expect(renderOrbitalFrame(model, 120, 22).lines.join('\n')).toContain('docker · 1 container');
+
+    hostContainers = 2;
+    progress(output, { position: '2', type: 'turn.started', memberId: 'worker-1' });
+    await vi.waitFor(() => expect(model.sandbox?.activeContainers).toBe(2));
+    expect(renderOrbitalFrame(model, 120, 22).lines.join('\n')).toContain('docker · 2 containers');
+
+    hostContainers = 0;
+    return { cursor: '2', status: 'completed' };
+  });
+
+  submissions = ['sandbox task', null];
+  await startRepl({ workdir: process.cwd() });
+  expect(model.sandbox?.activeContainers).toBe(0);
+  expect(renderOrbitalFrame(model, 120, 22).lines.join('\n')).toContain('docker · 0 containers');
+});
+
+it('replays ledger, skill, and web blocks uniformly in subagent history without switching noise', async () => {
+  mocks.send.mockImplementation(async (_root, command) => {
+    if (command.type === 'session.query') {
+      return {
+        id: 'parent',
+        member: { id: 'worker-1', parentSessionId: 'parent', agentSessionId: 'worker-sess' },
+        latestRun: { id: 'run-1', status: 'completed' },
+      };
+    }
+    if (command.type === 'session.history') {
+      return {
+        through: '5',
+        messages: [
+          {
+            id: 't1',
+            runId: 'run-1',
+            position: '1',
+            role: 'tool',
+            toolCallId: 'c1',
+            toolName: 'security_record_fact',
+            toolStatus: 'success',
+            toolData: { id: 'F-9', category: 'auth' },
+            toolOutput: '{"id":"F-9"}',
+            text: 'security_record_fact · success',
+          },
+          {
+            id: 't2',
+            runId: 'run-1',
+            position: '2',
+            role: 'tool',
+            toolCallId: 'c2',
+            toolName: 'skill',
+            toolStatus: 'success',
+            toolArguments: JSON.stringify({ action: 'load', skill: 'ssrf-check' }),
+            toolOutput: '# SSRF',
+            text: 'skill · success',
+          },
+          {
+            id: 't3',
+            runId: 'run-1',
+            position: '3',
+            role: 'tool',
+            toolCallId: 'c3',
+            toolName: 'web_search',
+            toolStatus: 'success',
+            toolArguments: JSON.stringify({ query: 'oauth pkce' }),
+            toolData: { count: 4 },
+            toolOutput: '[{"url":"https://a.test"}]',
+            text: 'web_search · success',
+          },
+          {
+            id: 't4',
+            runId: 'run-1',
+            position: '4',
+            role: 'tool',
+            toolCallId: 'c4',
+            toolName: 'web_fetch',
+            toolStatus: 'error',
+            toolArguments: JSON.stringify({ url: 'https://api.example.test/v1' }),
+            error: { code: 'WEB_FETCH_FAILED', message: 'HTTP 403' },
+            text: 'web_fetch · WEB_FETCH_FAILED',
+          },
+        ],
+      };
+    }
+    return { workspaceTools: true };
+  });
+
+  submissions = ['/check', null];
+  mocks.slash.mockImplementationOnce(async () => {
+    await vi.waitFor(() => expect(prependHistory).toHaveBeenCalledTimes(1));
+    return 'continue';
+  });
+  await startRepl({ workdir: process.cwd(), sessionId: 'worker-sess' });
+
+  expect(prependHistory).toHaveBeenCalledWith([
+    expect.objectContaining({ kind: 'ledger', text: '◆ LEDGER · 事实已写入 (F-9 · auth)' }),
+    expect.objectContaining({ kind: 'skill', text: '◈ SKILL · 已加载 ssrf-check' }),
+    expect.objectContaining({ kind: 'web', text: '⊕ SEARCH · oauth pkce (4 条结果)' }),
+    expect.objectContaining({ kind: 'web', tone: 'error', text: '✕ FETCH · api.example.test · HTTP 403' }),
+  ]);
+  expect(appendEntry).not.toHaveBeenCalledWith('system', expect.stringContaining('Switched to session'));
+});
+
+it('cancels the active run via single Esc soft interrupt and drains queued messages in order', async () => {
+  const submittedTexts: string[] = [];
+  let releaseFirstRun: (() => void) | undefined;
+  mocks.send.mockImplementation(async (_root, command) => {
+    if (command.type === 'run.submit') {
+      const idx = submittedTexts.length + 1;
+      const text = (command.input as { content: { text: string }[] }).content[0]!.text;
+      submittedTexts.push(text);
+      return { runId: `run-${idx}` };
+    }
+    if (command.type === 'session.query') return { id: command.sessionId, runCount: 1, turnCount: 1 };
+    if (command.type === 'session.history') return { through: '0', messages: [] };
+    return { workspaceTools: true };
+  });
+  mocks.attach
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseFirstRun = () => resolve({ cursor: '1', status: 'cancelled' });
+        }),
+    )
+    .mockResolvedValueOnce({ cursor: '2', status: 'completed' });
+
+  submissions = ['first', 'queued-second', null];
+  const replDone = startRepl({ workdir: process.cwd() });
+
+  await vi.waitFor(() => expect(submittedTexts).toEqual(['first']));
+  expect(interruptHandler).toBeDefined();
+  interruptHandler!();
+  await vi.waitFor(() =>
+    expect(mocks.send).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ type: 'run.cancel', runId: 'run-1' }),
+    ),
+  );
+  releaseFirstRun!();
+  await replDone;
+  expect(submittedTexts).toEqual(['first', 'queued-second']);
+});
+
+it('passes promptResumeSession and paused-run state to /resume in TTY mode', async () => {
+  mocks.slash.mockImplementationOnce(async (_line, state, hooks) => {
+    expect(hooks.isPausedOrCheckpointedRun?.()).toBe(false);
+    const chosen = await hooks.pickSession?.([
+      {
+        id: 'sess-recent',
+        workspaceId: 'ws',
+        title: 'Recent',
+        status: 'open',
+        createdAt: '2026-11-26T10:00:00.000Z',
+        updatedAt: '2026-11-26T10:00:00.000Z',
+        runCount: 1,
+      },
+    ]);
+    expect(chosen).toBe('sess-recent');
+    state.sessionId = chosen ?? undefined;
+    return 'continue';
+  });
+  submissions = ['/resume', null];
+  await startRepl({ workdir: process.cwd() });
+});
+
+it('auto-follows an active running Run when restoring a main session via --session', async () => {
+  mocks.send.mockImplementation(async (_root, command) => {
+    if (command.type === 'session.query') {
+      return {
+        id: 'main-live',
+        runCount: 2,
+        turnCount: 3,
+        latestRun: { id: 'run-live-1', status: 'running' },
+      };
+    }
+    if (command.type === 'session.history') {
+      return { through: '10', messages: [] };
+    }
+    return { workspaceTools: true };
+  });
+  mocks.attach.mockResolvedValueOnce({ cursor: '12', status: 'completed' });
+  mocks.slash.mockImplementationOnce(async (_line, _state, hooks) => {
+    await hooks.ensureConnected();
+    await vi.waitFor(() => {
+      expect(mocks.attach).toHaveBeenCalledWith(
+        process.cwd(),
+        expect.objectContaining({ runId: 'run-live-1' }),
+        expect.any(Function),
+        expect.any(AbortSignal),
+      );
+    });
+    return 'continue';
+  });
+
+  submissions = ['/usage', null];
+  await startRepl({ workdir: process.cwd(), sessionId: 'main-live' });
+  expect(mocks.attach).toHaveBeenCalledTimes(1);
+});
+
+it('discards a status response from the previous Host after reloading the connection', async () => {
+  const sandbox = {
+    backend: 'docker' as const,
+    scope: 'per_run_and_worker' as const,
+    state: 'ready' as const,
+    activeContainers: 0,
+    fallbackActive: false,
+  };
+  const previousMode = { ref: 'default@1', displayName: 'Previous', description: '' };
+  const nextMode = { ref: 'alternate@1', displayName: 'Replacement', description: '' };
+  const previousStatus = hostStatusFixture({
+    epoch: 1,
+    workspaceTools: true,
+    activeMode: previousMode,
+    sandbox,
+  });
+  const nextStatus = hostStatusFixture({ epoch: 2, workspaceTools: true, activeMode: nextMode, sandbox });
+  const startupHost = { owned: false, status: previousStatus };
+  mocks.ensureHost.mockResolvedValueOnce(startupHost);
+  mocks.restartHost.mockResolvedValueOnce({ owned: false, status: nextStatus });
+  mocks.attach.mockResolvedValueOnce({ cursor: '1', status: 'completed' });
+
+  let finalStatusStarted!: () => void;
+  const statusStarted = new Promise<void>((resolve) => (finalStatusStarted = resolve));
+  let releaseStatus!: () => void;
+  const oldResponse = new Promise<void>((resolve) => (releaseStatus = resolve));
+  let statusRequests = 0;
+  mocks.send.mockImplementation(async (_root, command) => {
+    if (command.type === 'session.query')
+      return { id: command.sessionId, latestRun: { id: 'restored-run', status: 'running' } };
+    if (command.type === 'session.history') return { through: '1', messages: [] };
+    if (command.type === 'host.status') {
+      if (++statusRequests === 1) return previousStatus;
+      finalStatusStarted();
+      await oldResponse;
+      return { ...previousStatus, sandbox: { ...sandbox, activeContainers: 7 } };
+    }
+    return {};
+  });
+  mocks.slash.mockImplementationOnce(async (_line, _state, hooks) => {
+    await statusStarted;
+    await hooks.restartHost();
+    releaseStatus();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    return 'exit';
+  });
+
+  submissions = ['/mcp trust', null];
+  try {
+    await startRepl({ workdir: process.cwd(), sessionId: 'restored-session' });
+    expect(mocks.restartHost).toHaveBeenCalledExactlyOnceWith(process.cwd(), startupHost, {});
+    expect.soft(model.activeMode).toEqual(nextMode);
+    expect(model.sandbox?.activeContainers).toBe(0);
+  } finally {
+    releaseStatus();
+  }
+});
+
+it('defers a connection status update to the newest pending probe', async () => {
+  const initial: HostStatusSnapshot = hostStatusFixture({ epoch: 1, workspaceTools: true });
+  const state = { workdir: process.cwd(), host: { owned: false, status: initial } };
+  const connection = createReplHostConnection(state, {});
+  let settleEarlier!: (status: typeof initial) => void;
+  const earlierResponse = new Promise<typeof initial>((resolve) => (settleEarlier = resolve));
+  let settleLatest!: (status: typeof initial) => void;
+  const latestResponse = new Promise<typeof initial>((resolve) => (settleLatest = resolve));
+  mocks.send.mockReturnValueOnce(earlierResponse).mockReturnValueOnce(latestResponse);
+
+  const earlier = connection.refreshStatus();
+  const latest = connection.refreshSnapshot();
+  settleEarlier({ ...initial, workspaceTools: false });
+  await expect(earlier).resolves.toBeUndefined();
+  expect(state.host.status).toEqual(initial);
+
+  const updated = hostStatusFixture({ ...initial, epoch: 2 });
+  settleLatest(updated);
+  await expect(latest).resolves.toEqual(updated);
+  expect(state.host.status).toEqual(updated);
+});
+
+it('finishes loading the selected session when satellite navigation fails', async () => {
+  let historyStarted!: (signal: AbortSignal) => void;
+  const inFlight = new Promise<AbortSignal>((resolve) => (historyStarted = resolve));
+  let releaseHistory!: () => void;
+  const historyGate = new Promise<void>((resolve) => (releaseHistory = resolve));
+  mocks.send.mockImplementation(async (_root, command, options) => {
+    if (command.type === 'session.query') {
+      return { id: command.sessionId, latestRun: { id: 'run-current', status: 'completed' } };
+    }
+    if (command.type === 'session.history') {
+      historyStarted(options.signal);
+      await historyGate;
+      return {
+        through: '2',
+        messages: [{ id: 'prior-message', runId: 'run-current', position: '2', role: 'user', text: 'Saved' }],
+      };
+    }
+    return {};
+  });
+
+  let abortedByNavigation: boolean | undefined;
+  mocks.slash
+    .mockImplementationOnce(async (_line, _state, hooks) => {
+      await hooks.ensureConnected();
+      const signal = await inFlight;
+      selectSatelliteHandler!('missing');
+      await vi.waitFor(() =>
+        expect(appendEntry).toHaveBeenCalledWith('error', expect.stringContaining('Missing member')),
+      );
+      abortedByNavigation = signal.aborted;
+      releaseHistory();
+      await new Promise((resolve) => setImmediate(resolve));
+      return 'continue';
+    })
+    .mockRejectedValueOnce(new Error('Missing member'));
+  submissions = ['/check', null];
+  try {
+    await startRepl({ workdir: process.cwd(), sessionId: 'selected' });
+    expect(abortedByNavigation).toBe(false);
+    expect(prependHistory).toHaveBeenCalledWith([
+      { kind: 'user', key: 'message:prior-message', text: 'Saved' },
+    ]);
+  } finally {
+    releaseHistory();
+  }
+});
+
+it('supersedes an in-flight satellite switch and uses liveAgents agentSessionId directly while tools run', async () => {
+  const navigated: { line: string; signal: AbortSignal | undefined }[] = [];
+  let releaseFirstNav!: () => void;
+
+  let navCall = 0;
+  mocks.slash.mockImplementation(async (line, _state, hooks) => {
+    navCall += 1;
+    const signal = hooks.getNavigationSignal?.();
+    navigated.push({ line, signal });
+    if (navCall === 1) {
+      await new Promise<void>((r) => {
+        releaseFirstNav = r;
+      });
+    }
+    return 'continue';
+  });
+
+  mocks.attach.mockImplementationOnce(async (_root, _opts, output) => {
+    output({
+      ok: true,
+      type: 'progress',
+      result: {
+        runId: 'run-nav-1',
+        status: 'running',
+        cursor: '5',
+        through: '5',
+        hasMore: false,
+        events: [],
+        pendingApprovals: [],
+        liveAgents: {
+          w1: {
+            memberId: 'w1',
+            agentSessionId: 'as-w1',
+            phase: 'tool',
+            currentTool: 'run_process',
+            stepCount: 3,
+          },
+          w2: {
+            memberId: 'w2',
+            agentSessionId: 'as-w2',
+            phase: 'thinking',
+            stepCount: 2,
+          },
+        },
+      },
+    } as never);
+
+    expect(selectSatelliteHandler).toBeDefined();
+    selectSatelliteHandler!('w1');
+    await vi.waitFor(() => expect(navigated).toHaveLength(1));
+    const firstSignal = navigated[0]!.signal;
+    expect(firstSignal?.aborted).toBe(false);
+
+    // Clicking w2 while w1 navigation is still pending must supersede w1 instead of dropping the click.
+    selectSatelliteHandler!('w2');
+    await vi.waitFor(() => expect(navigated).toHaveLength(2));
+    expect(firstSignal?.aborted).toBe(true);
+    expect(navigated[1]!.signal?.aborted).toBe(false);
+    releaseFirstNav();
+    return { cursor: '5', status: 'completed' };
+  });
+
+  submissions = ['task', null];
+  await startRepl({ workdir: process.cwd() });
+  expect(navigated.map((entry) => entry.line)).toEqual(['/session as-w1', '/session as-w2']);
+  expect(mocks.send).not.toHaveBeenCalledWith(
+    expect.anything(),
+    expect.objectContaining({ type: 'team.query' }),
+  );
+});
+
+it('drops live worker thinking entries when switching to main or another worker and filters unattributed session events', async () => {
+  const workerA = {
+    id: 'worker-a',
+    parentSessionId: 'session',
+    agentSessionId: 'as-worker-a' as LiveAgentTelemetry['agentSessionId'],
+  };
+  const workerB = {
+    id: 'worker-b',
+    parentSessionId: 'session',
+    agentSessionId: 'as-worker-b' as LiveAgentTelemetry['agentSessionId'],
+  };
+
+  expect(
+    showTeamEvent({ position: '1', type: 'model.responded', requestId: 'r-anon', text: 'Leaked' }, workerA),
+  ).toBe(false);
+  expect(
+    showTeamEvent({ position: '2', type: 'message.assistant.added', text: 'Unattributed reply' }, workerA),
+  ).toBe(false);
+  expect(
+    showTeamEvent(
+      { position: '3', type: 'tool.call.requested', toolName: 'shell', toolCallId: 'tc-1' },
+      workerA,
+    ),
+  ).toBe(false);
+  expect(
+    showTeamEvent(
+      { position: '4', type: 'model.responded', agentSessionId: 'as-other', text: 'Wrong session' },
+      workerA,
+    ),
+  ).toBe(false);
+  expect(
+    showTeamEvent(
+      {
+        position: '5',
+        type: 'model.responded',
+        agentSessionId: workerA.agentSessionId,
+        text: 'Own thinking',
+      },
+      workerA,
+    ),
+  ).toBe(true);
+  expect(
+    showTeamEvent(
+      {
+        position: '6',
+        type: 'tool.call.requested',
+        memberId: workerA.id,
+        toolName: 'shell',
+        toolCallId: 'tc-2',
+      },
+      workerA,
+    ),
+  ).toBe(true);
+  expect(showTeamEvent({ position: '7', type: 'tool.approval.requested', toolName: 'shell' }, workerA)).toBe(
+    true,
+  );
+  expect(showTeamEvent({ position: '8', type: 'run.failed' }, workerA)).toBe(true);
+
+  let currentView: 'main' | 'worker-a' | 'worker-b' = 'main';
+  mocks.slash.mockImplementation(async (line, state, hooks) => {
+    if (line === '/session as-worker-a') {
+      state.sessionId = workerA.agentSessionId;
+      state.member = workerA;
+      hooks.onSessionChanged?.({
+        id: workerA.agentSessionId,
+        member: workerA,
+        latestRun: { id: 'run-1', status: 'running' },
+      });
+      currentView = 'worker-a';
+    } else if (line === '/session as-worker-b') {
+      state.sessionId = workerB.agentSessionId;
+      state.member = workerB;
+      hooks.onSessionChanged?.({
+        id: workerB.agentSessionId,
+        member: workerB,
+        latestRun: { id: 'run-1', status: 'running' },
+      });
+      currentView = 'worker-b';
+    } else if (line === '/session session') {
+      state.sessionId = 'session';
+      state.member = undefined;
+      hooks.onSessionChanged?.({
+        id: 'session',
+        latestRun: { id: 'run-1', status: 'running' },
+      });
+      currentView = 'main';
+    }
+    return 'continue';
+  });
+
+  let afterSwitchToMain = 0;
+  mocks.attach.mockImplementationOnce(async (_root, _options, output) => {
+    const emitAgents = (agents: Record<string, LiveAgentTelemetry>, events: RenderProgressEvent[] = []) =>
+      output({
+        ok: true,
+        type: 'progress',
+        result: {
+          runId: 'run-1',
+          status: 'running',
+          cursor: '1',
+          through: '1',
+          hasMore: false,
+          events,
+          pendingApprovals: [],
+          liveAgents: agents,
+        },
+      } as never);
+
+    emitAgents({
+      main: {
+        memberId: 'main',
+        agentSessionId: 'as-main' as LiveAgentTelemetry['agentSessionId'],
+        phase: 'idle',
+        stepCount: 1,
+      },
+      'worker-a': {
+        memberId: 'worker-a',
+        agentSessionId: workerA.agentSessionId,
+        phase: 'thinking',
+        stepCount: 1,
+        requestId: 'req-worker-a' as NonNullable<LiveAgentTelemetry['requestId']>,
+        reasoningSummary: 'Worker A secret thinking',
+      },
+      'worker-b': {
+        memberId: 'worker-b',
+        agentSessionId: workerB.agentSessionId,
+        phase: 'idle',
+        stepCount: 1,
+      },
+    });
+
+    selectSatelliteHandler!('worker-a');
+    await vi.waitFor(() => expect(currentView).toBe('worker-a'));
+
+    emitAgents({
+      main: {
+        memberId: 'main',
+        agentSessionId: 'as-main' as LiveAgentTelemetry['agentSessionId'],
+        phase: 'idle',
+        stepCount: 1,
+      },
+      'worker-a': {
+        memberId: 'worker-a',
+        agentSessionId: workerA.agentSessionId,
+        phase: 'thinking',
+        stepCount: 1,
+        requestId: 'req-worker-a' as NonNullable<LiveAgentTelemetry['requestId']>,
+        reasoningSummary: 'Worker A secret thinking',
+      },
+      'worker-b': {
+        memberId: 'worker-b',
+        agentSessionId: workerB.agentSessionId,
+        phase: 'idle',
+        stepCount: 1,
+      },
+    });
+    expect(setEntry).toHaveBeenCalledWith(
+      { kind: 'thinking', text: 'Worker A secret thinking', streaming: true },
+      'thinking:req-worker-a',
+      'assistant:req-worker-a',
+    );
+
+    // Switch worker-a -> worker-b while worker-a is still streaming thinking
+    selectSatelliteHandler!('worker-b');
+    await vi.waitFor(() => expect(currentView).toBe('worker-b'));
+
+    const afterSwitchToB = setEntry.mock.calls.length;
+    emitAgents(
+      {
+        main: {
+          memberId: 'main',
+          agentSessionId: 'as-main' as LiveAgentTelemetry['agentSessionId'],
+          phase: 'idle',
+          stepCount: 1,
+        },
+        'worker-a': {
+          memberId: 'worker-a',
+          agentSessionId: workerA.agentSessionId,
+          phase: 'thinking',
+          stepCount: 1,
+          requestId: 'req-worker-a' as NonNullable<LiveAgentTelemetry['requestId']>,
+          reasoningSummary: 'Worker A secret thinking',
+        },
+        'worker-b': {
+          memberId: 'worker-b',
+          agentSessionId: workerB.agentSessionId,
+          phase: 'thinking',
+          stepCount: 2,
+          requestId: 'req-worker-b' as NonNullable<LiveAgentTelemetry['requestId']>,
+          reasoningSummary: 'Worker B own thinking',
+        },
+      },
+      [{ position: '2', type: 'model.responded', requestId: 'req-anon', text: 'Unattributed main thinking' }],
+    );
+    const updatesOnB = setEntry.mock.calls.slice(afterSwitchToB);
+    expect(updatesOnB.some(([, key]) => key === 'thinking:req-worker-a')).toBe(false);
+    expect(updatesOnB.some(([entry]) => entry.text === 'Worker A secret thinking')).toBe(false);
+    expect(updatesOnB.some(([entry]) => entry.text === 'Unattributed main thinking')).toBe(false);
+    expect(updatesOnB).toContainEqual([
+      { kind: 'thinking', text: 'Worker B own thinking', streaming: true },
+      'thinking:req-worker-b',
+      'assistant:req-worker-b',
+    ]);
+
+    // Switch worker-b -> main while worker-b is streaming thinking; run ends immediately after
+    selectSatelliteHandler!('main');
+    await vi.waitFor(() => expect(currentView).toBe('main'));
+    afterSwitchToMain = setEntry.mock.calls.length;
+    return { cursor: '2', status: 'completed' };
+  });
+
+  await startRepl({ workdir: process.cwd() });
+  const finalThinkingOnMain = setEntry.mock.calls
+    .slice(afterSwitchToMain)
+    .filter(([entry, key]) => entry.kind === 'thinking' && key === 'thinking:req-worker-b');
+  expect(finalThinkingOnMain).toEqual([]);
+});

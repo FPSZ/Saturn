@@ -1,0 +1,4 @@
+* text=auto eol=lf
+packages/core/src/contracts.ts text eol=lf
+packages/storage/src/migration.ts text eol=lf
+packages/storage/src/schema.ts text eol=lf

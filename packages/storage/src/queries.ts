@@ -1,0 +1,1189 @@
+import {
+  DEFAULT_SESSION_EXPORT_LIMIT,
+  DEFAULT_SESSION_LIST_LIMIT,
+  eventPositionCodec,
+  MAX_SESSION_EXPORT_LIMIT,
+  MAX_SESSION_LIST_LIMIT,
+  isTodoStatus,
+  modelReasoningSummary,
+  nonTerminalRunStatuses,
+  RuntimeError,
+  streamKey,
+  terminalRunStatuses,
+} from '@saturn-universe/core';
+import type {
+  AdmissionSnapshot,
+  AdmissionState,
+  AgentResult,
+  AgentSessionId,
+  ApprovalId,
+  AssistantMessage,
+  ContextStateSnapshot,
+  ExecutionEnvironment,
+  ModelAttemptState,
+  ModelResponse,
+  JsonValue,
+  RuntimeCommand,
+  HostCommand,
+  RunState,
+  RunConfig,
+  RunId,
+  SessionDetails,
+  SessionId,
+  SessionExportPage,
+  SessionExportRecord,
+  SessionHistoryMessage,
+  SessionHistoryPage,
+  SessionListItem,
+  SessionSurface,
+  SessionUsageBucket,
+  SessionUsageSummary,
+  Turn,
+  Step,
+  EventDataMap,
+  TeamPlanState,
+  TodoItem,
+  ToolDefinition,
+  ToolApprovalState,
+  ToolCallId,
+  ToolOutcome,
+  TurnId,
+} from '@saturn-universe/core';
+import type { ProjectionState } from '@saturn-universe/projections';
+import type { Database, Row } from './driver.js';
+
+export function readRecoverableRuns(db: Database, generation: number): readonly RunId[] {
+  const statuses = terminalRunStatuses.map(() => '?').join(', ');
+  return db
+    .prepare(`SELECT run_id FROM runs WHERE generation=? AND status NOT IN (${statuses})`)
+    .all(generation, ...terminalRunStatuses)
+    .map((row) => row.run_id as RunId);
+}
+
+export function readRunDependencies(
+  db: Database,
+  state: ProjectionState,
+  generation: number,
+  inFlight: readonly RunId[],
+) {
+  const configs = new Map<string, RunConfig>();
+  const tools: ToolDefinition[] = [];
+  const include = (runId: string, agentSessionId: string) => {
+    const key = `${runId}:${agentSessionId}`;
+    configs.set(key, found(state.memberships[key]).config);
+  };
+  const statuses = nonTerminalRunStatuses.map(() => '?').join(', ');
+  const runs = db
+    .prepare(
+      `
+    SELECT run_id FROM run_states WHERE generation=? AND status IN (${statuses})
+    UNION SELECT value FROM json_each(?)
+  `,
+    )
+    .all(generation, ...nonTerminalRunStatuses, JSON.stringify(inFlight));
+  const members = db.prepare('SELECT agent_session_id FROM run_agents WHERE generation=? AND run_id=?');
+  for (const { run_id } of runs)
+    for (const { agent_session_id } of members.all(generation, run_id!))
+      include(String(run_id), String(agent_session_id));
+
+  const calls = db
+    .prepare(
+      `
+    SELECT c.tool_call_id FROM tool_calls c WHERE c.generation=? AND c.status<>'settled'
+    AND (c.status='outcome_unknown' OR EXISTS (
+      SELECT 1 FROM tool_approvals a WHERE a.generation=c.generation
+      AND a.tool_call_id=c.tool_call_id AND a.status IN ('pending','approved')
+    ))
+  `,
+    )
+    .all(generation);
+  for (const { tool_call_id } of calls) {
+    const call = found(state.calls[String(tool_call_id)]);
+    if (call.definition) tools.push(call.definition);
+  }
+
+  // A continuation consumes its failed Run's checkpoint in the same commit that attaches
+  // the new main Agent. The dependency then moves to that Run's live membership.
+  const checkpoints = db
+    .prepare(
+      `
+    SELECT e.run_id FROM events e JOIN run_states r ON r.run_id=e.run_id
+    WHERE r.generation=? AND r.status='failed' AND e.event_type='run.failed'
+    AND e.position<=? AND json_type(e.payload_json, '$.error.checkpoint')='object'
+    AND e.run_id NOT IN (
+      SELECT json_extract(config_json, '$.checkpoint.sourceRunId') FROM run_agents
+      WHERE generation=? AND json_type(config_json, '$.checkpoint.sourceRunId')='text'
+    )
+  `,
+    )
+    .all(generation, BigInt(state.through), generation);
+  for (const { run_id } of checkpoints) {
+    const id = String(run_id);
+    include(id, found(state.indexes.mainMembershipByRun[id]));
+  }
+  return { configs: [...configs.values()], tools };
+}
+type TurnTerminal = EventDataMap['turn.paused' | 'turn.completed' | 'turn.failed' | 'turn.interrupted'];
+export interface RunDetails extends RunState {
+  readonly startedAt?: string;
+  readonly turns: readonly Turn[];
+  readonly steps: readonly Step[];
+  readonly turnResults: Readonly<Record<string, TurnTerminal>>;
+  readonly tools: readonly (ProjectionState['calls'][string] & { readonly memberId?: string })[];
+  readonly error?: { readonly code: string; readonly diagnosticId: string };
+}
+// The worker serializes only the requested view. Indexed lists select keys, then reuse
+// already validated projection facts; Context is assembled within the same dispatch.
+export function createProjectionReaders(
+  db: Database,
+  current: () => { state: ProjectionState; generation: number },
+) {
+  const surface = (key: AgentSessionId): SessionSurface => {
+    const { state, generation } = current();
+    const { requests: _requests, requestedCallIds: _requestedCallIds, ...view } = found(state.surfaces[key]);
+    return { ...view, generation };
+  };
+  const turns = (runId: RunId) => {
+    const { state, generation } = current();
+    return db
+      .prepare('SELECT turn_id FROM turns WHERE generation=? AND run_id=? ORDER BY ordinal')
+      .all(generation, runId)
+      .map((row) => found(state.turns[String(row.turn_id)]));
+  };
+  const calls = (turnId: TurnId, pending: boolean) => {
+    const { state, generation } = current();
+    const turn = found(state.turns[turnId]);
+    return db
+      .prepare(
+        `SELECT tool_call_id FROM tool_calls WHERE generation=? AND run_id=? AND turn_id=? ${pending ? "AND status<>'settled'" : ''} ORDER BY call_index`,
+      )
+      .all(generation, turn.runId, turnId)
+      .map((row) => found(state.calls[String(row.tool_call_id)]));
+  };
+  return {
+    surface,
+    run: (id: RunId) => found(current().state.runStates[id]),
+    pendingApprovals(id: RunId) {
+      const { state } = current();
+      return (state.indexes.pendingCallIdsByRun[id] ?? [])
+        .map((callId) => found(state.calls[callId]))
+        .filter(({ approval }) => approval?.status === 'pending');
+    },
+    resumePreference(id: RunId, related?: TurnId): 'automatic' | 'deferred' | null {
+      const { state } = current();
+      const blocked = found(state.runStates[id]).blockedTurnIds;
+      const sessions = blocked
+        .filter((turnId) => related === undefined || turnId === related)
+        .map((turnId) => found(state.turns[turnId]).agentSessionId);
+      if (!sessions.length) return null;
+      // Early approvals belong to the Turn's current pause, even if they precede the Run pause.
+      const resolution = db
+        .prepare(
+          `
+        SELECT resolution.event_type, resolution.payload_json FROM events AS resolution
+        WHERE resolution.run_id = ?
+          AND (
+            (resolution.event_type IN ('tool.approval.resolved', 'tool.call.reconciled')
+             AND resolution.agent_session_id IN (SELECT value FROM json_each(?)))
+            OR (? = 1 AND resolution.event_type = 'run.resumed'
+                AND json_extract(resolution.payload_json, '$.reason') = 'user')
+          )
+          AND resolution.position > (
+            SELECT MAX(pause.position) FROM events AS pause
+            WHERE pause.run_id = resolution.run_id
+              AND pause.agent_session_id IN (SELECT value FROM json_each(?))
+              AND (resolution.agent_session_id IS NULL OR pause.agent_session_id = resolution.agent_session_id)
+              AND pause.event_type = 'turn.paused'
+          )
+        ORDER BY resolution.position DESC LIMIT 1
+      `,
+        )
+        .get(id, JSON.stringify(sessions), related ? 1 : 0, JSON.stringify(sessions));
+      if (!resolution) return null;
+      return resolution.event_type === 'tool.approval.resolved' &&
+        JSON.parse(String(resolution.payload_json)).deferResume === true
+        ? 'deferred'
+        : 'automatic';
+    },
+    team(id: RunId) {
+      const { state } = current();
+      found(state.runs[id]);
+      return state.teams[id] ?? null;
+    },
+    searches(id: RunId) {
+      const { state } = current();
+      found(state.runs[id]);
+      return state.searches[id] ?? [];
+    },
+    turn: (id: TurnId) => found(current().state.turns[id]),
+    turns,
+    ownedAgentSessions(id: RunId) {
+      const { state, generation } = current();
+      return db
+        .prepare(
+          "SELECT agent_session_id FROM agent_sessions WHERE generation=? AND owner_kind='run' AND owner_run_id=?",
+        )
+        .all(generation, id)
+        .map((row) => found(state.agentSessions[String(row.agent_session_id)]));
+    },
+    call: (id: ToolCallId) => found(current().state.calls[id]),
+    pending: (id: TurnId) => calls(id, true),
+    approval(id: ApprovalId): ToolApprovalState {
+      const approval = found(current().state.approvals[id]);
+      return approval.decision
+        ? {
+            status: approval.decision.approved ? 'approved' : 'denied',
+            request: approval.request,
+            decision: approval.decision,
+          }
+        : { status: 'pending', request: approval.request };
+    },
+    turnResult(id: TurnId) {
+      const { state } = current();
+      const turn = found(state.turns[id]);
+      if (turn.status === 'queued' || turn.status === 'running') return null;
+      const payload = state.terminal[id];
+      return payload ? ({ status: turn.status, ...(payload as object) } as AgentResult) : null;
+    },
+    steps(id: TurnId) {
+      const { state, generation } = current();
+      return db
+        .prepare('SELECT step_id FROM steps WHERE generation=? AND turn_id=? ORDER BY ordinal')
+        .all(generation, id)
+        .map((row) => found(state.steps[String(row.step_id)]));
+    },
+    modelAttempts(id: TurnId) {
+      const { state, generation } = current();
+      const turn = found(state.turns[id]);
+      return db
+        .prepare(
+          'SELECT m.request_id FROM model_requests m JOIN steps s ON s.generation=m.generation AND s.step_id=m.step_id WHERE m.generation=? AND m.run_id=? AND m.turn_id=? ORDER BY s.ordinal',
+        )
+        .all(generation, turn.runId, id)
+        .map((row) => {
+          const fact = found(state.models[String(row.request_id)]);
+          const base = { request: fact.request, stepId: fact.stepId };
+          if (fact.status === 'responded')
+            return {
+              ...base,
+              status: 'responded',
+              response: fact.response!,
+              assistant: found(
+                state.surfaces[fact.request.agentSessionId]!.items.find(
+                  (item) => item.message.id === fact.assistantMessageId,
+                ),
+              ).message as AssistantMessage,
+            };
+          if (fact.status === 'failed')
+            return {
+              ...base,
+              status: 'failed',
+              error: fact.failure,
+              ...(fact.chargedUsage ? { chargedUsage: fact.chargedUsage } : {}),
+              ...(fact.retryAt ? { retryAt: fact.retryAt } : {}),
+            };
+          return { ...base, status: 'requested' };
+        }) as ModelAttemptState[];
+    },
+    context(id: AgentSessionId, runId: RunId): ContextStateSnapshot {
+      return db.transaction(() => {
+        const { state, generation } = current();
+        const runState = found(state.runStates[runId]);
+        found(state.memberships[`${runId}:${id}`]);
+        const team = state.teams[runId];
+        const member = team?.members.find((candidate) => candidate.agentSessionId === id);
+        const planSummary = member?.id === 'main' && team?.plan ? formatPlanSummary(team.plan) : undefined;
+        const teamReports = team?.inbox
+          .filter((message) => message.to === member?.id && message.readAt)
+          .map(({ from, text }) => ({ from, text }));
+        const requests = db
+          .prepare(
+            "SELECT m.request_id FROM model_requests m JOIN steps s ON s.generation=m.generation AND s.step_id=m.step_id WHERE m.generation=? AND m.run_id=? AND m.agent_session_id=? AND m.status='responded' ORDER BY s.ordinal",
+          )
+          .all(generation, runId, id)
+          .map((row) => state.models[String(row.request_id)]!);
+        const activeRequest = requests.find((fact) =>
+          ['running', 'paused'].includes(state.turns[fact.request.turnId]!.status),
+        )?.request;
+        const rawSurface = found(state.surfaces[id]);
+        const currentSurface = surface(id);
+        const byEvent = new Map(
+          Object.values(rawSurface.requests).map((entry) => [entry.responseEventId, entry]),
+        );
+        return {
+          surface: {
+            ...currentSurface,
+            continuations: currentSurface.continuations.map((block) => {
+              if (block.usage !== undefined && block.maxOutputTokens !== undefined) return block;
+              const entry = byEvent.get(block.responseEventId);
+              return entry?.response
+                ? { ...block, usage: entry.response.usage, maxOutputTokens: entry.request.maxOutputTokens }
+                : block;
+            }),
+          },
+          runState,
+          generation,
+          throughPosition: state.through,
+          ...(activeRequest ? { activeRequest } : {}),
+          ...(teamReports?.length ? { teamReports } : {}),
+          ...(planSummary ? { planSummary } : {}),
+        };
+      })();
+    },
+    environment(id: RunId, related?: AgentSessionId): ExecutionEnvironment {
+      const { state } = current();
+      const run = found(state.runs[id]);
+      const agentSessionId = related ?? state.indexes.mainMembershipByRun[id];
+      const member = found(state.memberships[`${id}:${agentSessionId}`]);
+      return {
+        route: {
+          kind: 'agent_session',
+          workspaceId: run.workspaceId,
+          sessionId: run.sessionId,
+          runId: run.id,
+          agentId: member.agentId,
+          agentSessionId: member.agentSessionId,
+        },
+        config: member.config,
+        membership: member,
+        workingDirectory: member.branchWorkingDirectoryUri ?? run.workingDirectoryUri,
+      };
+    },
+    runDetails(id: RunId): RunDetails {
+      const { state, generation } = current();
+      const runState = found(state.runStates[id]);
+      const runTurns = turns(id);
+      const members = new Map(state.teams[id]?.members.map((member) => [member.agentSessionId, member.id]));
+      const started = db
+        .prepare("SELECT occurred_at FROM events WHERE run_id=? AND event_type='run.started'")
+        .get(id);
+      const failed =
+        runState.status === 'failed'
+          ? db
+              .prepare(
+                "SELECT event_id,payload_json FROM events WHERE run_id=? AND event_type='run.failed' ORDER BY position DESC LIMIT 1",
+              )
+              .get(id)
+          : undefined;
+      return {
+        ...runState,
+        ...(started ? { startedAt: String(started.occurred_at) } : {}),
+        turns: runTurns,
+        steps: runTurns.flatMap((turn) =>
+          db
+            .prepare('SELECT step_id FROM steps WHERE generation=? AND turn_id=? ORDER BY ordinal')
+            .all(generation, turn.id)
+            .map((row) => found(state.steps[String(row.step_id)])),
+        ),
+        ...(failed
+          ? {
+              error: {
+                code: JSON.parse(String(failed.payload_json)).error.code,
+                diagnosticId: String(failed.event_id),
+              },
+            }
+          : {}),
+        turnResults: Object.fromEntries(
+          runTurns
+            .filter(
+              (turn) => turn.status !== 'queued' && turn.status !== 'running' && state.terminal[turn.id],
+            )
+            .map((turn) => [turn.id, state.terminal[turn.id] as TurnTerminal]),
+        ),
+        tools: runTurns.flatMap((turn) => {
+          const memberId = members.get(turn.agentSessionId);
+          return calls(turn.id, false).map((call) => (memberId ? { ...call, memberId } : call));
+        }),
+      };
+    },
+    sessionDetails(id: SessionId): SessionDetails {
+      const { state, generation } = current();
+      if (!state.sessions[id]) {
+        const { run, member } = teamMemberSession(state, id);
+        const session = found(state.sessions[run.sessionId]);
+        const runState = found(state.runStates[run.id]);
+        const memberTurn = member.turnId ? state.turns[member.turnId] : undefined;
+        return {
+          ...session,
+          member: { id: member.id, agentSessionId: id, parentSessionId: session.id },
+          runCount: 1,
+          turnCount: memberTurn ? 1 : 0,
+          stepCount: memberTurn
+            ? Number(
+                db
+                  .prepare('SELECT COUNT(*) AS value FROM steps WHERE generation=? AND turn_id=?')
+                  .get(generation, memberTurn.id)!.value,
+              )
+            : 0,
+          cursor: state.through,
+          todos: extractLatestTodos(state.surfaces[id]),
+          ...(memberTurn ? { mainTurn: { ordinal: memberTurn.ordinal, status: memberTurn.status } } : {}),
+          latestRun: {
+            id: run.id,
+            status: runState.status,
+            ...(runState.pauseReason ? { pauseReason: runState.pauseReason } : {}),
+          },
+        };
+      }
+      const session = found(state.sessions[id]);
+      const counts = db
+        .prepare(
+          'SELECT COUNT(*) AS runs, COALESCE(SUM(s.steps_started),0) AS steps FROM runs r LEFT JOIN run_states s USING (generation,run_id) WHERE r.generation=? AND r.session_id=?',
+        )
+        .get(generation, id)!;
+      const latest = db
+        .prepare(
+          'SELECT run_id FROM runs WHERE generation=? AND session_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1',
+        )
+        .get(generation, id);
+      const latestState = latest ? state.runStates[String(latest.run_id)] : undefined;
+      const mainAgentSessionId = mainSession(db, generation, id);
+      const turnCount = mainAgentSessionId
+        ? Number(
+            db
+              .prepare('SELECT COUNT(*) AS value FROM turns WHERE generation=? AND agent_session_id=?')
+              .get(generation, mainAgentSessionId)!.value,
+          )
+        : 0;
+      const todos = extractLatestTodos(mainAgentSessionId ? state.surfaces[mainAgentSessionId] : undefined);
+      const mainTurn = mainAgentSessionId
+        ? db
+            .prepare(
+              "SELECT ordinal,status FROM turns WHERE generation=? AND agent_session_id=? AND status!='queued' ORDER BY ordinal DESC LIMIT 1",
+            )
+            .get(generation, mainAgentSessionId)
+        : undefined;
+      return {
+        ...session,
+        runCount: Number(counts.runs),
+        turnCount,
+        stepCount: Number(counts.steps),
+        cursor: state.through,
+        todos,
+        ...(mainTurn
+          ? { mainTurn: { ordinal: Number(mainTurn.ordinal), status: mainTurn.status as Turn['status'] } }
+          : {}),
+        ...(latest && latestState
+          ? {
+              latestRun: {
+                id: String(latest.run_id),
+                status: latestState.status,
+                ...(latestState.pauseReason ? { pauseReason: latestState.pauseReason } : {}),
+              },
+            }
+          : {}),
+      };
+    },
+    sessionUsage(id: SessionId): SessionUsageSummary {
+      const { state, generation } = current();
+      const targetSessionId = state.sessions[id] ? id : teamMemberSession(state, id).run.sessionId;
+      found(state.sessions[targetSessionId]);
+      const runIds = state.indexes.runIdsBySession[targetSessionId] ?? [];
+      const mainBucket = {
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        requests: 0,
+        unknownUsageRequests: 0,
+      };
+      const subBucket = {
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        requests: 0,
+        unknownUsageRequests: 0,
+      };
+      const modelAttempts = db
+        .prepare(
+          `SELECT model.request_id, requested.occurred_at AS requested_at,
+            responded.occurred_at AS responded_at, responded.position AS responded_position
+           FROM model_requests model
+           LEFT JOIN events requested ON requested.event_id=model.requested_event_id
+           LEFT JOIN events responded ON responded.event_id=model.responded_event_id
+           WHERE model.generation=? AND model.run_id=? AND model.status IN ('responded','failed')`,
+        )
+        .safeIntegers();
+      let latestPos = -1n;
+      let latest: SessionUsageSummary['latest'];
+      let latestModel: SessionUsageSummary['model'];
+      let totalOutputForRate = 0;
+      let totalElapsedSecForRate = 0;
+
+      for (const runId of runIds) {
+        const mainAgentSessionId = state.indexes.mainMembershipByRun[runId];
+        for (const row of modelAttempts.iterate(generation, runId)) {
+          const fact = state.models[String(row.request_id)];
+          if (!fact) continue;
+          const usage = fact.chargedUsage;
+          const isMain = fact.request.agentSessionId === mainAgentSessionId;
+          const target = isMain ? mainBucket : subBucket;
+          latestModel ??= fact.request.model;
+          target.requests += 1;
+          if (!usage) {
+            target.unknownUsageRequests += 1;
+            continue;
+          }
+          target.inputTokens += usage.inputTokens;
+          target.cachedInputTokens += usage.cachedInputTokens ?? 0;
+          target.outputTokens += usage.outputTokens;
+          target.reasoningTokens += usage.reasoningTokens ?? 0;
+          if (!fact.respondedEventId) continue;
+
+          let tps: number | undefined;
+          if (row.requested_at && row.responded_at && usage.outputTokens > 0) {
+            const elapsedSec =
+              (Date.parse(String(row.responded_at)) - Date.parse(String(row.requested_at))) / 1000;
+            if (elapsedSec > 0.05) {
+              tps = Number((usage.outputTokens / elapsedSec).toFixed(1));
+              totalOutputForRate += usage.outputTokens;
+              totalElapsedSecForRate += elapsedSec;
+            }
+          }
+          const pos = (row.responded_position as bigint | null) ?? 0n;
+          if (isMain && pos >= latestPos) {
+            latestPos = pos;
+            latestModel = fact.request.model;
+            latest = {
+              inputTokens: usage.inputTokens,
+              cachedInputTokens: usage.cachedInputTokens ?? 0,
+              outputTokens: usage.outputTokens,
+              reasoningTokens: usage.reasoningTokens ?? 0,
+              ...(tps !== undefined ? { outputTokensPerSec: tps } : {}),
+            };
+          }
+        }
+      }
+      const total: SessionUsageBucket = {
+        inputTokens: mainBucket.inputTokens + subBucket.inputTokens,
+        cachedInputTokens: mainBucket.cachedInputTokens + subBucket.cachedInputTokens,
+        outputTokens: mainBucket.outputTokens + subBucket.outputTokens,
+        reasoningTokens: mainBucket.reasoningTokens + subBucket.reasoningTokens,
+        requests: mainBucket.requests + subBucket.requests,
+        unknownUsageRequests: mainBucket.unknownUsageRequests + subBucket.unknownUsageRequests,
+      };
+      const avgOutputTokensPerSec =
+        totalOutputForRate > 0 && totalElapsedSecForRate > 0.05
+          ? Number((totalOutputForRate / totalElapsedSecForRate).toFixed(1))
+          : undefined;
+      return {
+        sessionId: targetSessionId,
+        ...(latestModel ? { model: latestModel } : {}),
+        ...(latest ? { latest } : {}),
+        main: mainBucket,
+        subagent: subBucket,
+        total,
+        ...(avgOutputTokensPerSec !== undefined ? { avgOutputTokensPerSec } : {}),
+      };
+    },
+  };
+}
+
+function mainSession(db: Database, generation: number, sessionId: string): string | undefined {
+  const row = db
+    .prepare(
+      "SELECT agent_session_id FROM session_agent_bindings WHERE generation=? AND session_id=? AND role='main'",
+    )
+    .get(generation, sessionId);
+  return typeof row?.agent_session_id === 'string' ? row.agent_session_id : undefined;
+}
+
+type HistoryCommand = Extract<HostCommand, { type: 'session.history' | 'session.history.message' }>;
+function teamMemberSession(state: ProjectionState, id: string) {
+  const agent = found(state.agentSessions[id]);
+  if (agent.owner.scope !== 'run') throw new RuntimeError('NOT_FOUND', 'Team member unavailable');
+  const run = found(state.runs[agent.owner.runId]);
+  const member = found(state.teams[run.id]?.members.find((candidate) => candidate.agentSessionId === id));
+  if (
+    run.sessionId !== agent.owner.sessionId ||
+    run.workspaceId !== agent.workspaceId ||
+    member.id === 'main'
+  )
+    throw new RuntimeError('NOT_FOUND', 'Team member unavailable');
+  return { run, member };
+}
+
+const blockHistoryTools = new Set([
+  'security_record_fact',
+  'security_record_hypothesis',
+  'ctf_record_fact',
+  'ctf_record_hypothesis',
+  'security_skill',
+  'skill',
+  'web_search',
+  'web_fetch',
+]);
+
+const visibleHistory = `(
+  (e.event_type='message.user.added' AND (json_extract(e.payload_json,'$.steering')=1 OR EXISTS (
+    SELECT 1 FROM runs r WHERE r.generation=? AND r.run_id=e.run_id
+      AND r.input_message_id=json_extract(e.payload_json,'$.message.id')
+  ))) OR
+  (e.event_type='message.assistant.added' AND EXISTS (
+    SELECT 1 FROM json_each(e.payload_json,'$.message.content') p
+    WHERE json_extract(p.value,'$.type')='text' AND trim(json_extract(p.value,'$.text'), char(9,10,13,32))!=''
+  )) OR
+  (e.event_type='tool.call.settled' AND EXISTS (
+    SELECT 1 FROM tool_calls tc WHERE tc.generation=? AND tc.tool_call_id=json_extract(e.payload_json,'$.message.result.toolCallId')
+      AND json_extract(tc.call_json,'$.toolName') IN (${[...blockHistoryTools].map((name) => `'${name}'`).join(',')})
+  )) OR
+  (e.event_type IN ('model.responded', 'model.failed') AND (
+    trim(json_extract(e.payload_json, '$.reasoningSummary'), char(9,10,13,32))!='' OR EXISTS (
+      SELECT 1 FROM json_each(e.payload_json, '$.response.continuation.outputItems') i,
+        json_each(i.value, '$.value.summary') p
+      WHERE json_extract(i.value, '$.kind')='reasoning' AND json_extract(p.value, '$.type')='summary_text'
+        AND trim(json_extract(p.value, '$.text'), char(9,10,13,32))!=''
+    )
+  ))
+)`;
+
+function historyMessage(
+  row: { payload_json: string; run_id: string },
+  position: string,
+  offset: number,
+  state: ProjectionState,
+): SessionHistoryMessage {
+  const { message, requestId, response, reasoningSummary } = JSON.parse(row.payload_json) as {
+    message?: {
+      id: string;
+      runId: string;
+      role: 'user' | 'assistant' | 'tool';
+      content?: { type: string; text?: string }[];
+      result?: {
+        toolCallId: string;
+        outcome: {
+          status: ToolOutcome['status'];
+          content?: { type: string; text?: string }[];
+          data?: JsonValue;
+          error?: { code: string; message?: string };
+        };
+      };
+    };
+    requestId?: string;
+    response?: ModelResponse;
+    reasoningSummary?: string;
+  };
+  const callId = message?.result?.toolCallId;
+  const call = callId ? state.calls[callId] : undefined;
+  const text = !message
+    ? response
+      ? modelReasoningSummary(response, reasoningSummary)
+      : (reasoningSummary ?? '')
+    : message.result
+      ? [
+          call?.call.toolName ?? 'tool',
+          message.result.outcome.error?.code ?? message.result.outcome.status,
+        ].join(' · ')
+      : (message.content ?? [])
+          .filter((part) => part.type === 'text')
+          .map((part) => part.text ?? '')
+          .join('\n');
+  if (offset > text.length || (offset > 0 && /[\uDC00-\uDFFF]/.test(text[offset] ?? '')))
+    throw new RuntimeError('INVALID_CURSOR', 'Invalid message offset');
+  let end = Math.min(text.length, offset + 16_384);
+  if (end < text.length && /[\uDC00-\uDFFF]/.test(text[end]!)) end--;
+
+  let toolFields: Pick<
+    SessionHistoryMessage,
+    'toolName' | 'toolStatus' | 'toolArguments' | 'toolOutput' | 'toolData' | 'error'
+  > = {};
+  if (message?.role === 'tool' && message.result && offset === 0) {
+    const toolName = call?.call.toolName;
+    const isBlockTool = Boolean(toolName && blockHistoryTools.has(toolName));
+    const outcome = message.result.outcome;
+    const rawOutput =
+      outcome.status === 'success'
+        ? (outcome.content ?? [])
+            .map((part) => (part.type === 'text' ? (part.text ?? '') : `[${part.type}]`))
+            .join('\n')
+        : '';
+    const toolOutput = rawOutput ? rawOutput.slice(0, isBlockTool ? 16_384 : 4_096) : undefined;
+    const toolArguments =
+      call?.call.arguments.kind === 'json'
+        ? JSON.stringify(call.call.arguments.value).slice(0, 4_096)
+        : undefined;
+    const toolData =
+      isBlockTool && outcome.status === 'success'
+        ? toolName === 'web_search' && Array.isArray(outcome.data)
+          ? { count: outcome.data.length }
+          : outcome.data
+        : undefined;
+    const error =
+      outcome.status !== 'success' && outcome.error
+        ? {
+            code: outcome.error.code,
+            ...(outcome.error.message ? { message: outcome.error.message.slice(0, 512) } : {}),
+          }
+        : undefined;
+    toolFields = {
+      ...(toolName ? { toolName } : {}),
+      toolStatus: outcome.status,
+      ...(toolArguments ? { toolArguments } : {}),
+      ...(toolOutput ? { toolOutput } : {}),
+      ...(toolData !== undefined ? { toolData } : {}),
+      ...(error ? { error } : {}),
+    };
+  }
+
+  return {
+    id: message?.id ?? (response?.requestId ?? requestId)!,
+    runId: message?.runId ?? row.run_id,
+    role: message?.role ?? 'thinking',
+    position,
+    text: text.slice(offset, end),
+    ...(requestId ? { requestId } : {}),
+    ...(callId ? { toolCallId: callId } : {}),
+    ...toolFields,
+    ...(end < text.length ? { nextOffset: end } : {}),
+  };
+}
+
+const SESSION_PAGE_TARGET_BYTES = 256 * 1024;
+
+function collectSessionPage<T extends { readonly position: string }>(
+  rows: Iterable<Row>,
+  limit: number,
+  format: (row: Row) => T,
+) {
+  const entries: T[] = [];
+  let bytes = 0;
+  for (const row of rows) {
+    if (entries.length >= limit) return { entries, nextPosition: entries.at(-1)?.position };
+    const entry = format(row);
+    const entryBytes = Buffer.byteLength(JSON.stringify(entry));
+    // Return at least one row when available so the caller can advance.
+    if (entries.length > 0 && bytes + entryBytes > SESSION_PAGE_TARGET_BYTES)
+      return { entries, nextPosition: entries.at(-1)!.position };
+    entries.push(entry);
+    bytes += entryBytes;
+  }
+  return { entries };
+}
+
+export function readSessionHistory(
+  db: Database,
+  state: ProjectionState,
+  generation: number,
+  command: HistoryCommand,
+): SessionHistoryPage | SessionHistoryMessage {
+  const { sessionId, agentSessionId } = command;
+  found(state.sessions[sessionId]);
+  if (agentSessionId && teamMemberSession(state, agentSessionId).run.sessionId !== sessionId)
+    throw new RuntimeError('NOT_FOUND', 'Team member unavailable in this session');
+  const agent = agentSessionId ?? mainSession(db, generation, sessionId);
+  const visible = agentSessionId
+    ? "(e.event_type IN ('message.user.added', 'tool.call.settled') OR " + visibleHistory + ')'
+    : visibleHistory;
+  if (command.type === 'session.history.message') {
+    const row = db
+      .prepare(
+        `SELECT payload_json, run_id FROM events e WHERE e.position=? AND e.session_id=? AND e.agent_session_id=? AND ${visible}`,
+      )
+      .get(eventPositionCodec.toDatabase(command.position), sessionId, agent ?? null, generation, generation);
+    return historyMessage(
+      found(row) as { payload_json: string; run_id: string },
+      command.position,
+      command.offset,
+      state,
+    );
+  }
+  const through = command.through ?? state.through;
+  const snapshotEnd = eventPositionCodec.toDatabase(through);
+  const pageEnd = command.before ? eventPositionCodec.toDatabase(command.before) : snapshotEnd;
+  if (snapshotEnd > eventPositionCodec.toDatabase(state.through) || pageEnd > snapshotEnd)
+    throw new RuntimeError('INVALID_CURSOR', 'Invalid session history cursor');
+  const rows = agent
+    ? db
+        .prepare(
+          `SELECT e.position,e.payload_json,e.run_id FROM events e WHERE e.agent_session_id=? AND e.session_id=?
+       AND e.position ${command.before ? '<' : '<='} ? AND ${visible}
+       ORDER BY e.position DESC LIMIT ?`,
+        )
+        .safeIntegers()
+        .iterate(agent, sessionId, pageEnd, generation, generation, command.limit + 1)
+    : [];
+  const { entries: messages, nextPosition: nextBefore } = collectSessionPage(rows, command.limit, (row) => {
+    return historyMessage(
+      row as { payload_json: string; run_id: string },
+      eventPositionCodec.fromDatabase(row.position as bigint),
+      0,
+      state,
+    );
+  });
+  return { through, messages: messages.reverse(), ...(nextBefore ? { nextBefore } : {}) };
+}
+
+function extractFirstMessageText(payloadJson: string): string | undefined {
+  try {
+    const parsed = JSON.parse(payloadJson) as {
+      message?: { content?: readonly { type?: string; text?: string }[] };
+    };
+    const text = (parsed.message?.content ?? [])
+      .filter((part) => part.type === 'text' && typeof part.text === 'string')
+      .map((part) => part.text!.trim())
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!text) return undefined;
+    return text.length > 120 ? `${text.slice(0, 119)}…` : text;
+  } catch {
+    return undefined;
+  }
+}
+
+export function readSessionList(
+  db: Database,
+  generation: number,
+  command: Extract<HostCommand, { type: 'session.list' }>,
+): readonly SessionListItem[] {
+  const { workspaceId } = command;
+  const limit = Math.max(1, Math.min(command.limit ?? DEFAULT_SESSION_LIST_LIMIT, MAX_SESSION_LIST_LIMIT));
+  const workspaceFilter = workspaceId ? ' AND s.workspace_id = ?' : '';
+  const parameters = workspaceId ? [generation, workspaceId, limit] : [generation, limit];
+  const sessionRows = db
+    .prepare(
+      `SELECT s.session_id, s.workspace_id, s.title, s.status, s.created_at,
+         COALESCE((SELECT MAX(e.occurred_at) FROM events e WHERE e.session_id = s.session_id), s.created_at) AS updated_at
+       FROM sessions s
+       WHERE s.generation = ?${workspaceFilter}
+       ORDER BY updated_at DESC, s.rowid DESC
+       LIMIT ?`,
+    )
+    .all(...parameters);
+
+  const countRunsStmt = db.prepare(
+    'SELECT COUNT(*) AS count FROM runs WHERE generation = ? AND session_id = ?',
+  );
+  const latestRunStmt = db.prepare(
+    `SELECT r.run_id, COALESCE(rs.status, r.status) AS status
+     FROM runs r
+     LEFT JOIN run_states rs ON rs.generation = r.generation AND rs.run_id = r.run_id
+     WHERE r.generation = ? AND r.session_id = ?
+     ORDER BY r.created_at DESC, r.rowid DESC
+     LIMIT 1`,
+  );
+  const runModeStmt = db.prepare(
+    `SELECT json_extract(config_json, '$.modeRef') AS mode_ref
+     FROM run_agents
+     WHERE generation = ? AND run_id = ? AND role = 'main'
+     LIMIT 1`,
+  );
+  const bindingModeStmt = db.prepare(
+    `SELECT a.mode_ref AS mode_ref
+     FROM session_agent_bindings b
+     JOIN agents a ON a.generation = b.generation AND a.agent_id = b.agent_id
+     WHERE b.generation = ? AND b.session_id = ? AND b.role = 'main'
+     LIMIT 1`,
+  );
+  const firstUserStmt = db.prepare(
+    `SELECT e.payload_json
+     FROM events e
+     JOIN runs r ON r.generation = ? AND r.run_id = e.run_id AND r.input_message_id = json_extract(e.payload_json, '$.message.id')
+     WHERE e.session_id = ? AND e.event_type = 'message.user.added'
+     ORDER BY e.position ASC
+     LIMIT 1`,
+  );
+
+  return sessionRows.map((row) => {
+    const id = String(row.session_id);
+    const runCountRow = countRunsStmt.get(generation, id) as { count?: number | bigint } | undefined;
+    const latestRun = latestRunStmt.get(generation, id) as { run_id?: string; status?: string } | undefined;
+    const latestRunId = typeof latestRun?.run_id === 'string' ? latestRun.run_id : undefined;
+    const latestRunStatus = typeof latestRun?.status === 'string' ? latestRun.status : undefined;
+    const runMode = latestRunId
+      ? (runModeStmt.get(generation, latestRunId) as { mode_ref?: string } | undefined)
+      : undefined;
+    const bindMode = !runMode?.mode_ref
+      ? (bindingModeStmt.get(generation, id) as { mode_ref?: string } | undefined)
+      : undefined;
+    const modeRef =
+      typeof runMode?.mode_ref === 'string' && runMode.mode_ref
+        ? runMode.mode_ref
+        : typeof bindMode?.mode_ref === 'string' && bindMode.mode_ref
+          ? bindMode.mode_ref
+          : undefined;
+    const firstUserRow = firstUserStmt.get(generation, id) as { payload_json?: string } | undefined;
+    const firstUserMessage =
+      typeof firstUserRow?.payload_json === 'string'
+        ? extractFirstMessageText(firstUserRow.payload_json)
+        : undefined;
+
+    return {
+      id,
+      workspaceId: String(row.workspace_id),
+      title: String(row.title),
+      status: String(row.status),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+      ...(modeRef ? { modeRef } : {}),
+      ...(firstUserMessage ? { firstUserMessage } : {}),
+      runCount: Number(runCountRow?.count ?? 0),
+      ...(latestRunId ? { latestRunId } : {}),
+      ...(latestRunStatus ? { latestRunStatus } : {}),
+    };
+  });
+}
+
+export function readSessionExport(
+  db: Database,
+  state: ProjectionState,
+  generation: number,
+  command: Extract<HostCommand, { type: 'session.export' }>,
+): SessionExportPage & { readonly platformCredentials: readonly string[] } {
+  const targetSessionId = state.sessions[command.sessionId]
+    ? command.sessionId
+    : teamMemberSession(state, command.sessionId).run.sessionId;
+  found(state.sessions[targetSessionId]);
+
+  const roleByAgentSession = new Map<string, { agentRole: 'main' | 'worker'; memberId?: string }>();
+  const bindingRows = db
+    .prepare(
+      'SELECT agent_session_id, role FROM session_agent_bindings WHERE generation = ? AND session_id = ?',
+    )
+    .all(generation, targetSessionId);
+  for (const row of bindingRows) {
+    if (typeof row.agent_session_id === 'string' && row.role === 'main') {
+      roleByAgentSession.set(row.agent_session_id, { agentRole: 'main', memberId: 'main' });
+    }
+  }
+  const runIds = state.indexes.runIdsBySession[targetSessionId] ?? [];
+  for (const runId of runIds) {
+    const mainAgentSessionId = state.indexes.mainMembershipByRun[runId];
+    if (mainAgentSessionId) {
+      roleByAgentSession.set(mainAgentSessionId, { agentRole: 'main', memberId: 'main' });
+    }
+    const team = state.teams[runId];
+    if (team) {
+      for (const member of team.members) {
+        roleByAgentSession.set(member.agentSessionId, {
+          agentRole: member.id === 'main' ? 'main' : 'worker',
+          memberId: member.id,
+        });
+      }
+      if (team.plan?.plannerAgentSessionId) {
+        roleByAgentSession.set(team.plan.plannerAgentSessionId, {
+          agentRole: 'worker',
+          memberId: 'planner',
+        });
+      }
+    }
+    for (const search of state.searches[runId] ?? []) {
+      for (const branch of search.branches) {
+        roleByAgentSession.set(branch.agentSessionId, {
+          agentRole: 'worker',
+          memberId: branch.branchId,
+        });
+      }
+    }
+  }
+  const runAgentRows = db
+    .prepare(
+      `SELECT ra.agent_session_id, ra.role, json_extract(ra.config_json, '$.modeRef') AS mode_ref
+       FROM run_agents ra
+       JOIN runs r ON r.generation = ra.generation AND r.run_id = ra.run_id
+       WHERE ra.generation = ? AND r.session_id = ?`,
+    )
+    .all(generation, targetSessionId);
+  for (const row of runAgentRows) {
+    const asId = typeof row.agent_session_id === 'string' ? row.agent_session_id : undefined;
+    if (!asId || roleByAgentSession.has(asId)) continue;
+    const isMain = row.role === 'main';
+    roleByAgentSession.set(asId, {
+      agentRole: isMain ? 'main' : 'worker',
+      ...(isMain ? { memberId: 'main' } : row.mode_ref === 'planner@1' ? { memberId: 'planner' } : {}),
+    });
+  }
+
+  const start = command.after === undefined ? 0n : eventPositionCodec.toDatabase(command.after);
+  const through = command.through ?? state.through;
+  const snapshotEnd = eventPositionCodec.toDatabase(through);
+  if (
+    command.through !== undefined &&
+    (snapshotEnd > eventPositionCodec.toDatabase(state.through) || start > snapshotEnd)
+  )
+    throw new RuntimeError('INVALID_CURSOR', 'Invalid session export cursor');
+  const limit = Math.max(
+    1,
+    Math.min(command.limit ?? DEFAULT_SESSION_EXPORT_LIMIT, MAX_SESSION_EXPORT_LIMIT),
+  );
+  const rows = db
+    .prepare(
+      `SELECT position, event_type, run_id, agent_id, agent_session_id, occurred_at, payload_json
+       FROM events
+       WHERE session_id = ? AND position > ? AND position <= ?
+       ORDER BY position ASC
+       LIMIT ?`,
+    )
+    .safeIntegers()
+    .iterate(targetSessionId, start, snapshotEnd, limit + 1);
+
+  const { entries: records, nextPosition: nextAfter } = collectSessionPage(
+    rows,
+    limit,
+    (row): SessionExportRecord => {
+      const agentSessionId = typeof row.agent_session_id === 'string' ? row.agent_session_id : undefined;
+      const roleInfo = agentSessionId ? roleByAgentSession.get(agentSessionId) : undefined;
+      return {
+        position: eventPositionCodec.fromDatabase(row.position as bigint),
+        ts: String(row.occurred_at),
+        sessionId: targetSessionId,
+        runId: typeof row.run_id === 'string' ? row.run_id : null,
+        agentId: typeof row.agent_id === 'string' ? row.agent_id : (agentSessionId ?? null),
+        agentRole: roleInfo?.agentRole ?? (agentSessionId ? 'worker' : 'main'),
+        ...(roleInfo?.memberId ? { memberId: roleInfo.memberId } : {}),
+        kind: String(row.event_type),
+        payload: JSON.parse(String(row.payload_json)),
+      };
+    },
+  );
+  const platformCredentials = db
+    .prepare(
+      `SELECT json_extract(e.payload_json, '$.call.arguments.value.auth') AS auth
+       FROM events e
+       WHERE e.session_id = ? AND e.event_type = 'tool.call.requested'
+         AND json_extract(e.payload_json, '$.call.toolName') = 'ctf_platform_connect'`,
+    )
+    .all(targetSessionId)
+    .flatMap(({ auth }) => {
+      if (typeof auth !== 'string') return [];
+      const value = JSON.parse(auth) as { token?: unknown; cookie?: unknown; password?: unknown } | null;
+      const cookie = value?.cookie;
+      return [
+        value?.token,
+        value?.password,
+        cookie,
+        ...(typeof cookie === 'string'
+          ? cookie.split(';').map((part) => part.slice(part.indexOf('=') + 1))
+          : []),
+      ].filter((secret): secret is string => typeof secret === 'string' && Boolean(secret.trim()));
+    });
+  return {
+    sessionId: targetSessionId,
+    through,
+    records,
+    platformCredentials,
+    ...(nextAfter ? { nextAfter } : {}),
+  };
+}
+export function readAdmission(
+  db: Database,
+  state: ProjectionState,
+  generation: number,
+  command: RuntimeCommand,
+): AdmissionSnapshot {
+  const view: { [K in keyof AdmissionState]: Record<string, AdmissionState[K][string]> } = {
+    streams: {},
+    workspaces: state.workspaces,
+    agents: {},
+    sessions: {},
+    agentSessions: {},
+    runs: {},
+    runStates: {},
+    bindings: {},
+    surfaces: {},
+    turns: {},
+  };
+  const workspaceId =
+    command.type === 'session.create'
+      ? command.workspaceId
+      : command.type === 'run.submit'
+        ? command.input.workspaceId
+        : undefined;
+  if (workspaceId) {
+    const key = streamKey({ kind: 'workspace', id: workspaceId });
+    view.streams[key] = state.streams[key] ?? 0;
+  }
+  if (command.type === 'session.query' || command.type === 'run.submit') {
+    const sessionId = command.type === 'session.query' ? command.sessionId : command.input.sessionId;
+    const session = state.sessions[sessionId];
+    if (session) view.sessions[sessionId] = session;
+    if (command.type === 'run.submit') {
+      const row = db
+        .prepare(
+          "SELECT agent_session_id FROM session_agent_bindings WHERE generation=? AND session_id=? AND role='main'",
+        )
+        .get(generation, sessionId);
+      if (row) {
+        const binding = state.bindings[`${sessionId}:${row.agent_session_id}`]!;
+        view.bindings[`${sessionId}:${binding.agentSessionId}`] = binding;
+        const key = streamKey({ kind: 'agent_session', id: binding.agentSessionId });
+        view.streams[key] = state.streams[key] ?? 0;
+        const latest = db
+          .prepare(
+            'SELECT turn_id FROM turns WHERE generation=? AND agent_session_id=? ORDER BY ordinal DESC LIMIT 1',
+          )
+          .get(generation, binding.agentSessionId);
+        if (latest) {
+          const turnId = String(latest.turn_id);
+          const turn = state.turns[turnId];
+          if (turn) view.turns[turnId] = turn;
+        }
+      }
+    }
+  }
+  if (command.type === 'run.query') {
+    const run = state.runStates[command.runId];
+    if (run) view.runStates[command.runId] = run;
+  }
+  if (command.type === 'surface.query') {
+    const surface = state.surfaces[command.agentSessionId];
+    if (surface) {
+      const { requests: _requests, requestedCallIds: _requestedCallIds, ...surfaceView } = surface;
+      view.surfaces[command.agentSessionId] = surfaceView;
+    }
+  }
+  return { generation, state: view };
+}
+function formatPlanSummary(plan: TeamPlanState): string | undefined {
+  if (plan.decision !== 'single' || plan.fallback) return undefined;
+  const sections: string[] = [];
+  const summary = plan.summary?.trim();
+  if (summary) sections.push(summary);
+  if (plan.evidence?.length) {
+    sections.push(['Evidence:', ...plan.evidence.map((item) => `- ${item}`)].join('\n'));
+  }
+  if (plan.executionSteps?.length) {
+    sections.push(
+      ['Execution steps:', ...plan.executionSteps.map((item, idx) => `${idx + 1}. ${item}`)].join('\n'),
+    );
+  }
+  if (plan.verificationCriteria?.length) {
+    sections.push(
+      ['Verification criteria:', ...plan.verificationCriteria.map((item) => `- ${item}`)].join('\n'),
+    );
+  }
+  return sections.length ? sections.join('\n\n') : undefined;
+}
+
+function extractLatestTodos(surface: SessionSurface | undefined): readonly TodoItem[] {
+  if (!surface) return [];
+  for (let i = surface.items.length - 1; i >= 0; i--) {
+    const item = surface.items[i]!;
+    if (!item.active || item.message.role !== 'tool') continue;
+    const outcome = item.message.result.outcome;
+    if (
+      outcome.status !== 'success' ||
+      !outcome.data ||
+      typeof outcome.data !== 'object' ||
+      Array.isArray(outcome.data)
+    )
+      continue;
+    const data = outcome.data as Record<string, unknown>;
+    if ((data.kind !== 'todo_write' && data.kind !== 'review_numeric_data') || !Array.isArray(data.todos))
+      continue;
+    return data.todos.filter(isTodoItem);
+  }
+  return [];
+}
+
+function isTodoItem(value: unknown): value is TodoItem {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const item = value as Record<string, unknown>;
+  return typeof item.id === 'string' && typeof item.content === 'string' && isTodoStatus(item.status);
+}
+
+function found<T>(value: T | undefined): T {
+  if (value === undefined) throw new RuntimeError('NOT_FOUND', 'projection entity not found');
+  return value;
+}

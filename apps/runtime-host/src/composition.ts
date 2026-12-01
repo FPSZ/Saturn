@@ -1,0 +1,1350 @@
+import { realpath, stat } from 'node:fs/promises';
+import { randomUUID, createHash } from 'node:crypto';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  RuntimeError,
+  canonicalJson,
+  configForDerivedAgent,
+  earlierDeadline,
+  isTerminalRunStatus,
+  matchesModeSelector,
+  normalizeFileUriForPlatform,
+  reportDiagnostic,
+  validateTeamConfig,
+  validateTeamHintConfig,
+} from '@saturn-universe/core';
+import type {
+  AgentSessionId,
+  RequestId,
+  SessionId,
+  HostProtocolRequest,
+  RunConfig,
+  JsonValue,
+  ExecutionEnvironmentReader,
+  ExecutionEnvironment,
+  RuntimeClock,
+  CommandId,
+  RunId,
+  TeamConfig,
+  RunPluginContributionBindings,
+} from '@saturn-universe/core';
+import { PROJECT_MCP_CONFIG_FILENAME, resolveCredentialMap } from '@saturn-universe/protocol';
+import type {
+  HostCommandResults,
+  RunQueryResult,
+  SessionUsageReport,
+  TeamInboxResult,
+  TeamQueryResult,
+} from '@saturn-universe/protocol';
+import type { SqliteStore } from '@saturn-universe/storage';
+import { createToolExecutor, dataReviewToolSet, isContainedPath } from '@saturn-universe/tools';
+import type { ContainerRunner } from '@saturn-universe/tools';
+import {
+  createCommandHandler,
+  createContinuationCompletionPolicy,
+  createRuntimeJournal,
+  createAgentLoop,
+  createRunLoop,
+  recoverRuntime,
+  compactSurface,
+} from '@saturn-universe/runtime';
+import { createHostLogger, redactExportValue } from './logger.js';
+import { createSemanticCompletionJudge } from './completion-judge.js';
+import { loadHostConfiguration } from './host-configuration.js';
+import { freezeContextExtensions } from './context-extensions.js';
+import { createLiveText, runProgress, runTimeline } from './progress.js';
+import { createSkillRegistryService } from './skills-runtime.js';
+import { interactiveToolPolicies, isInteractiveToolPolicy } from './cordis/tools/tools-core-plugin.js';
+import { createToolResultReader } from './tool-result.js';
+import { createRunCheckpoint } from './run-checkpoint.js';
+import { resolvePluginSessionPaths } from './session-paths.js';
+import { answerSideQuestion } from './side-question.js';
+import { startHostContext } from './cordis/host-context.js';
+import { loadModePlugins } from './cordis/plugin-loader.js';
+import { executionTarget, primaryRole } from './cordis/scoped-layers.js';
+import type { ContributionTarget } from './cordis/scoped-layers.js';
+import { resolveActiveMode, resolveModeToolLayers } from './modes.js';
+import { resolveRunDefaults, resolveWorkerReasoning, hardLimits } from './provider-catalog.js';
+import { resolveWebSearchKey } from './user-config.js';
+
+type RuntimeOptions = {
+  configFile?: string;
+  profile?: string;
+  taskProfile?: string;
+  mode?: string;
+  allowUnsafeSandboxFallback?: boolean;
+  sandboxRunner?: ContainerRunner;
+  hostPlugins?: NonNullable<Parameters<typeof startHostContext>[2]>['requiredPlugins'];
+  hostPluginTimeoutMs?: number;
+};
+
+interface RuntimeResources {
+  hostContext?: Awaited<ReturnType<typeof startHostContext>>;
+}
+
+export async function composeRuntime(
+  store: SqliteStore,
+  root: string,
+  options: RuntimeOptions = {},
+  diagnosticDestination?: Parameters<typeof createHostLogger>[1],
+) {
+  const resources: RuntimeResources = {};
+  try {
+    return await assembleRuntime(resources, store, root, options, diagnosticDestination);
+  } catch (error) {
+    try {
+      await resources.hostContext?.dispose();
+    } finally {
+      throw error;
+    }
+  }
+}
+
+async function assembleRuntime(
+  resources: RuntimeResources,
+  store: SqliteStore,
+  root: string,
+  options: RuntimeOptions,
+  diagnosticDestination?: Parameters<typeof createHostLogger>[1],
+) {
+  const readConfiguration = () => loadHostConfiguration(root, options.configFile);
+  const hostConfiguration = await readConfiguration();
+  const { catalog, configSource, trustedMcp, mcpServers, mcpServerMeta, mcpJsonError } = hostConfiguration;
+  const credentialMap = await resolveCredentialMap(root);
+  const entryProfile = options.profile ?? process.env.SATURN_PROVIDER_PROFILE;
+  const credential = (ref: string) =>
+    ref.startsWith('env:') ? credentialMap.values.get(ref.slice(4)) : undefined;
+  const webSearch = hostConfiguration.webSearch;
+  const webSearchKey = resolveWebSearchKey(webSearch, credentialMap.values);
+  const secrets = [
+    ...credentialMap.secrets,
+    ...(webSearchKey ? [webSearchKey] : []),
+    ...(catalog?.profiles.map((p) => credentialMap.values.get(p.credentialRef.slice(4)) ?? '') ?? []),
+  ];
+  const logger = createHostLogger(secrets, diagnosticDestination);
+  const { activeMode, availableModes, modeBudget, pluginToolGrants } = resolveActiveMode(
+    catalog,
+    options.mode,
+  );
+  for (const plugin of activeMode.plugins ?? []) {
+    const token = plugin.config?.board_token;
+    if (typeof token === 'string' && token.trim() && !secrets.includes(token)) {
+      secrets.push(token);
+    }
+  }
+  const catalogBoardToken = catalog?.modes?.['ctf@1']?.board_token;
+  if (
+    typeof catalogBoardToken === 'string' &&
+    catalogBoardToken.trim() &&
+    !secrets.includes(catalogBoardToken)
+  ) {
+    secrets.push(catalogBoardToken);
+  }
+  const toolLayers = resolveModeToolLayers(activeMode, catalog?.workspaceTools);
+  const suppressedGuidanceRoles = new Set<'main' | 'worker'>(
+    (['main', 'worker'] as const).filter((role) =>
+      activeMode.prompts?.roles?.[role]?.some((section) => section.mode === 'replace'),
+    ),
+  );
+  const externalPlugins = await loadModePlugins(activeMode, hostConfiguration, logger);
+  const pluginStatuses = new Map<string, Readonly<Record<string, JsonValue>>>();
+  const skillService = await createSkillRegistryService(root, activeMode, catalog);
+  const hash = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex');
+  const clock: RuntimeClock = {
+    now: () => new Date().toISOString(),
+    async delay(ms, signal) {
+      signal.throwIfAborted();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let abort: () => void = () => {};
+      try {
+        await new Promise<void>((resolve, reject) => {
+          timer = setTimeout(resolve, ms);
+          abort = () => reject(signal.reason);
+          signal.addEventListener('abort', abort, { once: true });
+        });
+      } finally {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', abort);
+      }
+    },
+  };
+  let notifyParentImpl:
+    | ((delivery: import('@saturn-universe/tools').TeamNotifyParentDelivery) => Promise<void>)
+    | undefined;
+  let syncWorkspaceSubpathsImpl:
+    | ((
+        context: { readonly runId: string; readonly agentSessionId: string; readonly sessionId?: string },
+        subpaths: readonly string[],
+      ) => Promise<import('./sandbox-manager.js').SandboxMainSyncResult>)
+    | undefined;
+  const workerLifecycleListeners = new Set<
+    (event: import('@saturn-universe/plugin-sdk').WorkerLifecycleEvent) => void | Promise<void>
+  >();
+  async function emitWorkerLifecycle(event: import('@saturn-universe/plugin-sdk').WorkerLifecycleEvent) {
+    for (const listener of [...workerLifecycleListeners]) {
+      try {
+        await listener(event);
+      } catch (error) {
+        logger.error(
+          {
+            code: 'PLUGIN_WORKER_LIFECYCLE_FAILED',
+            memberId: event.memberId,
+            phase: event.phase,
+            message: redactExportValue(
+              error instanceof Error ? error.message : 'Worker lifecycle listener failed',
+              secrets,
+            ) as JsonValue,
+          },
+          'Plugin worker lifecycle listener failed',
+        );
+      }
+    }
+  }
+  const hostContext = await startHostContext(store, root, {
+    ...(options.hostPlugins ? { requiredPlugins: options.hostPlugins } : {}),
+    ...(options.hostPluginTimeoutMs !== undefined ? { timeoutMs: options.hostPluginTimeoutMs } : {}),
+    activeMode,
+    sandbox: {
+      ...(options.allowUnsafeSandboxFallback ? { allowUnsafeFallback: true } : {}),
+      ...(options.sandboxRunner ? { runner: options.sandboxRunner } : {}),
+    },
+    skillService,
+    ...(webSearch && webSearchKey ? { webSearch: { config: webSearch, apiKey: webSearchKey } } : {}),
+    externalPlugins,
+    logger,
+    pluginHostServices: {
+      registerSecret(value) {
+        if (value.trim() && !secrets.includes(value)) secrets.push(value);
+      },
+      redactValue(value) {
+        return redactExportValue(value, secrets) as JsonValue;
+      },
+      resolveSessionPaths(pluginId, sessionId) {
+        return resolvePluginSessionPaths(root, sessionId, pluginId);
+      },
+      reportPluginStatus(pluginId, status) {
+        if (!status) {
+          pluginStatuses.delete(pluginId);
+          return;
+        }
+        pluginStatuses.set(
+          pluginId,
+          redactExportValue(status, secrets) as Readonly<Record<string, JsonValue>>,
+        );
+      },
+      async resolveWorkspaceAssignment({ runId, agentSessionId }) {
+        const main = await store.environmentReader.load(runId);
+        if (main.route.agentSessionId === agentSessionId) return { role: 'main' };
+        const team = await store.stateReader.team?.(runId);
+        let member = team?.members.find((candidate) => candidate.agentSessionId === agentSessionId);
+        if (!member?.parent) return undefined;
+        // The sandbox inherits a parent assignment when a leaf omits workSubpath.
+        while (member?.parent) {
+          const env = await store.environmentReader.load(runId, member.agentSessionId);
+          const workSubpath = env.config.team?.members.find(({ id }) => id === member?.id)?.workSubpath;
+          if (workSubpath) {
+            const normalized = workSubpath.trim().replaceAll('\\', '/').replace(/\/+$/, '');
+            if (normalized) return { role: 'worker', workSubpath: normalized };
+          }
+          const parentId: string = member.parent;
+          member = team?.members.find(({ id }) => id === parentId);
+        }
+        return { role: 'worker' };
+      },
+      async syncWorkspaceSubpaths(context, subpaths) {
+        if (!syncWorkspaceSubpathsImpl) return { synced: [], skipped: [], partial: false };
+        return syncWorkspaceSubpathsImpl(context, subpaths);
+      },
+      onWorkerLifecycle(listener) {
+        workerLifecycleListeners.add(listener);
+        return () => {
+          workerLifecycleListeners.delete(listener);
+        };
+      },
+    },
+    model: {
+      catalog,
+      entryProfile,
+      profile: options.profile,
+      taskProfile: options.taskProfile,
+      credential,
+      hash,
+    },
+    tools: {
+      config: {
+        ...catalog,
+        ...(mcpServers ? { mcpServers } : {}),
+        ...(mcpServerMeta ? { mcpServerMeta } : {}),
+        mcpEnvLookup: (name) => credentialMap.values.get(name) ?? process.env[name],
+        mcpSecrets: secrets,
+        workspaceTools: toolLayers.workspaceTools,
+        processManager: toolLayers.processManager,
+        builtinAgentTools: toolLayers.builtinAgentTools,
+        ...pluginToolGrants,
+        ...(toolLayers.allowedTools ? { allowedTools: toolLayers.allowedTools } : {}),
+        ...(toolLayers.deniedTools ? { deniedTools: toolLayers.deniedTools } : {}),
+        ...(activeMode.sandbox?.workerAllowTargetServices !== undefined
+          ? { workerAllowTargetServices: activeMode.sandbox.workerAllowTargetServices }
+          : {}),
+      },
+      trustedConfig: trustedMcp,
+      hash,
+      resultReader: createToolResultReader(store.toolReader),
+      suppressedGuidanceRoles,
+      processManager: {
+        async getRunDeadline(runId) {
+          const state = await store.stateReader.run(runId as RunId);
+          return state.deadlineAt ? Date.parse(state.deadlineAt) : undefined;
+        },
+        onRecordError: (processId) =>
+          logger.error(
+            { code: 'PROCESS_RECORD_INVALID', processId },
+            'Skipped an invalid process journal; the reservation will not be restarted',
+          ),
+      },
+      previousDataReview: (runId) => store.hasNumericReview(runId),
+      notifyParent: (delivery) => {
+        if (!notifyParentImpl) {
+          return Promise.reject(new RuntimeError('INVALID_RUN_STATE', 'Team notifier is not initialized'));
+        }
+        return notifyParentImpl(delivery);
+      },
+    },
+  });
+  resources.hostContext = hostContext;
+  const { lifecycle } = hostContext;
+  const reload = (pluginId?: string) =>
+    lifecycle.replace(async (active) => {
+      const refreshed = await readConfiguration();
+      const refreshedMode = resolveActiveMode(refreshed.catalog, activeMode.ref).activeMode;
+      return loadModePlugins(refreshedMode, refreshed, logger, {
+        active,
+        ...(pluginId === undefined ? {} : { pluginId }),
+        ...(options.hostPluginTimeoutMs === undefined ? {} : { timeoutMs: options.hostPluginTimeoutMs }),
+      });
+    }, pluginId);
+  const {
+    saturnTools: tools,
+    saturnProcessManager: processManager,
+    saturnSandbox,
+    saturnModel,
+    saturnContext,
+    saturnHooks: hookRegistry,
+  } = hostContext.ctx;
+  const { gateway, resolveFrozenModel } = saturnModel;
+  const { composer } = saturnContext;
+  const { registry } = tools;
+  const dependencies = {
+    commit: store,
+    reader: store,
+    receipt: (id: string, h: string) => store.receipt(id, h),
+    hash,
+    now: clock.now,
+    id: randomUUID,
+    epoch: store.epoch,
+    rootUri: pathToFileURL(root).href,
+    stateReader: store.stateReader,
+  };
+  const admission = createCommandHandler(dependencies);
+  const journal = createRuntimeJournal(dependencies);
+  async function checkWorkingDirectory(uri: string) {
+    let working: string;
+    try {
+      working = await realpath(fileURLToPath(normalizeFileUriForPlatform(uri, process.platform)));
+      if (!(await stat(working)).isDirectory()) throw new Error('Not a directory');
+    } catch {
+      throw new RuntimeError('INVALID_COMMAND', 'Working directory unavailable');
+    }
+    if (!isContainedPath(root, working))
+      throw new RuntimeError('INVALID_COMMAND', 'Working directory must be inside the workspace');
+  }
+  const environment: ExecutionEnvironmentReader = {
+    async load(runId, agentSessionId) {
+      const env = await store.environmentReader.load(runId, agentSessionId);
+      return {
+        ...env,
+        workingDirectory: fileURLToPath(normalizeFileUriForPlatform(env.workingDirectory, process.platform)),
+      };
+    },
+  };
+  const hooks = (config: RunConfig, env: ExecutionEnvironment) =>
+    hookRegistry.forBindings(config.pluginBindings?.hooks ?? [], executionTarget(env));
+  function freezeContributions(config: RunConfig, target: ContributionTarget) {
+    const { toolSnapshot, pluginBindings } = tools.freeze(config, target);
+    const bindings: RunPluginContributionBindings = {
+      tools: pluginBindings.tools,
+      contextProviders: saturnContext.listBindings(target),
+      hooks: hookRegistry.list(target),
+    };
+    return { bindings, ...(toolSnapshot ? { toolSnapshot } : {}) };
+  }
+  function freezeDerived(config: RunConfig, primary: RunPluginContributionBindings) {
+    // Retain the admission-time alternatives for Agent sessions attached after this Run starts.
+    const sessionIds = [
+      ...new Set([
+        ...tools.agentSessionIds(),
+        ...saturnContext.agentSessionIds(),
+        ...hookRegistry.agentSessionIds(),
+      ]),
+    ].sort();
+    return (['worker', 'search'] as const).flatMap((role) => {
+      const base = freezeContributions(config, { role });
+      const variants = sessionIds.flatMap((agentSessionId) => {
+        const view = freezeContributions(config, { role, agentSessionId });
+        return canonicalJson(view.bindings) === canonicalJson(base.bindings)
+          ? []
+          : [{ role, agentSessionId, ...view }];
+      });
+      return canonicalJson(base.bindings) === canonicalJson(primary)
+        ? variants
+        : [{ role, ...base }, ...variants];
+    });
+  }
+  const executor = createToolExecutor({
+    logger,
+    registry,
+    reader: store.toolReader,
+    artifactReader: store.artifactStore,
+    state: store.stateReader,
+    environment,
+    journal,
+    policy: tools.policy,
+    hooks,
+    isAgentIsolated: (runId, agentSessionId) =>
+      Boolean(saturnSandbox?.isAgentIsolated(runId, agentSessionId)),
+    clock,
+    hash,
+    id: randomUUID,
+    instanceId: randomUUID(),
+    epoch: store.epoch,
+  });
+  async function verifyConfigVersions(config: RunConfig) {
+    if (config.providerBinding || config.pluginBindings?.modelProvider) resolveFrozenModel(config);
+    await registry.verifyBound(config);
+    const verifyExtensions = ({ contextProviders, hooks }: RunPluginContributionBindings) => {
+      for (const { id, version, scopeKey } of contextProviders)
+        saturnContext.resolveProvider(id, version, scopeKey);
+      for (const binding of hooks) hookRegistry.resolve(binding);
+    };
+    if (config.pluginBindings) verifyExtensions(config.pluginBindings);
+    const { toolSnapshot: _snapshot, ...base } = config;
+    for (const { bindings, toolSnapshot } of config.pluginBindings?.derived ?? []) {
+      await registry.verifyBound({
+        ...base,
+        pluginBindings: bindings,
+        ...(toolSnapshot ? { toolSnapshot } : {}),
+      });
+      verifyExtensions(bindings);
+    }
+  }
+  async function verifyRunVersions(runId: RunId) {
+    const { config, route } = await environment.load(runId);
+    await verifyConfigVersions(config);
+    const [owned, turns] = await Promise.all([
+      store.stateReader.ownedAgentSessions(runId),
+      store.stateReader.turns(runId),
+    ]);
+    const others = new Set([
+      ...owned.map(({ id }) => id),
+      ...turns.map(({ agentSessionId }) => agentSessionId),
+    ]);
+    others.delete(route.agentSessionId);
+    for (const agentSessionId of others)
+      await verifyConfigVersions((await environment.load(runId, agentSessionId)).config);
+    for (const turn of turns) {
+      for (const call of await store.toolReader.pending(turn.id)) {
+        if (
+          call.definition &&
+          (call.approval?.status === 'pending' ||
+            call.approval?.status === 'approved' ||
+            call.status === 'running' ||
+            call.status === 'outcome_unknown')
+        )
+          await registry.resolveFrozen(call.definition);
+      }
+    }
+  }
+  const liveProgress = createLiveText();
+  const agent = createAgentLoop({
+    logger,
+    environment,
+    state: store.stateReader,
+    surface: store.surfaceReader,
+    journal,
+    clock,
+    composer,
+    gateway,
+    hooks,
+    executor,
+    registry,
+    hash,
+    id: randomUUID,
+    liveText: liveProgress,
+    liveAgents: liveProgress,
+    checkpointOnContextPressure: true,
+  });
+  const stop = new AbortController();
+  const semanticJudge = createSemanticCompletionJudge({
+    gateway,
+    hash,
+    id: randomUUID,
+    signal: stop.signal,
+  });
+  const loop = createRunLoop({
+    ...dependencies,
+    journal,
+    state: store.stateReader,
+    environment,
+    agent,
+    tools: store.toolReader,
+    surface: store.surfaceReader,
+    freezeWorkerConfig: (config, team, agentSessionId, workerOpts) =>
+      tools.freezeWorker(
+        config,
+        team,
+        agentSessionId,
+        config.workerReasoningEffort ? resolveFrozenModel(config).capabilities : undefined,
+        workerOpts,
+      ),
+    verifyPluginVersions: verifyRunVersions,
+    completionPolicy: createContinuationCompletionPolicy({ semanticJudge }),
+    createCheckpoint: (input, prior) => createRunCheckpoint(store.surfaceReader, input, prior),
+    onWorkerStart: async (workerInput) => {
+      const workerEnv = await environment.load(workerInput.runId, workerInput.agentSessionId);
+      const sessionId = workerEnv.route.sessionId;
+      if (saturnSandbox) await saturnSandbox.ensureWorkerSandbox({ ...workerInput, sessionId });
+      await emitWorkerLifecycle({
+        phase: 'started',
+        runId: workerInput.runId,
+        sessionId,
+        memberId: workerInput.memberId,
+        ...(workerInput.parentMemberId !== undefined ? { parentMemberId: workerInput.parentMemberId } : {}),
+        ...(workerInput.workSubpath !== undefined ? { workSubpath: workerInput.workSubpath } : {}),
+      });
+    },
+    onWorkerComplete: async (workerInput) => {
+      const workerEnv = await environment
+        .load(workerInput.runId, workerInput.agentSessionId)
+        .catch(() => undefined);
+      const sessionId = workerEnv?.route.sessionId;
+      let usage: { readonly inputTokens: number; readonly outputTokens: number } | undefined;
+      try {
+        const turns = await store.stateReader.turns(workerInput.runId);
+        const workerTurns = turns.filter((turn) => turn.agentSessionId === workerInput.agentSessionId);
+        let inputTokens = 0;
+        let outputTokens = 0;
+        let sawUsage = false;
+        for (const turn of workerTurns) {
+          for (const attempt of await store.stateReader.modelAttempts(turn.id)) {
+            const u =
+              attempt.status === 'responded'
+                ? attempt.response.usage
+                : attempt.status === 'failed'
+                  ? attempt.chargedUsage
+                  : undefined;
+            if (u) {
+              inputTokens += u.inputTokens;
+              outputTokens += u.outputTokens;
+              sawUsage = true;
+            }
+          }
+        }
+        if (sawUsage) usage = { inputTokens, outputTokens };
+      } catch {
+        // Worker token aggregation is best-effort telemetry.
+      }
+      if (saturnSandbox) {
+        await saturnSandbox.teardownWorker(workerInput.runId, workerInput.agentSessionId, workerInput.status);
+      }
+      await emitWorkerLifecycle({
+        phase: 'completed',
+        runId: workerInput.runId,
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        memberId: workerInput.memberId,
+        ...(workerInput.parentMemberId !== undefined ? { parentMemberId: workerInput.parentMemberId } : {}),
+        ...(workerInput.workSubpath !== undefined ? { workSubpath: workerInput.workSubpath } : {}),
+        status: workerInput.status,
+        ...(usage ? { usage } : {}),
+      });
+    },
+  });
+  notifyParentImpl = async ({ runId, from, to, messageId, text }) => {
+    const { route } = await environment.load(runId);
+    const scope = { kind: 'run' as const, workspaceId: route.workspaceId, sessionId: route.sessionId, runId };
+    await journal.append(`team:${runId}:notify:${messageId}`, [
+      journal.event('run.team.message.sent', scope, { messageId, from, to, text }),
+    ]);
+    void loop.wakeTeam(runId);
+  };
+  syncWorkspaceSubpathsImpl = async ({ runId, sessionId }, subpaths) => {
+    if (!saturnSandbox || !subpaths.length) return { synced: [], skipped: [], partial: false };
+    return saturnSandbox.syncMainWorkspaceSubpaths(runId as RunId, subpaths, sessionId);
+  };
+  const tasks = new Set<Promise<void>>();
+  const requests = new Set<Promise<JsonValue>>();
+  const failures: { runId: string; code: string; diagnosticId: string }[] = [];
+  const deadlines = new Map<RunId, ReturnType<typeof setTimeout>>();
+  type PrepareRun = (signal: AbortSignal) => Promise<void>;
+  type ScheduledRun = { work: Promise<void>; rerun: boolean; prepareRerun?: PrepareRun };
+  const scheduled = new Map<RunId, ScheduledRun>();
+  let closing = false;
+  let closeTask: Promise<void> | undefined;
+  async function cleanupRunProcesses(runId: string, terminalStatus?: string) {
+    executor.clearFileSnapshots(runId as RunId);
+    const processes = await processManager?.stopRun(runId);
+    for (const process of processes ?? []) {
+      if (process.status === 'unknown' || !process.terminationConfirmed)
+        logger.error(
+          { code: 'PROCESS_CLEANUP_UNCONFIRMED', runId, processId: process.processId },
+          'Managed process cleanup requires inspection',
+        );
+    }
+    await saturnSandbox?.teardownRun(runId as RunId, terminalStatus);
+  }
+  function track(work: Promise<void>, runId: string) {
+    const tracked = work
+      .catch((error) => {
+        const diagnosticId = randomUUID();
+        failures.push({
+          runId,
+          code: error instanceof RuntimeError ? error.code : 'DRIVER_FAILED',
+          diagnosticId,
+        });
+        if (failures.length > 100) failures.shift();
+        reportDiagnostic(logger, error, diagnosticId, 'DRIVER_FAILED', { runId });
+      })
+      .finally(() => tasks.delete(tracked));
+    tasks.add(tracked);
+  }
+  function schedule(runId: RunId, prepare?: PrepareRun): Promise<void> | undefined {
+    if (closing) return;
+    const current = scheduled.get(runId);
+    if (current) {
+      current.rerun = true;
+      if (prepare) current.prepareRerun = prepare;
+      return current.work;
+    }
+    clearTimeout(deadlines.get(runId));
+    deadlines.delete(runId);
+    const entry: ScheduledRun = { work: Promise.resolve(), rerun: false };
+    const releaseRun = lifecycle.trackRun(runId);
+    const prepareRun = async (signal: AbortSignal) => {
+      if (saturnSandbox) {
+        const mainEnv = await environment.load(runId);
+        await saturnSandbox.ensureMainSandbox(runId, mainEnv.route.agentSessionId, mainEnv.route.sessionId);
+      }
+      await prepare?.(signal);
+    };
+    const work = loop
+      .drive(runId, stop.signal, prepareRun)
+      .catch(async (error) => {
+        await cleanupRunProcesses(runId, 'failed').catch(() => {});
+        throw error;
+      })
+      .then(async () => {
+        const state = await store.stateReader.run(runId);
+        if (isTerminalRunStatus(state.status)) await cleanupRunProcesses(runId, state.status);
+        clearTimeout(deadlines.get(runId));
+        deadlines.delete(runId);
+        if (!closing && state.status === 'paused' && !state.pluginBlock) {
+          const blockedDeadlines = await Promise.all(
+            state.blockedTurnIds.map(async (turnId) => {
+              const result = await store.stateReader.turnResult(turnId);
+              if (result?.status === 'paused' && result.reason === 'approval') return;
+              return (await store.stateReader.turn(turnId)).deadlineAt;
+            }),
+          );
+          const nextDeadline = [state.deadlineAt, ...blockedDeadlines].reduce<string | undefined>(
+            (min, value) => earlierDeadline(min, value),
+            undefined,
+          );
+          if (!closing && nextDeadline)
+            deadlines.set(
+              runId,
+              setTimeout(
+                () => {
+                  deadlines.delete(runId);
+                  schedule(runId);
+                },
+                Math.min(2147483647, Math.max(0, Date.parse(nextDeadline) - Date.parse(clock.now()))),
+              ),
+            );
+        }
+      })
+      .finally(async () => {
+        if (scheduled.get(runId) !== entry) return;
+        scheduled.delete(runId);
+        if (closing) return;
+        const state = await store.stateReader.run(runId);
+        if (entry.rerun && ['running', 'paused'].includes(state.status) && !state.pluginBlock)
+          schedule(runId, entry.prepareRerun);
+      })
+      .finally(releaseRun);
+    entry.work = work;
+    scheduled.set(runId, entry);
+    track(work, runId);
+    return work;
+  }
+  async function maybeResume(runId: RunId, key: string) {
+    if (closing) return;
+    const state = await store.stateReader.run(runId);
+    if (
+      ['running', 'paused'].includes(state.status) &&
+      ((await store.stateReader.team?.(runId))?.members.length ?? 0) > 1
+    ) {
+      // The Team driver claims a free slot before appending the eligible Turn's resume event.
+      const checked = loop.wakeTeam(runId);
+      if (checked || state.status === 'running') {
+        schedule(runId);
+        await checked;
+        return;
+      }
+    }
+    if (state.status !== 'paused') return;
+    try {
+      if (!(await loop.resumeAutomatically(runId, key as CommandId))) return;
+    } catch (error) {
+      if (error instanceof RuntimeError && ['RUN_BLOCKED', 'PLUGIN_VERSION_UNAVAILABLE'].includes(error.code))
+        return;
+      if (
+        !(error instanceof RuntimeError) ||
+        !['INVALID_TRANSITION', 'VERSION_CONFLICT', 'PROJECTION_FAILED'].includes(error.code) ||
+        (await store.stateReader.run(runId)).status === 'paused'
+      )
+        throw error;
+    }
+    schedule(runId);
+  }
+  function recoverRuns(runIds?: readonly RunId[]) {
+    return recoverRuntime(
+      {
+        reader: store,
+        state: store.stateReader,
+        environment,
+        tools: store.toolReader,
+        executor,
+        clock,
+        hash,
+        loop,
+        signal: stop.signal,
+      },
+      schedule,
+      runIds,
+    );
+  }
+  async function shutdown() {
+    closing = true;
+    const stopLifecycle = lifecycle.stop();
+    for (const timer of deadlines.values()) clearTimeout(timer);
+    deadlines.clear();
+    try {
+      await loop.stop();
+    } finally {
+      stop.abort();
+      try {
+        await Promise.allSettled(requests);
+        await stopLifecycle;
+        const failed = (await Promise.allSettled(tasks)).find((task) => task.status === 'rejected');
+        if (failed) throw failed.reason;
+      } finally {
+        await hostContext.dispose();
+      }
+    }
+  }
+  async function withRun<T>(runId: RunId, work: () => Promise<T>) {
+    const release = lifecycle.trackRun(runId);
+    try {
+      return await work();
+    } finally {
+      release();
+    }
+  }
+  const runtime = {
+    get status() {
+      const ctfBoardUrl = pluginStatuses.get('ctf')?.boardUrl;
+      const fallbackBoardUrl = [...pluginStatuses.values()].find(
+        (entry) => typeof entry.boardUrl === 'string' && entry.boardUrl.length > 0,
+      )?.boardUrl;
+      const boardUrl =
+        typeof ctfBoardUrl === 'string' && ctfBoardUrl.length > 0
+          ? ctfBoardUrl
+          : typeof fallbackBoardUrl === 'string'
+            ? fallbackBoardUrl
+            : undefined;
+      return {
+        ...saturnModel.statusSummary(),
+        configSource,
+        plugins: lifecycle.status(),
+        workspaceTools: toolLayers.workspaceTools,
+        ...(saturnSandbox ? { sandbox: saturnSandbox.status() } : {}),
+        ...(boardUrl ? { boardUrl } : {}),
+        activeMode: {
+          ref: activeMode.ref,
+          displayName: activeMode.displayName,
+          description: activeMode.description,
+        },
+        availableModes: availableModes.map(({ ref, displayName, description }) => ({
+          ref,
+          displayName,
+          description,
+        })),
+        modes: Object.keys(catalog?.modes ?? {}),
+        skills: Object.keys(catalog?.skills ?? {}),
+        discoveredSkills: skillService.summaries(),
+        teamPresets: Object.keys(catalog?.teamPresets ?? {}),
+        ...(tools.mcpServers.length || mcpJsonError
+          ? {
+              mcpServers: [
+                ...tools.mcpServers,
+                ...(mcpJsonError
+                  ? [
+                      {
+                        id: PROJECT_MCP_CONFIG_FILENAME,
+                        scope: 'project' as const,
+                        discovery: 'unavailable' as const,
+                        toolCount: 0,
+                        error: mcpJsonError,
+                      },
+                    ]
+                  : []),
+              ],
+            }
+          : {}),
+        driverFailures: failures,
+        ...(catalog?.taskProfiles ? { taskProfiles: catalog.taskProfiles } : {}),
+        ...(catalog?.runDefaults
+          ? {
+              runDefaults: {
+                ...(catalog.runDefaults.permission_mode
+                  ? { permissionMode: catalog.runDefaults.permission_mode }
+                  : {}),
+                ...(catalog.runDefaults.reasoning_effort
+                  ? { reasoningEffort: catalog.runDefaults.reasoning_effort }
+                  : {}),
+                ...(catalog.runDefaults.worker_reasoning_effort
+                  ? { workerReasoningEffort: catalog.runDefaults.worker_reasoning_effort }
+                  : {}),
+                ...(catalog.runDefaults.mode_ref ? { modeRef: catalog.runDefaults.mode_ref } : {}),
+              },
+            }
+          : {}),
+      };
+    },
+    async recover() {
+      const processes = await processManager?.recover();
+      for (const runId of new Set((processes ?? []).map(({ scope }) => scope.runId))) {
+        try {
+          const state = await store.stateReader.run(runId as RunId);
+          if (isTerminalRunStatus(state.status)) await cleanupRunProcesses(runId);
+        } catch (error) {
+          if (!(error instanceof RuntimeError) || error.code !== 'NOT_FOUND') throw error;
+          // A database restore does not roll back process side effects or their journals.
+          await cleanupRunProcesses(runId);
+          logger.info(
+            { code: 'ORPHAN_PROCESS_RUN', runId },
+            'Cleaned up a process scope absent from the restored database',
+          );
+        }
+      }
+      return recoverRuns();
+    },
+    handle(request: HostProtocolRequest, requestSignal?: AbortSignal): Promise<JsonValue> {
+      if (closing) return Promise.reject(new RuntimeError('HOST_CLOSING', 'Host is shutting down'));
+      const task = handle(request, requestSignal).finally(() => requests.delete(task));
+      requests.add(task);
+      return task;
+    },
+    reloadPlugins: () => reload(),
+    reloadPlugin: (pluginId: string) => reload(pluginId),
+    deactivatePlugin: (pluginId: string) => lifecycle.deactivate(pluginId),
+    pluginGenerations: () => lifecycle.status(),
+    drainPlugins: () => lifecycle.drain(),
+    close: () => (closeTask ??= shutdown()),
+  };
+  return runtime;
+
+  async function handle(request: HostProtocolRequest, requestSignal?: AbortSignal): Promise<JsonValue> {
+    const { command, commandId } = request;
+    switch (command.type) {
+      case 'run.submit': {
+        return lifecycle.withAdmission<HostCommandResults['run.submit']>(async () => {
+          const identity = { version: 2 as const, hash: hash({ version: 2, command }) };
+          const previous = await store.receipt(commandId);
+          if (
+            previous?.events.some(
+              (e) => e.type === 'run.created' && e.payload.submissionIdentityVersion === 2,
+            )
+          ) {
+            if (previous.events[0]!.metadata.commandHash !== identity.hash)
+              throw new RuntimeError('IDEMPOTENCY_CONFLICT', 'command ID already has another hash');
+            const run = previous.events.find((e) => e.type === 'run.created')!;
+            const turn = previous.events.find((e) => e.type === 'turn.queued')!;
+            return { runId: run.payload.runId, turnId: turn.payload.turnId };
+          }
+          const input = command.input;
+          for (const [name, value] of [
+            ['profile', input.profile],
+            ['taskProfile', input.taskProfile],
+            ['teamPreset', input.teamPreset],
+          ] as const)
+            if (value !== undefined && !value.trim())
+              throw new RuntimeError('INVALID_CONFIG', `${name} must not be empty`);
+          const { model, resolvedModel, profileReasoningEffort } = saturnModel.selectRunModel(input);
+          const defaults = catalog?.runDefaults;
+          const defaultToolSet = tools.defaultVersion(resolvedModel.capabilities);
+          let team: TeamConfig | undefined = input.config?.team;
+          if (input.teamPreset !== undefined) {
+            if (input.config?.team !== undefined)
+              throw new RuntimeError('INVALID_CONFIG', 'teamPreset and config.team are mutually exclusive');
+            if (!catalog?.teamPresets || !Object.hasOwn(catalog.teamPresets, input.teamPreset))
+              throw new RuntimeError('INVALID_CONFIG', 'Unknown team preset');
+            const preset = catalog.teamPresets[input.teamPreset]!;
+            const userPrompt = input.content
+              .flatMap((part) => (part.type === 'text' ? [part.text] : []))
+              .join('\n')
+              .trim();
+            team = {
+              ...(preset.concurrency !== undefined ? { concurrency: preset.concurrency } : {}),
+              members: preset.members.map((member) => ({
+                id: member.id,
+                parent: member.parent,
+                task: member.task.split('{{prompt}}').join(userPrompt || '(empty)'),
+                ...(member.sandbox_profile ? { sandboxProfile: member.sandbox_profile } : {}),
+                ...(member.work_subpath ? { workSubpath: member.work_subpath } : {}),
+              })),
+            };
+          }
+          const teamHint = input.teamHint ?? input.config?.teamHint;
+          if (team && teamHint)
+            throw new RuntimeError('INVALID_CONFIG', 'team and teamHint are mutually exclusive');
+          if (team) {
+            validateTeamConfig(team);
+            if (activeMode.ref === 'ctf@1' || activeMode.ref.startsWith('ctf@')) {
+              for (const member of team.members) {
+                if (member.parent !== 'main') continue;
+                if (typeof member.workSubpath !== 'string' || !member.workSubpath.trim()) {
+                  throw new RuntimeError(
+                    'INVALID_TEAM_CONFIG',
+                    `In ctf@1 mode, Depth-1 worker "${member.id}" must provide a non-empty workSubpath`,
+                  );
+                }
+              }
+            }
+          }
+          if (teamHint) validateTeamHintConfig(teamHint);
+          if (
+            input.config?.modeRef !== undefined &&
+            !matchesModeSelector(input.config.modeRef, activeMode.ref, availableModes)
+          )
+            throw new RuntimeError(
+              'MODE_MISMATCH',
+              `Host is running in mode ${activeMode.ref}; cannot submit run for mode ${input.config.modeRef}`,
+            );
+          const { planner: _ignoredPlanner, ...restInputConfig } = input.config ?? {};
+          const effectivePermissionMode =
+            input.permissionMode ?? toolLayers.permissionMode ?? defaults?.permission_mode;
+          const selectedConfig: RunConfig = {
+            ...resolveRunDefaults(
+              model,
+              defaultToolSet !== '1'
+                ? {
+                    tool_set_version: defaultToolSet,
+                    ...defaults,
+                  }
+                : defaults,
+              {
+                capabilities: resolvedModel.capabilities,
+                ...(profileReasoningEffort ? { profileReasoningEffort } : {}),
+                modeBudget,
+              },
+            ),
+            ...restInputConfig,
+            modeRef: activeMode.ref,
+            ...(activeMode.team?.maxDepth !== undefined ? { teamMaxDepth: activeMode.team.maxDepth } : {}),
+            ...(activeMode.team?.asyncCoordinator !== undefined
+              ? { teamAsyncCoordinator: activeMode.team.asyncCoordinator }
+              : {}),
+            ...(activeMode.team?.coordinatorPollIntervalMs !== undefined
+              ? { coordinatorPollIntervalMs: activeMode.team.coordinatorPollIntervalMs }
+              : {}),
+            ...(activeMode.team?.workerSoftCheckpointMs !== undefined
+              ? { workerSoftCheckpointMs: activeMode.team.workerSoftCheckpointMs }
+              : {}),
+            ...(activeMode.team?.maxActiveDepth1 !== undefined
+              ? { teamMaxActiveDepth1: activeMode.team.maxActiveDepth1 }
+              : {}),
+            ...(activeMode.team?.maxConcurrency !== undefined
+              ? { teamMaxConcurrency: activeMode.team.maxConcurrency }
+              : {}),
+            model,
+            ...(effectivePermissionMode
+              ? { policyVersion: interactiveToolPolicies[effectivePermissionMode] }
+              : {}),
+            ...(team ? { team } : {}),
+            ...(teamHint ? { teamHint } : {}),
+            providerBinding: resolvedModel.binding,
+          };
+          if (!effectivePermissionMode && isInteractiveToolPolicy(selectedConfig.policyVersion))
+            throw new RuntimeError('INVALID_CONFIG', 'Select interactive tool permissions explicitly');
+          const dataReview = selectedConfig.toolSetVersion === dataReviewToolSet;
+          if (dataReview && (team || teamHint || input.skillRefs?.length || input.config?.modeRef))
+            throw new RuntimeError('INVALID_CONFIG', 'Data review accepts only its built-in tools');
+          const withContext: RunConfig = dataReview
+            ? { ...selectedConfig, continuation: { enabled: false } }
+            : {
+                ...selectedConfig,
+                ...(await freezeContextExtensions(root, activeMode, catalog?.skills, input.skillRefs)),
+              };
+          if (input.workingDirectoryUri) await checkWorkingDirectory(input.workingDirectoryUri);
+          saturnModel.requireActive(model);
+          resolveFrozenModel(withContext);
+          for (const key of Object.keys(hardLimits) as (keyof typeof hardLimits)[]) {
+            const value = withContext.limits[key];
+            if (value !== undefined && value > hardLimits[key])
+              throw new RuntimeError('INVALID_CONFIG', 'Run limits exceed hard maximum');
+          }
+          const prepareAgentConfig = (
+            config: RunConfig,
+            role: 'main' | 'worker' | 'planner',
+            agentSessionId: AgentSessionId,
+          ): RunConfig => {
+            const effectiveRole = role === 'main' ? primaryRole(config) : role;
+            const { bindings, toolSnapshot } = freezeContributions(config, {
+              role: effectiveRole,
+              agentSessionId,
+            });
+            const derived = role === 'worker' ? [] : freezeDerived(config, bindings);
+            return {
+              ...(role === 'worker' ? resolveWorkerReasoning(config, resolvedModel.capabilities) : config),
+              ...(toolSnapshot ? { toolSnapshot } : {}),
+              pluginBindings: {
+                ...bindings,
+                modelProvider: {
+                  profileRef: model.profileRef,
+                  providerId: resolvedModel.binding.profileId,
+                  revision: resolvedModel.binding.profileRevision,
+                  compatibilityKey: resolvedModel.binding.compatibilityKey,
+                },
+                ...(derived.length ? { derived } : {}),
+              },
+            };
+          };
+          // Legacy receipts hash the resolved command, including its main Agent's bindings.
+          const previousMain = previous?.events.find((event) => event.type === 'run.agent.attached');
+          const result = (await admission.handle(
+            commandId,
+            {
+              type: 'run.submit',
+              input: {
+                workspaceId: input.workspaceId,
+                sessionId: input.sessionId,
+                content: input.content,
+                config: previousMain
+                  ? prepareAgentConfig(withContext, 'main', previousMain.payload.membership.agentSessionId)
+                  : withContext,
+                ...(input.workingDirectoryUri ? { workingDirectoryUri: input.workingDirectoryUri } : {}),
+              },
+            },
+            previous ? undefined : identity,
+            prepareAgentConfig,
+          )) as Pick<HostCommandResults['run.submit'], 'runId' | 'turnId'>;
+          if (!previous) schedule(result.runId);
+          return { runId: result.runId, turnId: result.turnId };
+        });
+      }
+      case 'run.steer':
+        await loop.steer(commandId, command);
+        return { runId: command.runId, accepted: true } satisfies HostCommandResults['run.steer'];
+      case 'run.cancel': {
+        return withRun<HostCommandResults['run.cancel']>(command.runId, async () => {
+          const { work } = await loop.requestCancel(command.runId, commandId, command.reason);
+          clearTimeout(deadlines.get(command.runId));
+          deadlines.delete(command.runId);
+          const done = lifecycle.trackRun(command.runId);
+          track(
+            work.then(() => cleanupRunProcesses(command.runId, 'cancelled')).finally(done),
+            command.runId,
+          );
+          return { runId: command.runId, cursor: await store.head() };
+        });
+      }
+      case 'run.resume': {
+        return withRun<HostCommandResults['run.resume']>(command.runId, async () => {
+          const previous = await store.receipt(commandId);
+          const identity = { version: 2 as const, hash: hash({ version: 2, command }) };
+          const created = previous?.events.find((event) => event.type === 'run.created');
+          if (created) {
+            if (created.metadata.commandHash !== identity.hash)
+              throw new RuntimeError('IDEMPOTENCY_CONFLICT', 'command ID already has another hash');
+            return { runId: created.payload.runId, cursor: await store.head() };
+          }
+          const { runId } = command;
+          const state = await store.stateReader.run(runId);
+          if (state.status === 'failed') {
+            const { route, config: original, workingDirectory } = await store.environmentReader.load(runId);
+            if (original.modeRef && !matchesModeSelector(original.modeRef, activeMode.ref, availableModes))
+              throw new RuntimeError(
+                'MODE_MISMATCH',
+                `Host is running in mode ${activeMode.ref}; checkpoint run belongs to mode ${original.modeRef}`,
+              );
+            const terminal = (await store.receipt(`run:${runId}:terminal`))?.events.find(
+              (event) => event.type === 'run.failed',
+            );
+            const checkpoint = terminal?.payload.error.checkpoint;
+            if (!checkpoint)
+              throw new RuntimeError('INVALID_TRANSITION', 'This Run has no resumable checkpoint');
+            const surface = await store.surfaceReader.read(route.agentSessionId);
+            const originalInput = surface.items.find(
+              ({ message }) => message.id === checkpoint.originalInputId,
+            )?.message;
+            if (originalInput?.role !== 'user')
+              throw new RuntimeError('INVALID_HISTORY', 'Checkpoint input is missing');
+            await verifyConfigVersions(original);
+            saturnModel.verifyCheckpointCredential(original);
+            await checkWorkingDirectory(workingDirectory);
+            const result = (await admission.handle(
+              commandId,
+              {
+                type: 'run.submit',
+                input: {
+                  workspaceId: route.workspaceId,
+                  sessionId: route.sessionId,
+                  workingDirectoryUri: workingDirectory,
+                  config: { ...original, checkpoint },
+                  content: originalInput.content,
+                },
+              },
+              identity,
+              (config, role, agentSessionId) =>
+                role === 'worker'
+                  ? resolveWorkerReasoning(
+                      configForDerivedAgent(config, role, agentSessionId),
+                      config.workerReasoningEffort ? resolveFrozenModel(config).capabilities : undefined,
+                    )
+                  : config,
+            )) as Pick<HostCommandResults['run.submit'], 'runId'>;
+            schedule(result.runId);
+            return { runId: result.runId, cursor: await store.head() };
+          }
+          if (state.pluginBlock) {
+            await loop.checkPluginVersions(runId);
+            if (state.status === 'paused') {
+              try {
+                await loop.resume(runId, commandId);
+              } catch (error) {
+                if (
+                  !(error instanceof RuntimeError) ||
+                  error.code !== 'RUN_BLOCKED' ||
+                  !state.unresolvedCallIds.length
+                )
+                  throw error;
+                await recoverRuns([runId]);
+                return { runId, cursor: await store.head() };
+              }
+            }
+          } else await loop.resume(runId, commandId);
+          schedule(runId);
+          return { runId: command.runId, cursor: await store.head() };
+        });
+      }
+      case 'tool.approval.resolve': {
+        const call = await store.toolReader.read(command.decision.toolCallId);
+        return withRun(call.runId, async () => {
+          await executor.resolveApproval(command.decision, commandId, command.resume);
+          if (command.resume !== false)
+            await maybeResume(call.runId, `approval:${command.decision.approvalId}:resume`);
+          return {
+            approvalId: command.decision.approvalId,
+            cursor: await store.head(),
+          } satisfies HostCommandResults['tool.approval.resolve'];
+        });
+      }
+      case 'tool.reconcile': {
+        const call = await store.toolReader.read(command.toolCallId);
+        return withRun(call.runId, async () => {
+          await executor.reconcile(command.toolCallId, command.decision, commandId);
+          await maybeResume(call.runId, `reconcile:${commandId}:resume`);
+          return {
+            toolCallId: command.toolCallId,
+            cursor: await store.head(),
+          } satisfies HostCommandResults['tool.reconcile'];
+        });
+      }
+      case 'session.query':
+        return (await store.sessionDetails(command.sessionId)) as unknown as JsonValue;
+      case 'session.btw': {
+        const signal = requestSignal ? AbortSignal.any([requestSignal, stop.signal]) : stop.signal;
+        signal.throwIfAborted();
+        const { sessionId, agentSessionId, question } = command;
+        const details = await store.sessionDetails(sessionId);
+        if (details.id !== sessionId)
+          throw new RuntimeError('NOT_FOUND', 'Agent session does not belong to the requested session');
+        if (!details.latestRun)
+          throw new RuntimeError('BTW_NO_CONTEXT', 'The session has no conversation to ask about');
+        const { route, config } = await environment
+          .load(details.latestRun.id as RunId, agentSessionId)
+          .catch(async (error: unknown) => {
+            if (!agentSessionId || !(error instanceof RuntimeError) || error.code !== 'NOT_FOUND')
+              throw error;
+            const satellite = await store.sessionDetails(agentSessionId as string as SessionId);
+            if (satellite.member?.parentSessionId !== sessionId || !satellite.latestRun) throw error;
+            return environment.load(satellite.latestRun.id as RunId, agentSessionId);
+          });
+        const { runId } = route;
+        const snapshot = await store.contextReader.read(route.agentSessionId, runId);
+        const turn = snapshot.surface.items
+          .filter((item) => item.active && item.message.runId === runId)
+          .at(-1);
+        if (!turn)
+          throw new RuntimeError('BTW_NO_CONTEXT', 'The agent has no committed conversation to ask about');
+        const turnId = turn.message.turnId;
+        const previous = (await store.stateReader.modelAttempts(turnId))
+          .filter(({ request }) => request.context.surfaceSeq + 2 <= snapshot.surface.lastStreamSeq)
+          .at(-1)?.request;
+        signal.throwIfAborted();
+        const assembly = await composer.assembleSideContext(
+          { ...route, turnId, config, signal },
+          snapshot,
+          previous,
+        );
+        return answerSideQuestion(
+          { gateway, hash, signal, requestId: randomUUID() as RequestId },
+          { assembly, config, route, turnId, question },
+        );
+      }
+      case 'session.list':
+        return (await store.sessionList(command)) as unknown as JsonValue;
+      case 'session.export': {
+        const { platformCredentials, ...page } = await store.sessionExport(command);
+        const exportSecrets = [...secrets, ...platformCredentials];
+        return {
+          ...page,
+          records: page.records.map((record) => ({
+            ...record,
+            payload: redactExportValue(record.payload, exportSecrets) as JsonValue,
+          })),
+        } as unknown as JsonValue;
+      }
+      case 'session.usage': {
+        const usage = await store.sessionUsage(command.sessionId);
+        const targetModel = usage.model ?? saturnModel.defaultModel;
+        let contextWindow: number | undefined;
+        if (targetModel) {
+          try {
+            contextWindow = saturnModel.providers.resolve(targetModel).capabilities.contextWindow;
+          } catch {
+            // Model may no longer be registered; omit contextWindow cleanly.
+          }
+        }
+        const latestRunId = (await store.sessionDetails(command.sessionId).catch(() => undefined))?.latestRun
+          ?.id;
+        let liveOutputTokensPerSec: number | undefined;
+        if (latestRunId) {
+          const mainEnv = await store.environmentReader.load(latestRunId as RunId).catch(() => undefined);
+          if (mainEnv) {
+            liveOutputTokensPerSec = liveProgress.sessionMetrics(
+              mainEnv.route.agentSessionId,
+            )?.outputTokensPerSec;
+          }
+        }
+        const report = {
+          ...usage,
+          ...(targetModel ? { modelId: targetModel.modelId } : {}),
+          ...(contextWindow !== undefined ? { contextWindow } : {}),
+          ...(targetModel ? saturnModel.pricingForModel(targetModel) : {}),
+          ...(liveOutputTokensPerSec !== undefined
+            ? {
+                latest: {
+                  inputTokens: usage.latest?.inputTokens ?? 0,
+                  cachedInputTokens: usage.latest?.cachedInputTokens ?? 0,
+                  outputTokens: usage.latest?.outputTokens ?? 0,
+                  reasoningTokens: usage.latest?.reasoningTokens ?? 0,
+                  outputTokensPerSec: liveOutputTokensPerSec,
+                },
+              }
+            : {}),
+        } satisfies SessionUsageReport;
+        return report as unknown as JsonValue;
+      }
+      case 'session.history': {
+        const started = performance.now();
+        const page = await store.sessionHistory(command);
+        if (!command.before)
+          logger.info(
+            {
+              sessionId: command.sessionId,
+              historyFirstPageMs: Math.round(performance.now() - started),
+            },
+            'Session history loaded',
+          );
+        return page;
+      }
+      case 'session.history.message':
+        return await store.sessionHistory(command);
+      case 'run.model': {
+        const { config } = await store.environmentReader.load(command.runId);
+        return saturnModel.modelDisplay(config.model, config.responses.reasoning?.effort);
+      }
+      case 'run.query': {
+        const details = (await store.runDetails(command.runId)) satisfies RunQueryResult;
+        return details as unknown as JsonValue;
+      }
+      case 'team.query':
+      case 'team.inbox': {
+        const team = await store.stateReader.team?.(command.runId);
+        if (!team) throw new RuntimeError('TEAM_NOT_FOUND', 'Run has no team');
+        if (command.type === 'team.query') {
+          const { runId, concurrency, members, tasks } = team;
+          const { route } = await store.environmentReader.load(runId);
+          const result = {
+            runId,
+            sessionId: route.sessionId,
+            concurrency,
+            members,
+            tasks,
+          } satisfies TeamQueryResult;
+          return result as unknown as JsonValue;
+        }
+        const { memberId } = command;
+        if (memberId && !team.members.some((member) => member.id === memberId))
+          throw new RuntimeError('TEAM_MEMBER_NOT_FOUND', 'Unknown team member');
+        const inbox = memberId ? team.inbox.filter((message) => message.to === memberId) : team.inbox;
+        const result = { runId: team.runId, inbox } satisfies TeamInboxResult;
+        return result as unknown as JsonValue;
+      }
+      case 'run.progress':
+        return runProgress(store, command, liveProgress);
+      case 'run.timeline':
+        return runTimeline(store, command);
+      case 'surface.compact':
+        return compactSurface(
+          { ...dependencies, environment, surfaceReader: store.surfaceReader, gateway, logger },
+          commandId,
+          command,
+        );
+      case 'context.query': {
+        const { route } = await environment.load(command.runId);
+        const snapshot = await store.contextReader.read(route.agentSessionId, command.runId);
+        const result = {
+          generation: snapshot.generation,
+          throughPosition: snapshot.throughPosition,
+          surfaceSeq: snapshot.surface.lastStreamSeq,
+          pendingRequestIds: snapshot.surface.pendingRequestIds,
+          runState: snapshot.runState,
+          ...(snapshot.activeRequest
+            ? {
+                activeRequest: {
+                  id: snapshot.activeRequest.id,
+                  assemblyHash: snapshot.activeRequest.context.assemblyHash,
+                  selectedMessageIds: snapshot.activeRequest.context.selectedMessageIds,
+                },
+              }
+            : {}),
+        } satisfies HostCommandResults['context.query'];
+        return result as unknown as JsonValue;
+      }
+      default:
+        return admission.handle(commandId, command);
+    }
+  }
+}

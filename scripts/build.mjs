@@ -1,0 +1,135 @@
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  cpSync,
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { declaredDependencies, dependencyOrder, readWorkspacePackages } from './workspace-packages.mjs';
+
+const emittedFilePrefix = 'TSFILE: ';
+const compilerOutputFile = /(?:\.(?:[cm]?js|jsx)|\.d\.[cm]?ts)(?:\.map)?$/;
+
+function fileKey(filename) {
+  const absolute = path.resolve(filename);
+  return process.platform === 'win32' ? absolute.toLowerCase() : absolute;
+}
+
+function pruneCompilerOutputs(dist, emitted) {
+  const directories = [dist];
+  for (const directory of directories) {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const filename = path.join(directory, entry.name);
+      if (entry.isDirectory()) directories.push(filename);
+      else if (entry.isFile() && compilerOutputFile.test(entry.name) && !emitted.has(fileKey(filename))) {
+        rmSync(filename, { force: true });
+      }
+    }
+  }
+}
+
+function releaseFiles(dist) {
+  const files = new Map();
+  const directories = [dist];
+  for (const directory of directories) {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const filename = path.join(directory, entry.name);
+      if (entry.isDirectory() && !['node_modules', '.git'].includes(entry.name)) {
+        directories.push(filename);
+      } else if (entry.isFile() && !entry.name.startsWith('.env')) {
+        const relative = path.relative(dist, filename).split(path.sep).join('/');
+        files.set(relative, createHash('sha256').update(readFileSync(filename)).digest('hex'));
+      }
+    }
+  }
+  return Object.fromEntries(files);
+}
+
+const root = realpathSync(process.cwd());
+const packages = readWorkspacePackages(root);
+const releaseManifest = process.env.SATURN_RELEASE_BUILD_MANIFEST;
+const releaseOutputs = new Map();
+const compilerInputs = new Map();
+const compilerOutputs = new Set();
+const graph = new Map();
+for (const [name, { manifest }] of packages) {
+  graph.set(
+    name,
+    Object.keys(declaredDependencies(manifest)).filter((dependency) => packages.has(dependency)),
+  );
+}
+
+for (const name of dependencyOrder(graph)) {
+  const { dir } = packages.get(name);
+  const result = spawnSync(
+    process.execPath,
+    [
+      'node_modules/typescript/bin/tsc',
+      '-p',
+      path.join(dir, 'tsconfig.build.json'),
+      '--noEmitOnError',
+      '--listEmittedFiles',
+      ...(releaseManifest ? ['--listFiles'] : []),
+    ],
+    { stdio: ['inherit', 'pipe', 'inherit'], encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
+  );
+  const emitted = new Set();
+  for (const line of (result.stdout ?? '').split(/(?<=\n)/)) {
+    const filename = line.trimEnd();
+    if (filename.startsWith(emittedFilePrefix)) {
+      emitted.add(fileKey(filename.slice(emittedFilePrefix.length)));
+    } else if (
+      releaseManifest &&
+      path.isAbsolute(filename) &&
+      (result.status === 0 || existsSync(filename))
+    ) {
+      const relative = path.relative(root, filename);
+      const parts = relative.split(path.sep);
+      if (parts[0] !== '..' && !path.isAbsolute(relative) && !parts.includes('node_modules')) {
+        const key = fileKey(filename);
+        // Declarations produced by an earlier package in this build already have output evidence.
+        if (!compilerOutputs.has(key)) compilerInputs.set(key, parts.join('/'));
+      }
+    } else {
+      process.stdout.write(line);
+    }
+  }
+  if (result.error) throw result.error;
+  if (result.status !== 0) process.exit(result.status ?? 1);
+  const dist = path.join(dir, 'dist');
+  const prefix = fileKey(dist) + path.sep;
+  const builtDist =
+    [...emitted].some((filename) => filename.startsWith(prefix)) &&
+    lstatSync(dist, { throwIfNoEntry: false })?.isDirectory();
+  if (builtDist) pruneCompilerOutputs(dist, emitted);
+  if (name === '@saturn-universe/runtime-host') {
+    const builtinTarget = path.join(dist, 'builtin-plugins');
+    rmSync(builtinTarget, { recursive: true, force: true });
+    for (const plugin of ['saturn-plugin-ctf']) {
+      cpSync(path.join(root, 'plugins', plugin), path.join(builtinTarget, plugin), {
+        recursive: true,
+        filter: (src) => {
+          const base = path.basename(src);
+          return base !== 'node_modules' && base !== '.git' && !base.startsWith('.env');
+        },
+      });
+    }
+  }
+  if (releaseManifest) {
+    if (!builtDist) throw new Error(`Release build produced no compiler output for ${name}`);
+    for (const file of emitted) compilerOutputs.add(file);
+    releaseOutputs.set(name, releaseFiles(dist));
+  }
+}
+if (releaseManifest) {
+  const inputs = [...compilerInputs.values()].sort();
+  const outputs = Object.fromEntries(releaseOutputs);
+  writeFileSync(releaseManifest, JSON.stringify({ inputs, outputs }), { flag: 'wx' });
+}
+console.log(`Built ${packages.size} packages`);

@@ -1,0 +1,167 @@
+import { CliError } from './cli-diagnostics.js';
+import { compactionOptionUsage } from './compaction-command.js';
+import { reconciliationUsage } from './reconcile-command.js';
+
+interface HelpTopic {
+  readonly summary: string;
+  readonly actions: Readonly<Record<string, readonly [options: string, summary: string, example?: string]>>;
+}
+
+const topics: Readonly<Record<string, HelpTopic>> = {
+  provider: {
+    summary: '配置 AI 服务和默认模型',
+    actions: {
+      add: [
+        '[<provider>] [--base-url URL] [--protocol openai-responses|openai-chat|anthropic|gemini] [--models ID[,ID...]] [--default ID] [--api-key-stdin | --credential-ref env:NAME] [--no-probe] [--json]',
+        '连接服务商并选择默认模型。交互模式下可直接运行。',
+        'saturn provider add',
+      ],
+      list: ['[--json]', '列出已配置的服务和模型。'],
+      use: ['[<provider/model>]', '设置默认模型。'],
+      test: ['[<provider/model>]', '发送一条短消息测试模型。'],
+      remove: ['<provider> [--keep-config]', '移除服务或只移除密钥。'],
+    },
+  },
+  config: {
+    summary: '查看和检查配置',
+    actions: {
+      show: ['[--json]', '查看生效的配置。'],
+      check: ['[--json]', '检查当前工作区配置。'],
+      init: ['[--force] [--json]', '创建用户配置。'],
+    },
+  },
+  mcp: {
+    summary: '连接和管理外部工具',
+    actions: {
+      list: ['[--json]', '查看服务和连接状态。'],
+      get: ['<name> [--json]', '查看服务详情。'],
+      auth: ['<name> [--header NAME] [--json]', '通过隐藏输入更新 HTTP MCP 凭据并重新连接。'],
+      add: [
+        '[--scope user|project] [--transport stdio|http] [--env KEY=VAL ...] [--header "Key: Value" ...] <name> [--] <url-or-command> [args...]',
+        '添加 HTTP 服务或本地命令。',
+        'saturn mcp add example https://example.com/mcp',
+      ],
+      'add-json': [
+        "<name> '<json>' [--scope user|project] [--json]",
+        '从单条配置或 mcpServers 对象导入指定名称的服务。',
+      ],
+      remove: ['<name> [--scope user|project]', '移除服务。'],
+      trust: ['', '信任当前工作区的项目级 MCP 配置。'],
+      untrust: ['', '撤销对当前工作区 MCP 配置的信任。'],
+    },
+  },
+  skill: {
+    summary: '查看和管理技能',
+    actions: {
+      list: ['[--json]', '列出已安装的技能。'],
+      add: [
+        '<local-path | git-url | github:owner/repo[/subpath]> [--scope user|project] [--name <alias>] [--force] [--json]',
+        '从目录或仓库安装技能。',
+      ],
+      remove: ['<name> [--scope user|project] [--json]', '移除技能。'],
+    },
+  },
+  sandbox: {
+    summary: '查看和清理隔离环境',
+    actions: {
+      list: ['[--session <id>] [--json]', '查看隔离环境与磁盘占用。'],
+      clean: ['[--all | --older-than <hours>] [--session <id>] [--json]', '清理隔离环境。'],
+    },
+  },
+  session: {
+    summary: '查看或新建对话',
+    actions: {
+      list: ['[--json]', '查看最近的对话。'],
+      new: ['[--title <title>] [--json]', '新建对话。', 'saturn session new --title "New session"'],
+    },
+  },
+  run: {
+    summary: '查看和管理任务',
+    actions: {
+      list: ['[--json]', '查看最近 50 个对话各自的最后一项任务。'],
+      show: ['<id> [--json]', '查看任务详情。'],
+      attach: ['<id> [--json]', '跟踪任务进度。'],
+      wait: ['<id> [--timeout-ms <ms>] [--json]', '等待任务结束。'],
+      cancel: ['<id> [--json]', '取消任务。'],
+    },
+  },
+};
+
+export const help = [
+  'Saturn · 本地 AI 工作台',
+  '',
+  '  saturn                 打开工作台',
+  '  saturn provider add    连接 AI 服务',
+  '  saturn --session ID    打开已有对话',
+  '',
+  ...Object.entries(topics).map(([name, { summary }]) => '  saturn ' + name.padEnd(16) + summary),
+  '',
+  '运行 saturn help mcp 或 saturn mcp --help 查看命令用法。',
+  '脚本参数和退出码见 saturn --advanced-help。',
+].join('\n');
+
+export function hasHelpTopic(topic: string | undefined): topic is string {
+  return topic !== undefined && Object.hasOwn(topics, topic);
+}
+
+export function helpTarget(args: readonly string[]): string[] {
+  const [topic, action] = args;
+  if (!hasHelpTopic(topic)) return [];
+  return action && Object.hasOwn(topics[topic]!.actions, action) ? [topic, action] : [topic];
+}
+
+export function topicHelp(topic?: string, action?: string): string {
+  if (topic === undefined) return help;
+  if (!hasHelpTopic(topic)) throw new CliError('USAGE');
+  const { summary, actions } = topics[topic]!;
+  const command = `saturn ${topic}`;
+  if (action !== undefined) {
+    if (!Object.hasOwn(actions, action)) throw new CliError('USAGE');
+    const [options, description, example] = actions[action]!;
+    return [
+      description,
+      '',
+      `  ${command} ${action} ${options}`.trimEnd(),
+      ...(example ? ['', `示例  ${example}`] : []),
+    ].join('\n');
+  }
+  const width = Math.max(...Object.keys(actions).map((name) => name.length)) + 3;
+  return [
+    summary,
+    '',
+    ...Object.entries(actions).map(
+      ([name, [, description]]) => `  ${command} ${name.padEnd(width)}${description}`,
+    ),
+    '',
+    `运行 ${command} <子命令> --help 查看参数。`,
+  ].join('\n');
+}
+
+export const advancedHelp = [
+  '添加服务：saturn provider add 服务名 --base-url URL --models 模型 --api-key-stdin',
+  '也可用 --credential-ref env:变量名 引用已有密钥。--no-probe 跳过模型列表读取。',
+  '工作区选项：-C 目录。查询结果可使用 --json。',
+  '归档发行包：saturn backup --help / saturn restore --help。',
+  '运行观察：progress、attach、wait。单次命令可指定 --start-host。',
+  '幂等重试：--command-id ID。进度分页：--after CURSOR。',
+  '退出码：0 成功，1 请求被拒绝，2 参数错误，3 连接失败，4 任务失败，5 已取消，130 已退出观察。',
+  reconciliationUsage('reconcile RUN'),
+  'compact RUN ' + compactionOptionUsage,
+].join('\n');
+
+export function requestedHelp(args: readonly string[]): string | undefined {
+  const end = args.indexOf('--');
+  const options = args.slice(0, end < 0 ? args.length : end).filter((arg) => arg !== '--json');
+  const [head, second, third, ...extra] = options;
+  const isHelpFlag = (arg: string | undefined) => arg === '--help' || arg === '-h';
+  if (head === '--advanced-help' && options.length === 1) return advancedHelp;
+  if (head === 'help') {
+    if (extra.length) throw new CliError('USAGE');
+    return topicHelp(isHelpFlag(second) ? undefined : second, third);
+  }
+  if (isHelpFlag(head)) return help;
+  if (!hasHelpTopic(head)) return undefined;
+  if (isHelpFlag(second) || second === 'help') return topicHelp(head, second === 'help' ? third : undefined);
+  if (isHelpFlag(third)) return topicHelp(head, second);
+  return undefined;
+}

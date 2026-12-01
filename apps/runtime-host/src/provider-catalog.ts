@@ -1,0 +1,552 @@
+import { z } from 'zod';
+import { webSearchConfig } from './user-config.js';
+import type { WebSearchConfig } from './user-config.js';
+import { parse, stringify } from 'smol-toml';
+import {
+  DEFAULT_MODE_REF,
+  RuntimeError,
+  lookupModelMetadata,
+  normalizeProviderBaseUrl,
+  normalizeProviderProtocol,
+  providerProtocolInputs,
+  validateTeamConfig,
+  validateWorkSubpath,
+} from '@saturn-universe/core';
+import { credentialRefSchema, providerIdSchema } from '@saturn-universe/protocol';
+import type {
+  ModelCapabilities,
+  ModelPricing,
+  ModelRef,
+  ProviderProfile,
+  ProviderProtocol,
+  RunConfig,
+  RuntimeLimits,
+} from '@saturn-universe/core';
+import { maxShellTimeoutMs } from '@saturn-universe/tools';
+import { capabilities, defaultCapabilities } from './configuration.js';
+import { mcpServersSchema } from './mcp-configuration.js';
+import { modeDefinitionsSchema, skillDefinitionsSchema } from './context-extensions.js';
+import { configurationTable } from './plugin-configuration.js';
+import { configuredRunBudgetShape, resolveRunBudget, type ModeBudgetLayers } from './run-budget.js';
+
+const id = z.string().trim().min(1).max(200);
+const positive = z.number().int().positive().safe();
+const nonnegativeNumber = z.number().nonnegative().finite();
+const duplicateProfileName = 'Duplicate Provider profile name';
+const pricingSchema = z.strictObject({
+  input_per_million: nonnegativeNumber,
+  cached_input_per_million: nonnegativeNumber.optional(),
+  output_per_million: nonnegativeNumber,
+});
+export type ModelPricingConfig = ModelPricing;
+
+const codecVersion = z.union([z.literal(1), z.literal(2)]);
+const baseUrl = z.string().transform((value, ctx) => {
+  const url = normalizeProviderBaseUrl(value);
+  if (url !== undefined) return url;
+  ctx.addIssue({ code: 'custom', message: 'Invalid endpoint' });
+  return z.NEVER;
+});
+const profile = z
+  .strictObject({
+    provider_id: id,
+    revision: id,
+    codec_version: codecVersion,
+    base_url: baseUrl,
+    model_id: id,
+    credential_ref: credentialRefSchema,
+    default_reasoning_effort: id.optional(),
+    capabilities: capabilities.optional(),
+    pricing: pricingSchema.optional(),
+  })
+  .refine((value) => value.codec_version !== 2 || value.revision !== '1');
+
+export const hardLimits: Required<RuntimeLimits> = {
+  maxModelAttempts: 10000,
+  maxToolCalls: 10000,
+  maxSteps: 20000,
+  maxTotalTokens: 10000000,
+  subagentMaxModelAttempts: 10000,
+  wallTimeMs: 86400000,
+  subagentWallTimeMs: 86400000,
+  modelTimeoutMs: 600000,
+  streamIdleTimeoutMs: 600000,
+  requestTotalTimeoutMs: 600000,
+  toolTimeoutMs: 600000,
+  shellTimeoutMs: maxShellTimeoutMs,
+  maxParallelTools: 64,
+};
+const runDefaults = z.strictObject({
+  mode_ref: id.optional(),
+  permission_mode: z.enum(['strict', 'default', 'full']).optional(),
+  policy_version: id.optional(),
+  tool_set_version: id.optional(),
+  planner: z.enum(['auto', 'off']).optional(),
+  search: z.enum(['selective', 'off']).optional(),
+  reasoning_effort: id.optional(),
+  worker_reasoning_effort: id.optional(),
+  reasoning_summary: z.enum(['auto', 'concise', 'detailed']).optional(),
+  ...configuredRunBudgetShape(hardLimits),
+  model_timeout_ms: positive.max(hardLimits.modelTimeoutMs).optional(),
+  model_idle_timeout_ms: positive.max(hardLimits.streamIdleTimeoutMs).optional(),
+  model_total_timeout_ms: positive.max(hardLimits.requestTotalTimeoutMs).optional(),
+  tool_timeout_ms: positive.max(hardLimits.toolTimeoutMs).optional(),
+  max_parallel_tools: positive.max(hardLimits.maxParallelTools).optional(),
+});
+const teamPresetSchema = z.strictObject({
+  concurrency: positive.max(16).optional(),
+  members: z
+    .array(
+      z.strictObject({
+        id,
+        parent: id,
+        task: z.string().trim().min(1),
+        sandbox_profile: z.enum(['default', 'readonly', 'build']).optional(),
+        work_subpath: z.string().trim().min(1).max(512).optional(),
+      }),
+    )
+    .min(1)
+    .max(15),
+});
+const modelOverride = z.strictObject({
+  context_window: positive.optional(),
+  max_output_tokens: positive.optional(),
+  default_reasoning_effort: id.optional(),
+  reasoning_model: z.boolean().optional(),
+  reasoning_efforts: z.array(id).optional(),
+  tools: z.boolean().optional(),
+  parallel_tool_calls: z.boolean().optional(),
+  streaming: z.boolean().optional(),
+  images: z.boolean().optional(),
+  pricing: pricingSchema.partial().optional(),
+});
+const provider = z
+  .strictObject({
+    base_url: baseUrl,
+    protocol: z.enum(providerProtocolInputs).transform(normalizeProviderProtocol).optional(),
+    credential_ref: credentialRefSchema,
+    models: z.array(id.regex(/^[^\u0000-\u001f\u007f]+$/)).min(1),
+    revision: id.optional(),
+    codec_version: codecVersion.optional(),
+    default_reasoning_effort: id.optional(),
+    model_overrides: configurationTable(id, modelOverride).optional(),
+  })
+  .refine((value) => value.codec_version !== 2 || (value.revision ?? '1') !== '1');
+
+const catalogSchema = z.strictObject({
+  version: z.literal(1),
+  default_profile: id.optional(),
+  profiles: z.record(id, profile).optional(),
+  providers: configurationTable(providerIdSchema, provider).optional(),
+  task_profiles: z.record(id, id).optional(),
+  run_defaults: runDefaults.optional(),
+  workspace_tools: z.boolean().optional(),
+  web_search: webSearchConfig.optional(),
+  mcp_servers: mcpServersSchema.optional(),
+  trusted_mcp_workspaces: z.array(z.string().trim().min(1).max(4096)).max(256).optional(),
+  modes: modeDefinitionsSchema.optional(),
+  skills: skillDefinitionsSchema.optional(),
+  team_presets: z.record(id, teamPresetSchema).optional(),
+  counter: z
+    .strictObject({
+      approval: z.enum(['allow', 'ask', 'deny']),
+      reconcile: z.boolean().optional(),
+      holdAfterApply: z.boolean().optional(),
+    })
+    .optional(),
+});
+export interface ProviderProfileConfig {
+  readonly name: string;
+  readonly providerId: string;
+  readonly revision: string;
+  readonly codecVersion: 1 | 2;
+  readonly baseURL: string;
+  readonly modelId: string;
+  readonly protocol?: ProviderProtocol;
+  readonly credentialRef: string;
+  readonly defaultReasoningEffort?: string;
+  readonly capabilities?: ModelCapabilities;
+  readonly pricing?: ModelPricingConfig;
+  readonly pricingSource?: 'builtin';
+}
+export interface ProviderCatalog {
+  readonly profiles: readonly ProviderProfileConfig[];
+  readonly defaultProfile?: string;
+  readonly providers?: Readonly<Record<string, z.output<typeof provider>>>;
+  readonly taskProfiles: Readonly<Record<string, string>>;
+  readonly runDefaults?: z.output<typeof runDefaults>;
+  readonly workspaceTools?: boolean;
+  readonly webSearch?: WebSearchConfig;
+  readonly mcpServers?: z.output<typeof mcpServersSchema>;
+  readonly trustedMcpWorkspaces?: readonly string[];
+  readonly modes?: z.output<typeof modeDefinitionsSchema>;
+  readonly skills?: z.output<typeof skillDefinitionsSchema>;
+  readonly teamPresets?: Readonly<Record<string, z.output<typeof teamPresetSchema>>>;
+  readonly counter?: z.output<typeof catalogSchema>['counter'];
+}
+export function parseProviderCatalog(value: unknown): ProviderCatalog {
+  const parsed = catalogSchema.safeParse(value);
+  if (!parsed.success) throw invalid();
+  const data = parsed.data;
+  for (const preset of Object.values(data.team_presets ?? {})) {
+    validateTeamConfig({
+      ...(preset.concurrency !== undefined ? { concurrency: preset.concurrency } : {}),
+      members: preset.members.map((m) => ({
+        id: m.id,
+        parent: m.parent,
+        task: m.task,
+        ...(m.sandbox_profile ? { sandboxProfile: m.sandbox_profile } : {}),
+        ...(m.work_subpath ? { workSubpath: validateWorkSubpath(m.work_subpath) } : {}),
+      })),
+    });
+  }
+  const profiles = Object.entries(data.profiles ?? {}).map(([name, value]): ProviderProfileConfig => {
+    return {
+      name,
+      providerId: value.provider_id,
+      revision: value.revision,
+      codecVersion: value.codec_version,
+      baseURL: value.base_url,
+      modelId: value.model_id,
+      credentialRef: value.credential_ref,
+      ...(value.default_reasoning_effort ? { defaultReasoningEffort: value.default_reasoning_effort } : {}),
+      ...(value.capabilities ? { capabilities: value.capabilities } : {}),
+      ...(value.pricing
+        ? {
+            pricing: {
+              inputPerMillion: value.pricing.input_per_million,
+              ...(value.pricing.cached_input_per_million !== undefined
+                ? { cachedInputPerMillion: value.pricing.cached_input_per_million }
+                : {}),
+              outputPerMillion: value.pricing.output_per_million,
+            },
+          }
+        : {}),
+    };
+  });
+  for (const [providerId, value] of Object.entries(data.providers ?? {})) {
+    if (
+      `${providerId}@${value.revision ?? '1'}`.length > 200 ||
+      Object.keys(value.model_overrides ?? {}).some((model) => !value.models.includes(model))
+    )
+      throw invalid();
+    for (const modelId of value.models) profiles.push(expandProfile(providerId, modelId, value));
+  }
+  if (!data.providers && !data.profiles) throw invalid();
+  const names = new Set<string>();
+  const identities = new Set<string>();
+  const revisions = new Map<string, string>();
+  for (const p of profiles) {
+    if (names.has(p.name)) throw invalid(duplicateProfileName);
+    names.add(p.name);
+    const identity = JSON.stringify([p.providerId, p.revision, p.modelId, p.codecVersion]);
+    if (identities.has(identity)) throw invalid();
+    identities.add(identity);
+    const revisionRef = `${p.providerId}@${p.revision}`;
+    const binding = JSON.stringify([
+      p.baseURL,
+      p.credentialRef,
+      p.codecVersion,
+      p.protocol ?? 'openai-responses',
+    ]);
+    if (revisions.has(revisionRef) && revisions.get(revisionRef) !== binding) throw invalid();
+    revisions.set(revisionRef, binding);
+  }
+  if (
+    (profiles.length
+      ? !data.default_profile || !names.has(data.default_profile)
+      : data.default_profile !== undefined) ||
+    Object.values(data.task_profiles ?? {}).some((name) => !names.has(name))
+  )
+    throw invalid();
+
+  const result: ProviderCatalog = {
+    profiles,
+    ...(data.default_profile ? { defaultProfile: data.default_profile } : {}),
+    ...(data.providers ? { providers: data.providers } : {}),
+    taskProfiles: data.task_profiles ?? {},
+    ...(data.run_defaults ? { runDefaults: data.run_defaults } : {}),
+    ...(data.workspace_tools === undefined ? {} : { workspaceTools: data.workspace_tools }),
+    ...(data.web_search ? { webSearch: data.web_search } : {}),
+    ...(data.mcp_servers ? { mcpServers: data.mcp_servers } : {}),
+    ...(data.trusted_mcp_workspaces ? { trustedMcpWorkspaces: data.trusted_mcp_workspaces } : {}),
+    ...(data.modes ? { modes: data.modes } : {}),
+    ...(data.skills ? { skills: data.skills } : {}),
+    ...(data.team_presets ? { teamPresets: data.team_presets } : {}),
+    ...(data.counter ? { counter: data.counter } : {}),
+  };
+  return result;
+}
+function expandProfile(
+  providerId: string,
+  modelId: string,
+  value: z.output<typeof provider>,
+): ProviderProfileConfig {
+  const name = `${providerId}/${modelId}`;
+  if (name.length > 200) throw invalid();
+  const model = lookupModelMetadata(modelId);
+  const override = Object.hasOwn(value.model_overrides ?? {}, modelId)
+    ? value.model_overrides?.[modelId]
+    : undefined;
+  const reasoningModel =
+    override?.reasoning_model ?? model?.reasoningModel ?? Boolean(override?.reasoning_efforts?.length);
+  const tools = override?.tools ?? model?.tools ?? defaultCapabilities.tools;
+  const parallelToolCalls = override?.parallel_tool_calls ?? (tools && (model?.parallelToolCalls ?? false));
+  const protocol = value.protocol ?? 'openai-responses';
+  const input = override?.pricing?.input_per_million ?? model?.pricing.inputPerMillion;
+  const output = override?.pricing?.output_per_million ?? model?.pricing.outputPerMillion;
+  const cached = override?.pricing?.cached_input_per_million ?? model?.pricing.cachedInputPerMillion;
+  if (override?.pricing && (input === undefined || output === undefined)) throw invalid();
+  const effort = override?.default_reasoning_effort ?? value.default_reasoning_effort;
+  return {
+    name,
+    providerId,
+    revision: value.revision ?? '1',
+    codecVersion: value.codec_version ?? 1,
+    baseURL: value.base_url,
+    modelId,
+    credentialRef: value.credential_ref,
+    protocol,
+    ...(effort ? { defaultReasoningEffort: effort } : {}),
+    capabilities: {
+      ...defaultCapabilities,
+      contextWindow: override?.context_window ?? model?.contextWindow ?? defaultCapabilities.contextWindow,
+      maxOutputTokens:
+        override?.max_output_tokens ?? model?.maxOutputTokens ?? defaultCapabilities.maxOutputTokens,
+      tools,
+      parallelToolCalls,
+      streaming: override?.streaming ?? model?.streaming ?? defaultCapabilities.streaming,
+      images: override?.images ?? model?.images ?? defaultCapabilities.images,
+      responses: {
+        ...defaultCapabilities.responses,
+        reasoningModel,
+        reasoningEfforts: reasoningModel
+          ? (override?.reasoning_efforts ?? model?.reasoningEfforts ?? [])
+          : [],
+        parallelToolCallsParameter: protocol !== 'gemini' && parallelToolCalls,
+      },
+    },
+    ...(input !== undefined && output !== undefined
+      ? {
+          pricing: {
+            inputPerMillion: input,
+            outputPerMillion: output,
+            ...(cached === undefined ? {} : { cachedInputPerMillion: cached }),
+          },
+          ...(model && !Object.keys(override?.pricing ?? {}).length
+            ? { pricingSource: 'builtin' as const }
+            : {}),
+        }
+      : {}),
+  };
+}
+
+export function parseProviderToml(text: string): ProviderCatalog {
+  try {
+    return parseProviderCatalog(parse(text));
+  } catch (error) {
+    if (error instanceof RuntimeError && error.message === duplicateProfileName) throw error;
+    throw invalid();
+  }
+}
+export function formatProviderCatalog(catalog: ProviderCatalog): string {
+  const profiles = Object.fromEntries(
+    catalog.profiles
+      .filter((p) => p.protocol === undefined)
+      .map((p) => [
+        p.name,
+        {
+          provider_id: p.providerId,
+          revision: p.revision,
+          codec_version: p.codecVersion,
+          base_url: p.baseURL,
+          model_id: p.modelId,
+          credential_ref: p.credentialRef,
+          ...(p.defaultReasoningEffort ? { default_reasoning_effort: p.defaultReasoningEffort } : {}),
+          ...(p.capabilities ? { capabilities: p.capabilities } : {}),
+          ...(p.pricing
+            ? {
+                pricing: {
+                  input_per_million: p.pricing.inputPerMillion,
+                  ...(p.pricing.cachedInputPerMillion !== undefined
+                    ? { cached_input_per_million: p.pricing.cachedInputPerMillion }
+                    : {}),
+                  output_per_million: p.pricing.outputPerMillion,
+                },
+              }
+            : {}),
+        },
+      ]),
+  );
+  return stringify({
+    version: 1,
+    ...(catalog.defaultProfile === undefined ? {} : { default_profile: catalog.defaultProfile }),
+    ...(catalog.providers ? { providers: catalog.providers } : {}),
+    ...(!catalog.providers || Object.keys(profiles).length ? { profiles } : {}),
+    task_profiles: catalog.taskProfiles,
+    ...(catalog.runDefaults ? { run_defaults: catalog.runDefaults } : {}),
+    ...(catalog.workspaceTools === undefined ? {} : { workspace_tools: catalog.workspaceTools }),
+    ...(catalog.webSearch ? { web_search: catalog.webSearch } : {}),
+    ...(catalog.mcpServers ? { mcp_servers: catalog.mcpServers } : {}),
+    ...(catalog.trustedMcpWorkspaces ? { trusted_mcp_workspaces: [...catalog.trustedMcpWorkspaces] } : {}),
+    ...(catalog.modes ? { modes: catalog.modes } : {}),
+    ...(catalog.skills ? { skills: catalog.skills } : {}),
+    ...(catalog.teamPresets ? { team_presets: catalog.teamPresets } : {}),
+    ...(catalog.counter ? { counter: catalog.counter } : {}),
+  });
+}
+export const profileModel = (p: ProviderProfileConfig): ModelRef => ({
+  providerId: p.providerId,
+  modelId: p.modelId,
+  profileRef: `${p.providerId}@${p.revision}`,
+});
+export function catalogRegistrations(catalog: ProviderCatalog): ProviderProfile[] {
+  const groups = new Map<string, ProviderProfile>();
+  for (const p of catalog.profiles) {
+    const ref = profileModel(p).profileRef;
+    const entry: ProviderProfile = {
+      id: p.providerId,
+      revision: p.revision,
+      protocol: p.protocol ?? 'openai-responses',
+      baseURL: p.baseURL,
+      apiKeyRef: p.credentialRef,
+      headers: {},
+      credentialScopeRef: p.credentialRef,
+      codecId: 'saturn-responses',
+      codecVersion: p.codecVersion,
+      models: { [p.modelId]: p.capabilities ?? defaultCapabilities },
+    };
+    const previous = groups.get(ref);
+    groups.set(ref, previous ? { ...previous, models: { ...previous.models, ...entry.models } } : entry);
+  }
+  return [...groups.values()];
+}
+export function selectProfile(
+  catalog: ProviderCatalog,
+  selection: { model?: ModelRef; profile?: string; entryProfile?: string; taskProfile?: string },
+): ProviderProfileConfig {
+  if (
+    (selection.profile && selection.model) ||
+    (selection.profile && selection.taskProfile) ||
+    (selection.model && selection.taskProfile)
+  )
+    throw invalid();
+  if (selection.taskProfile && !Object.hasOwn(catalog.taskProfiles, selection.taskProfile)) throw invalid();
+  if (
+    selection.entryProfile !== undefined &&
+    !catalog.profiles.some((p) => p.name === selection.entryProfile)
+  )
+    throw invalid();
+  const explicit = selection.profile;
+  const model = selection.model;
+  const byModel =
+    model &&
+    catalog.profiles.find((p) => {
+      const ref = profileModel(p);
+      return (
+        ref.providerId === model.providerId &&
+        ref.modelId === model.modelId &&
+        ref.profileRef === model.profileRef
+      );
+    });
+  if (model && !byModel) throw invalid();
+  const name =
+    explicit ??
+    (model
+      ? byModel!.name
+      : ((selection.taskProfile ? catalog.taskProfiles[selection.taskProfile] : undefined) ??
+        selection.entryProfile ??
+        catalog.defaultProfile));
+  const selected = catalog.profiles.find((p) => p.name === name);
+  if (!selected || (model && selected !== byModel)) throw invalid();
+  return selected;
+}
+export interface ResolveRunDefaultsOptions {
+  readonly capabilities?: ModelCapabilities;
+  readonly profileReasoningEffort?: string;
+  readonly modeBudget?: ModeBudgetLayers;
+}
+
+export function resolveRunDefaults(
+  model: ModelRef,
+  defaults?: ProviderCatalog['runDefaults'],
+  options?: ResolveRunDefaultsOptions,
+): RunConfig {
+  const reasoning = resolveDefaultReasoning(defaults, options);
+  return {
+    model,
+    modeRef: defaults?.mode_ref ?? DEFAULT_MODE_REF,
+    policyVersion: defaults?.policy_version ?? '1',
+    toolSetVersion: defaults?.tool_set_version ?? '1',
+    ...(defaults?.search ? { search: { mode: defaults.search } } : {}),
+    ...(defaults?.worker_reasoning_effort ? { workerReasoningEffort: defaults.worker_reasoning_effort } : {}),
+    responses: {
+      storage: 'local_stateless',
+      ...(reasoning ? { reasoning } : {}),
+    },
+    retry: { modelMaxAttemptsPerCall: 3, toolMaxAttemptsPerCall: 1, baseDelayMs: 2000, maxDelayMs: 5000 },
+    limits: {
+      ...resolveRunBudget(defaults, options?.modeBudget),
+      modelTimeoutMs: defaults?.model_timeout_ms ?? 300000,
+      ...(defaults?.model_idle_timeout_ms !== undefined
+        ? { streamIdleTimeoutMs: defaults.model_idle_timeout_ms }
+        : {}),
+      ...(defaults?.model_total_timeout_ms !== undefined
+        ? { requestTotalTimeoutMs: defaults.model_total_timeout_ms }
+        : {}),
+      toolTimeoutMs: defaults?.tool_timeout_ms ?? 30000,
+      ...(defaults?.tool_timeout_ms === undefined ? { shellTimeoutMs: maxShellTimeoutMs } : {}),
+      maxParallelTools: defaults?.max_parallel_tools ?? 4,
+    },
+  };
+}
+
+export function resolveWorkerReasoning(config: RunConfig, capabilities?: ModelCapabilities): RunConfig {
+  const effort = config.workerReasoningEffort;
+  const responses = capabilities?.responses;
+  if (!effort) return config;
+  if (effort === 'off' || effort === 'none') {
+    const { reasoning: _removed, ...restResponses } = config.responses;
+    return { ...config, responses: restResponses };
+  }
+  if (
+    !responses?.reasoningModel ||
+    (responses.reasoningEfforts.length > 0 && !responses.reasoningEfforts.includes(effort))
+  )
+    return config;
+  return {
+    ...config,
+    responses: { ...config.responses, reasoning: { ...config.responses.reasoning, effort } },
+  };
+}
+
+function resolveDefaultReasoning(
+  defaults?: ProviderCatalog['runDefaults'],
+  options?: ResolveRunDefaultsOptions,
+): RunConfig['responses']['reasoning'] | undefined {
+  const caps = options?.capabilities?.responses;
+  if (!caps?.reasoningModel) return undefined;
+  const supportedEfforts = caps.reasoningEfforts;
+  const requestedEffort = defaults?.reasoning_effort ?? options?.profileReasoningEffort;
+  if (requestedEffort === 'off' || requestedEffort === 'none') return undefined;
+  const effort =
+    requestedEffort && (!supportedEfforts.length || supportedEfforts.includes(requestedEffort))
+      ? requestedEffort
+      : !requestedEffort && supportedEfforts.length > 0
+        ? supportedEfforts.includes('high')
+          ? 'high'
+          : supportedEfforts.includes('medium')
+            ? 'medium'
+            : supportedEfforts[0]
+        : undefined;
+  const summary =
+    defaults?.reasoning_summary && caps.reasoningSummary ? defaults.reasoning_summary : undefined;
+  if (!effort && !summary) return undefined;
+  return {
+    ...(effort ? { effort } : {}),
+    ...(summary ? { summary } : {}),
+  };
+}
+function invalid(message = 'Invalid Provider configuration or selection'): RuntimeError {
+  return new RuntimeError('INVALID_CONFIG', message);
+}

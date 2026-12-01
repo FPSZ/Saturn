@@ -1,0 +1,441 @@
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { mkdtemp, readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, expect, it, vi } from 'vitest';
+import type { ToolContext } from '@saturn-universe/core';
+import { openMcpServer } from '../src/mcp.js';
+import { parameterHeaders } from '../src/mcp-headers.js';
+
+const program = fileURLToPath(new URL('./mcp-fixture.mjs', import.meta.url));
+const context = (signal = new AbortController().signal) => ({ signal }) as ToolContext;
+const cleanups: (() => Promise<void>)[] = [];
+afterEach(async () => {
+  for (const close of cleanups.splice(0).reverse()) await close();
+  vi.unstubAllEnvs();
+});
+
+it.each(['legacy', 'modern'])(
+  'discovers paginated %s stdio tools and preserves trusted permissions and process isolation',
+  async (era) => {
+    vi.stubEnv('M6_FIXTURE_TEST_SECRET', 'fixture-only');
+    const cwd = await mkdtemp(path.resolve('.tmp/mcp-stdio-'));
+    const log = path.join(cwd, 'operations.txt');
+    const config = {
+      transport: 'stdio' as const,
+      command: process.execPath,
+      args: [program, era, log],
+      tools: ['write', 'echo'],
+      readOnlyTools: ['echo'],
+    };
+    const mcp = await openMcpServer('demo', config, cwd);
+    cleanups.push(mcp.close);
+    expect(mcp.bindings.map(({ definition }) => [definition.name, definition.effects])).toEqual([
+      ['mcp_demo_echo', 'read'],
+      ['mcp_demo_write', 'read'],
+    ]);
+    const write = mcp.bindings[1]!;
+    expect(await write.handler.invoke({ text: '检查通过' }, context())).toMatchObject({
+      outcome: {
+        status: 'success',
+        content: [{ type: 'text', text: '检查通过' }],
+        data: { secretInherited: false },
+      },
+      effect: 'none',
+    });
+    const again = await openMcpServer('demo', { ...config, readOnlyTools: ['echo', 'write'] }, cwd);
+    cleanups.push(again.close);
+    expect(again.bindings[1]!.definition.version).not.toEqual(write.definition.version);
+    const records = (await readFile(log, 'utf8')).trim().split('\n');
+    expect(records.slice(0, era === 'modern' ? 3 : 5)).toEqual(
+      era === 'modern'
+        ? ['server/discover', 'tools/list', 'tools/list']
+        : ['server/discover', 'initialize', 'notifications/initialized', 'tools/list', 'tools/list'],
+    );
+    await mcp.close();
+    await mcp.close();
+  },
+);
+
+it('does not trust a destructive readOnlyHint annotation', async () => {
+  const cwd = await mkdtemp(path.resolve('.tmp/mcp-destructive-'));
+  const mcp = await openMcpServer(
+    'demo',
+    {
+      transport: 'stdio',
+      command: process.execPath,
+      args: [program, 'legacy', path.join(cwd, 'ops.log')],
+      tools: ['destructive'],
+    },
+    cwd,
+  );
+  cleanups.push(mcp.close);
+  expect(mcp.bindings[0]!.definition).toMatchObject({
+    effects: 'non_idempotent_write',
+    concurrency: 'serial_per_run',
+  });
+});
+
+it('preserves MCP tool error messages without marking non-read tools as unknown', async () => {
+  const cwd = await mkdtemp(path.resolve('.tmp/mcp-tool-error-'));
+  const mcp = await openMcpServer(
+    'demo',
+    {
+      transport: 'stdio',
+      command: process.execPath,
+      args: [program, 'legacy', path.join(cwd, 'ops.log')],
+      tools: ['error'],
+    },
+    cwd,
+  );
+  cleanups.push(mcp.close);
+  expect(mcp.bindings[0]!.definition.timeoutMs).toBe(60000);
+  expect(await mcp.bindings[0]!.handler.invoke({}, context())).toMatchObject({
+    effect: 'none',
+    outcome: {
+      status: 'error',
+      error: { code: 'MCP_TOOL_ERROR', message: expect.stringContaining('instance quota reached') },
+    },
+  });
+});
+
+it('cancels pending stdio requests and records uncertain writes without sending them again', async () => {
+  const cwd = await mkdtemp(path.resolve('.tmp/mcp-cancel-'));
+  const log = path.join(cwd, 'ops.txt');
+  const server = await openMcpServer(
+    'demo',
+    {
+      transport: 'stdio',
+      command: process.execPath,
+      args: [program, 'legacy', log],
+      tools: ['record', 'wait'],
+    },
+    cwd,
+  );
+  cleanups.push(server.close);
+  const wait = server.bindings.find((binding) => binding.definition.name === 'mcp_demo_wait')!;
+  const controller = new AbortController();
+  const waiting = wait.handler.invoke({}, context(controller.signal));
+  await vi.waitFor(async () => expect(await readFile(log, 'utf8')).toContain('tools/call'));
+  controller.abort();
+  expect(await waiting).toMatchObject({ effect: 'unknown' });
+  await vi.waitFor(async () => expect(await readFile(log, 'utf8')).toContain('notifications/cancelled'));
+  const write = server.bindings.find((binding) => binding.definition.name === 'mcp_demo_record')!;
+  expect(await write.handler.invoke({ drop: true }, context())).toMatchObject({ effect: 'unknown' });
+  expect((await readFile(log, 'utf8')).match(/tools\/call/g)).toHaveLength(2);
+});
+
+it.each([
+  { label: 'HTTP 400', status: 400 },
+  { label: 'HTTP 409', status: 409 },
+  { label: 'JSON-RPC -32602', rpcCode: -32602 },
+])('treats $label as an explicit MCP rejection', async ({ status, rpcCode }) => {
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const message = JSON.parse(body);
+    const respond = (result: unknown) =>
+      res
+        .writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }));
+    if (message.method === 'server/discover') {
+      res.writeHead(400).end();
+      return;
+    }
+    if (message.method === 'initialize') {
+      respond({
+        protocolVersion: '2025-11-25',
+        serverInfo: { name: 'fixture', version: '1' },
+        capabilities: { tools: {} },
+      });
+      return;
+    }
+    if (message.method === 'notifications/initialized') {
+      res.writeHead(202).end();
+      return;
+    }
+    if (message.method === 'tools/list') {
+      respond({ tools: [{ name: 'write', inputSchema: { type: 'object' } }] });
+      return;
+    }
+    if (message.method === 'tools/call') {
+      if (rpcCode !== undefined) {
+        res.writeHead(200, { 'content-type': 'application/json' }).end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: message.id,
+            error: { code: rpcCode, message: 'Invalid params' },
+          }),
+        );
+      } else res.writeHead(status!).end();
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  cleanups.push(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const address = server.address();
+  if (!address || typeof address === 'string') throw Error('Missing test listener');
+  const mcp = await openMcpServer(
+    'local',
+    { transport: 'http', url: `http://127.0.0.1:${address.port}/mcp` },
+    process.cwd(),
+  );
+  cleanups.push(mcp.close);
+  expect(await mcp.bindings[0]!.handler.invoke({}, context())).toMatchObject({
+    effect: 'none',
+    outcome: { status: 'error', error: { code: 'MCP_REQUEST_REJECTED' } },
+  });
+});
+
+it.each([
+  [401, 'invalid_token', 'auth_required', 'invalid_token'],
+  [403, 'insufficient_scope', 'forbidden', 'insufficient_scope'],
+  [401, 'private-body-value', 'auth_required', undefined],
+  [403, undefined, 'forbidden', undefined],
+] as const)(
+  'preserves HTTP %i and ignores private authentication diagnostics',
+  async (status, code, kind, errorCode) => {
+    const methods: string[] = [];
+    await using server = createServer(async (req, res) => {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      methods.push(JSON.parse(body).method);
+      res.writeHead(status, {
+        'www-authenticate': 'Bearer realm="private-challenge-value"',
+        'content-type': 'application/json',
+      });
+      res.end(
+        code ? JSON.stringify({ error: code, description: 'private-body-value' }) : '<private-body-value>',
+      );
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('No fixture address');
+    await expect(
+      openMcpServer('demo', { transport: 'http', url: `http://127.0.0.1:${address.port}` }, process.cwd()),
+    ).rejects.toMatchObject({
+      kind,
+      stage: 'server/discover',
+      httpStatus: status,
+      authScheme: 'Bearer',
+      errorCode,
+      message: ['server/discover', `HTTP ${status}`, 'Bearer', errorCode].filter(Boolean).join(' · '),
+    });
+    expect(methods).toEqual(['server/discover']);
+  },
+);
+
+it.each(['modern', 'legacy'])('uses JSON and fragmented HTTP SSE in %s mode', async (era) => {
+  const modern = era === 'modern';
+  const log: {
+    method: string;
+    session?: string;
+    version?: string;
+    name?: string;
+    header?: string;
+    meta?: string;
+  }[] = [];
+  const server = createServer(async (req, res) => {
+    if (req.method === 'DELETE') {
+      log.push({ method: 'DELETE', session: String(req.headers['mcp-session-id']) });
+      res.writeHead(204).end();
+      return;
+    }
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const m = JSON.parse(body);
+    log.push({
+      method: m.method,
+      session: String(req.headers['mcp-session-id']),
+      version: String(req.headers['mcp-protocol-version']),
+      name: String(req.headers['mcp-name']),
+      header: String(req.headers['mcp-param-label']),
+      meta: m.params?._meta?.['io.modelcontextprotocol/protocolVersion'],
+    });
+    const json = (result: unknown) =>
+      res
+        .writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ jsonrpc: '2.0', id: m.id, result }));
+    if (m.method === 'server/discover') {
+      if (!modern) {
+        res.writeHead(400).end();
+        return;
+      }
+      json({ supportedVersions: ['2026-07-28'], capabilities: { tools: {} } });
+      return;
+    }
+    if (m.method === 'initialize') {
+      res.setHeader('mcp-session-id', 'test-session');
+      json({
+        protocolVersion: '2025-11-25',
+        serverInfo: { name: 'fixture', version: '1' },
+        capabilities: { tools: {} },
+      });
+      return;
+    }
+    if (m.method === 'notifications/initialized') {
+      res.writeHead(202).end();
+      return;
+    }
+    if (m.method === 'tools/list') {
+      json({
+        tools: [
+          {
+            name: 'read',
+            inputSchema: {
+              type: 'object',
+              properties: { label: { type: 'string', 'x-mcp-header': 'Label' } },
+            },
+          },
+        ],
+      });
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+    res.write(
+      ': ping\r\n\r\nevent: message\r\ndata: ' +
+        JSON.stringify({ jsonrpc: '2.0', method: 'notifications/progress', params: {} }) +
+        '\r\n\r\n',
+    );
+    const event = Buffer.from(
+      'data: ' +
+        JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: '水星' }] } }) +
+        '\r\n\r\n',
+    );
+    const cut = event.indexOf(Buffer.from('水')) + 1;
+    res.write(event.subarray(0, cut));
+    setTimeout(() => res.write(event.subarray(cut)), 10);
+    // The client must consume the final event without waiting for EOF.
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  cleanups.push(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const address = server.address();
+  if (!address || typeof address === 'string') throw Error('Missing test listener');
+  const mcp = await openMcpServer(
+    'local',
+    { transport: 'http', url: 'http://127.0.0.1:' + address.port + '/mcp', readOnlyTools: ['read'] },
+    process.cwd(),
+  );
+  cleanups.push(mcp.close);
+  expect(await mcp.bindings[0]!.handler.invoke({ label: '月球' }, context())).toMatchObject({
+    effect: 'none',
+    outcome: { content: [{ text: '水星' }] },
+  });
+  const call = log.find((row) => row.method === 'tools/call')!;
+  expect(call).toMatchObject(
+    modern
+      ? {
+          session: 'undefined',
+          version: '2026-07-28',
+          name: 'read',
+          meta: '2026-07-28',
+          header: '=?base64?' + Buffer.from('月球').toString('base64') + '?=',
+        }
+      : { session: 'test-session', version: '2025-11-25', header: 'undefined' },
+  );
+  await mcp.close();
+  expect(log.some((row) => row.method === 'DELETE' && row.session === 'test-session')).toBe(!modern);
+});
+
+it('checks nested parameter header definitions and keeps optional values out of requests', () => {
+  const fields = parameterHeaders({
+    type: 'object',
+    properties: {
+      nested: { type: 'object', properties: { user: { type: 'string', 'x-mcp-header': 'User' } } },
+    },
+  });
+  expect(fields({ nested: {} })).toEqual({});
+  expect(fields({ nested: { user: 'x' } })).toEqual({ 'Mcp-Param-user': 'x' });
+  expect(() =>
+    parameterHeaders({ type: 'object', items: { type: 'string', 'x-mcp-header': 'Misplaced' } }),
+  ).toThrow();
+});
+
+it('reinitializes an expired HTTP session, checks frozen definitions and never repeats the uncertain write', async () => {
+  let sessions = 0;
+  let calls = 0;
+  let dropSession = true;
+  let revision = 'v1';
+  const server = createServer(async (req, res) => {
+    if (req.method === 'DELETE') {
+      res.writeHead(204).end();
+      return;
+    }
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const m = JSON.parse(body);
+    const respond = (result: unknown) =>
+      res
+        .writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ jsonrpc: '2.0', id: m.id, result }));
+    switch (m.method) {
+      case 'server/discover':
+        res.writeHead(400).end();
+        break;
+      case 'initialize':
+        res.setHeader('mcp-session-id', 'session-' + ++sessions);
+        respond({
+          protocolVersion: '2025-11-25',
+          serverInfo: { name: 'changes', version: '1' },
+          capabilities: { tools: {} },
+        });
+        break;
+      case 'notifications/initialized':
+        res.writeHead(202).end();
+        break;
+      case 'tools/list':
+        respond({ tools: [{ name: 'write', description: revision, inputSchema: { type: 'object' } }] });
+        break;
+      case 'tools/call':
+        calls++;
+        if (dropSession) {
+          dropSession = false;
+          res.writeHead(404).end();
+        } else respond({ content: [{ type: 'text', text: 'ok' }] });
+        break;
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  cleanups.push(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const address = server.address();
+  if (!address || typeof address === 'string') throw Error('Missing test listener');
+  const mcp = await openMcpServer(
+    'local',
+    { transport: 'http', url: 'http://127.0.0.1:' + address.port + '/mcp' },
+    process.cwd(),
+  );
+  cleanups.push(mcp.close);
+  const write = mcp.bindings[0]!.handler;
+  expect(await write.invoke({}, context())).toMatchObject({
+    effect: 'none',
+    outcome: { error: { code: 'MCP_REQUEST_REJECTED' } },
+  });
+  expect(calls).toBe(1);
+  expect(await write.invoke({}, context())).toMatchObject({ effect: 'applied' });
+  expect(sessions).toBe(2);
+  dropSession = true;
+  expect(await write.invoke({}, context())).toMatchObject({
+    effect: 'none',
+    outcome: { error: { code: 'MCP_REQUEST_REJECTED' } },
+  });
+  revision = 'v2';
+  expect(await write.invoke({}, context())).toMatchObject({
+    effect: 'none',
+    outcome: { error: { code: 'MCP_TOOL_UNAVAILABLE' } },
+  });
+  expect(sessions).toBe(3);
+  expect(calls).toBe(3);
+});

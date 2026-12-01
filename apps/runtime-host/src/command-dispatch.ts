@@ -1,0 +1,81 @@
+import { RuntimeError } from '@saturn-universe/core';
+import type { HostCommand, HostProtocolRequest, JsonValue } from '@saturn-universe/core';
+import type { HostCommandResults, HostStatusSnapshot, ProtocolReply } from '@saturn-universe/protocol';
+import { CommandQueue } from './ipc.js';
+
+type Lane = 'reads' | 'mutations' | 'sideQuestions';
+type QueuedCommand = Exclude<HostCommand['type'], 'host.status' | 'host.shutdown'>;
+
+const commandLanes = {
+  'context.query': 'reads',
+  'run.model': 'reads',
+  'run.progress': 'reads',
+  'run.query': 'reads',
+  'run.timeline': 'reads',
+  'session.export': 'reads',
+  'session.history': 'reads',
+  'session.history.message': 'reads',
+  'session.list': 'reads',
+  'session.query': 'reads',
+  'session.usage': 'reads',
+  'surface.query': 'reads',
+  'team.inbox': 'reads',
+  'team.query': 'reads',
+  'workspace.query': 'reads',
+  'run.cancel': 'mutations',
+  'run.resume': 'mutations',
+  'run.steer': 'mutations',
+  'run.submit': 'mutations',
+  'session.create': 'mutations',
+  'surface.compact': 'mutations',
+  'tool.approval.resolve': 'mutations',
+  'tool.reconcile': 'mutations',
+  'workspace.create': 'mutations',
+  'session.btw': 'sideQuestions',
+} satisfies Record<QueuedCommand, Lane>;
+
+export function createCommandDispatch({
+  execute,
+  status,
+  shutdown,
+}: {
+  execute(request: HostProtocolRequest, signal?: AbortSignal): Promise<JsonValue>;
+  status(): HostStatusSnapshot;
+  shutdown(): void;
+}) {
+  const queues = {
+    reads: new CommandQueue(),
+    mutations: new CommandQueue(),
+    sideQuestions: new CommandQueue(),
+  } satisfies Record<Lane, CommandQueue>;
+  const stop = new AbortController();
+
+  return {
+    async submit(request: HostProtocolRequest, connection: AbortSignal): Promise<ProtocolReply> {
+      const { requestId, command } = request;
+      if (command.type === 'host.shutdown') {
+        setImmediate(shutdown);
+        return {
+          requestId,
+          ok: true,
+          result: { stopping: true } satisfies HostCommandResults['host.shutdown'],
+        };
+      }
+      stop.signal.throwIfAborted();
+      if (command.type === 'host.status') {
+        return { requestId, ok: true, result: status() as unknown as JsonValue };
+      }
+      const lane = commandLanes[command.type];
+      const signal = lane === 'sideQuestions' ? AbortSignal.any([connection, stop.signal]) : undefined;
+      return queues[lane].submit(async () => {
+        stop.signal.throwIfAborted();
+        signal?.throwIfAborted();
+        return { requestId, ok: true, result: await execute(request, signal) };
+      });
+    },
+    async close(): Promise<void> {
+      stop.abort(new RuntimeError('HOST_CLOSING', 'Host is shutting down'));
+      await Promise.all(Object.values(queues).map((queue) => queue.close()));
+    },
+  };
+}

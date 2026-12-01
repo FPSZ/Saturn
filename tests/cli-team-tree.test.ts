@@ -1,0 +1,611 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { expect, it } from 'vitest';
+import type {
+  RunId,
+  SessionHistoryMessage,
+  SessionHistoryPage,
+  SessionId,
+  TeamConfig,
+  TeamState,
+} from '@saturn-universe/core';
+import { openSqliteStore } from '@saturn-universe/storage';
+import { formatProviderCatalog, parseProviderCatalog } from '../apps/runtime-host/src/provider-catalog.js';
+import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
+import { callItem, modelFixture, nativeResponse, textItem } from './fixtures/responses-fixtures.js';
+
+const { invokeCli } = await import(
+  pathToFileURL(path.resolve('tests/fixtures/cli-process-fixture.mjs')).href
+);
+const { startHost, facts, hostCommand } = await import(
+  pathToFileURL(path.resolve('tests/fixtures/host-process-fixture.mjs')).href
+);
+const final = (text: string, id: string) => ({
+  response: nativeResponse([textItem(text, 'final_answer', 'msg_' + id)]),
+});
+const call = (name: string, args: object, id: string) => ({
+  response: nativeResponse([callItem(name, JSON.stringify(args), id)]),
+});
+
+async function setup(
+  handler: Parameters<typeof modelFixture>[0],
+  options: { workspaceTools?: boolean; modelLimit?: number; toolSetVersion?: string } = {},
+) {
+  const fixture = await modelFixture(handler);
+  const root = await mkdtemp(path.resolve('.tmp/m7-cli-'));
+  const filename = path.join(root, '.saturn/runtime.sqlite');
+  const catalog = path.join(root, '.saturn/config.toml');
+  const teamFile = path.join(root, 'team.json');
+  await mkdir(path.dirname(catalog));
+  await writeFile(
+    catalog,
+    formatProviderCatalog(
+      parseProviderCatalog({
+        version: 1,
+        default_profile: 'fixture',
+        workspace_tools: options.workspaceTools ?? false,
+        run_defaults: {
+          max_model_attempts: options.modelLimit ?? 12,
+          ...(options.toolSetVersion ? { tool_set_version: options.toolSetVersion } : {}),
+        },
+        profiles: {
+          fixture: {
+            provider_id: 'fixture',
+            revision: '1',
+            codec_version: 1,
+            base_url: fixture.baseURL,
+            model_id: 'fixed',
+            credential_ref: 'env:M7_FIXTURE_KEY',
+            capabilities: fixture.profile.models.fixed,
+          },
+        },
+      }),
+    ),
+  );
+  const env = { ...fixtureProcessEnvironment(), M7_FIXTURE_KEY: 'synthetic-m7-key' };
+  const children = new Set();
+  let host = startHost(root, catalog, env, children);
+  async function cli(...args: string[]) {
+    return invokeCli(root, args, env);
+  }
+  async function result(...args: string[]) {
+    const reply = await cli(...args);
+    expect(reply.frames).toMatchObject([{ ok: true }]);
+    return reply.frames[0].result;
+  }
+  async function stop() {
+    if (host.child.exitCode === null && host.child.signalCode === null) await cli('shutdown');
+    await host.exited;
+  }
+  try {
+    await host.ready;
+  } catch (error) {
+    await fixture.close();
+    throw error;
+  }
+  return {
+    root,
+    filename,
+    teamFile,
+    fixture,
+    cli,
+    result,
+    ipc: (command: object) => hostCommand(root, command),
+    human: (...args: string[]) => invokeCli(root, args, env, false),
+    async submit(
+      team: TeamConfig,
+      text: string,
+      commandId: string = randomUUID(),
+    ): Promise<{ runId: RunId; turnId: string; sessionId: SessionId }> {
+      await writeFile(teamFile, JSON.stringify(team));
+      return result('submit', '--text', text, '--team-file', teamFile, '--command-id', commandId);
+    },
+    wait: (id: RunId) => cli('wait', id, '--poll-ms', '20', '--timeout-ms', '20000'),
+    async restart() {
+      host.child.kill('SIGKILL');
+      await host.exited;
+      host = startHost(root, catalog, env, children);
+      await host.ready;
+    },
+    stop,
+    async close() {
+      try {
+        await stop();
+      } finally {
+        await fixture.close();
+      }
+    },
+  };
+}
+
+it('runs a nested team with isolated requests, durable direct reports, and a root result', async () => {
+  const tasks = { main: 'TASK ROOT', draft: 'TASK DRAFT', scout: 'TASK SCOUT', audit: 'TASK AUDIT' };
+  const reports = {
+    main: 'ROOT FINAL ' + '段😀'.repeat(5_700),
+    draft: 'DRAFT RESULT',
+    scout: 'SCOUT RESULT',
+    audit: 'AUDIT RESULT',
+  };
+  const requests = new Map<keyof typeof tasks, string>();
+  let releaseLeaves!: () => void;
+  const leaves = new Promise<void>((resolve) => {
+    releaseLeaves = resolve;
+  });
+  const f = await setup(async (body) => {
+    const joined = JSON.stringify(body);
+    const id = Object.entries(tasks).find(([, task]) => joined.includes(task))?.[0] as
+      | keyof typeof tasks
+      | undefined;
+    if (!id) return { status: 400 };
+    requests.set(id, joined);
+    if (id === 'scout' || id === 'audit') await leaves;
+    return final(reports[id], id);
+  });
+  try {
+    const team: TeamConfig = {
+      concurrency: 2,
+      members: [
+        { id: 'draft', parent: 'main', task: tasks.draft },
+        { id: 'scout', parent: 'draft', task: tasks.scout },
+        { id: 'audit', parent: 'main', task: tasks.audit },
+      ],
+    };
+    const submitted = await f.submit(team, tasks.main, 'm7-team-tree-once');
+    const { runId } = submitted;
+    expect(await f.submit(team, tasks.main, 'm7-team-tree-once')).toEqual(submitted);
+    await expect.poll(() => [...requests.keys()].sort(), { timeout: 10000 }).toEqual(['audit', 'scout']);
+    const running: Omit<TeamState, 'inbox'> = await f.result('team', runId);
+    const model = await f.ipc({ type: 'run.model', runId });
+    expect(model).toMatchObject({ modelId: 'fixed' });
+    expect(await f.result('status')).toMatchObject({
+      selectedProfile: 'fixture',
+      profiles: [{ name: 'fixture', modelId: model.modelId }],
+    });
+    expect(running.concurrency).toBe(2);
+    expect(running.members).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: 'main', parent: null }),
+        expect.objectContaining({ id: 'draft', parent: 'main' }),
+        expect.objectContaining({ id: 'scout', parent: 'draft', status: 'running' }),
+        expect.objectContaining({ id: 'audit', parent: 'main', status: 'running' }),
+      ]),
+    );
+    expect(new Set(running.members.map((member) => member.agentSessionId)).size).toBe(4);
+    const observed = f.wait(runId);
+    releaseLeaves();
+    expect(await observed).toMatchObject({
+      exitCode: 0,
+      frames: [{ result: { status: 'completed', runId } }],
+    });
+    const progress = await f.result('progress', runId, '--limit', '2');
+    expect(progress).toMatchObject({ runId, status: 'completed', hasMore: true });
+    expect(progress.events).toHaveLength(2);
+    expect(await f.ipc({ type: 'run.progress', runId, after: '0', limit: 2 })).toEqual(progress);
+    const timeline = await f.result('query', runId, '--timeline');
+    expect(timeline).toMatchObject({
+      runId,
+      status: 'completed',
+      events: expect.arrayContaining([expect.objectContaining({ type: 'run.completed' })]),
+    });
+    expect(await f.ipc({ type: 'run.timeline', runId, after: '0' })).toEqual(timeline);
+    expect(f.fixture.requests).toHaveLength(4);
+    for (const [member, request] of requests) {
+      for (const [taskMember, task] of Object.entries(tasks)) {
+        if (taskMember === member) expect(request).toContain(task);
+        else expect(request).not.toContain(task);
+      }
+    }
+    expect(requests.get('draft')).toContain(reports.scout);
+    expect(requests.get('draft')).not.toContain(reports.audit);
+    expect(requests.get('main')).toContain(reports.draft);
+    expect(requests.get('main')).toContain(reports.audit);
+    expect(requests.get('main')).not.toContain(reports.scout);
+
+    const { sessionId, ...board }: Omit<TeamState, 'inbox'> & { sessionId: SessionId } = await f.result(
+      'team',
+      runId,
+    );
+    expect(sessionId).toBe(submitted.sessionId);
+    expect(board.tasks).toHaveLength(3);
+    expect(board.tasks.every((task) => task.status === 'completed' && task.resultMessageId)).toBe(true);
+    expect((await f.human('team', runId)).stdout).toContain('Task scout completed');
+    const inbox: Pick<TeamState, 'inbox'> = await f.result('inbox', runId);
+    expect(inbox.inbox).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          from: 'scout',
+          to: 'draft',
+          text: reports.scout,
+          readAt: expect.any(String),
+        }),
+        expect.objectContaining({
+          from: 'draft',
+          to: 'main',
+          text: reports.draft,
+          readAt: expect.any(String),
+        }),
+        expect.objectContaining({
+          from: 'audit',
+          to: 'main',
+          text: reports.audit,
+          readAt: expect.any(String),
+        }),
+      ]),
+    );
+    expect(inbox.inbox).toHaveLength(3);
+    expect((await f.result('inbox', runId, '--member', 'main')).inbox).toEqual(
+      inbox.inbox.filter((message) => message.to === 'main'),
+    );
+    expect((await f.human('inbox', runId, '--member', 'draft')).stdout).toContain(
+      'Report scout -> draft read',
+    );
+
+    const events = facts(f.root);
+    const rootSession = board.members.find((member) => member.id === 'main')!.agentSessionId;
+    const rootFinal = events.find(
+      (event: any) =>
+        event.event_type === 'message.assistant.added' &&
+        event.payload.message.agentSessionId === rootSession,
+    );
+    const done = events.find((event: any) => event.event_type === 'run.completed');
+    expect(done).toMatchObject({ run_id: runId, payload: { resultMessageId: rootFinal.payload.message.id } });
+    expect(rootFinal.payload.message.content).toEqual([{ type: 'text', text: reports.main }]);
+    expect(events.filter((event: any) => event.event_type === 'run.created')).toHaveLength(1);
+
+    const historyRequest = { type: 'session.history', sessionId, limit: 1 };
+    const latestPage: SessionHistoryPage = await f.ipc(historyRequest);
+    expect(latestPage.messages).toHaveLength(1);
+    const preview = latestPage.messages[0]!;
+    expect(preview).toMatchObject({ role: 'assistant', nextOffset: preview.text.length });
+    expect(latestPage.nextBefore).toBe(preview.position);
+    const tail: SessionHistoryMessage = await f.ipc({
+      type: 'session.history.message',
+      sessionId,
+      position: preview.position,
+      offset: preview.nextOffset,
+    });
+    expect(tail).toMatchObject({ id: preview.id, position: preview.position, role: 'assistant' });
+    expect(preview.text + tail.text).toBe(reports.main);
+    const olderPage: SessionHistoryPage = await f.ipc({
+      ...historyRequest,
+      through: latestPage.through,
+      before: latestPage.nextBefore,
+    });
+    expect(olderPage).toMatchObject({ through: latestPage.through, messages: [{ text: tasks.main }] });
+
+    await f.stop();
+    const store = await openSqliteStore({ filename: f.filename, instanceId: randomUUID() });
+    try {
+      await store.rebuild();
+      expect(await store.stateReader.team!(runId)).toEqual({ ...board, ...inbox });
+      const scoutSession = board.members.find((member) => member.id === 'scout')!.agentSessionId;
+      const member = await store.sessionDetails(scoutSession as unknown as SessionId);
+      expect(member.member).toEqual({
+        id: 'scout',
+        agentSessionId: scoutSession,
+        parentSessionId: sessionId,
+      });
+      const history = await store.sessionHistory({
+        type: 'session.history',
+        sessionId,
+        agentSessionId: scoutSession,
+        limit: 40,
+      });
+      if (!('messages' in history)) throw new Error('Expected a history page');
+      expect(history.messages.map(({ text }) => text)).toEqual([tasks.scout, reports.scout]);
+      const parentHistory = await store.sessionHistory({ type: 'session.history', sessionId, limit: 40 });
+      if (!('messages' in parentHistory)) throw new Error('Expected a parent history page');
+      expect(parentHistory.messages.map(({ text }) => text)).toEqual([tasks.main, preview.text]);
+    } finally {
+      await store.close();
+    }
+  } finally {
+    releaseLeaves();
+    await f.close();
+  }
+}, 60000);
+
+it('restores independent member approvals and rejects a stale edit after another member writes', async () => {
+  const file = 'shared.txt';
+  const f = await setup(
+    (body) => {
+      const input = body.input as { type: string; call_id?: string; output?: string }[];
+      const text = JSON.stringify(input);
+      if (text.includes('EDIT SUMMARY')) return final('SUMMARY COMPLETE', 'root');
+      const writer = text.includes('EDIT ALPHA') ? 'alpha' : 'beta';
+      const editResult = input.find(
+        (item) => item.type === 'function_call_output' && item.call_id === 'edit_' + writer,
+      );
+      if (editResult)
+        return final(
+          writer +
+            (editResult.output?.includes('FILE_VERSION_CONFLICT') ? ' stale revision' : ' write applied'),
+          writer,
+        );
+      const readResult = input.find(
+        (item) => item.type === 'function_call_output' && item.call_id === 'read_' + writer,
+      );
+      if (!readResult) return call('read_file', { path: file }, 'read_' + writer);
+      const revision = /SHA-256: ([a-f0-9]{64})/.exec(readResult.output ?? '')?.[1];
+      if (!revision) return { status: 400 };
+      return call(
+        'edit_file',
+        { path: file, old_text: 'original', new_text: writer, expected_sha256: revision },
+        'edit_' + writer,
+      );
+    },
+    { workspaceTools: true, toolSetVersion: '7' },
+  );
+  try {
+    await writeFile(path.join(f.root, file), 'original\n');
+    const { runId } = await f.submit(
+      {
+        members: [
+          { id: 'alpha', parent: 'main', task: 'EDIT ALPHA' },
+          { id: 'beta', parent: 'main', task: 'EDIT BETA' },
+        ],
+        concurrency: 2,
+      },
+      'EDIT SUMMARY',
+    );
+    expect(await f.wait(runId)).toMatchObject({
+      exitCode: 0,
+      frames: [{ result: { status: 'paused', pauseReason: 'approval' } }],
+    });
+    const before = await f.result('query', runId);
+    const updates = before.tools.filter((tool: any) => tool.call.toolName === 'edit_file');
+    expect(updates).toHaveLength(2);
+    expect(new Set(updates.map((tool: any) => tool.call.arguments.value.expected_sha256)).size).toBe(1);
+    for (const update of updates)
+      expect(update).toMatchObject({
+        call: { toolVersion: '4' },
+        memberId: expect.any(String),
+        approval: { status: 'pending' },
+        attempts: [],
+      });
+    expect((await f.result('inbox', runId)).inbox).toEqual([]);
+    expect((await f.cli('resume', runId)).frames).toMatchObject([
+      { ok: false, error: { code: 'RUN_BLOCKED' } },
+    ]);
+    await f.restart();
+    expect((await f.result('query', runId)).tools).toEqual(before.tools);
+    for (const update of updates) {
+      await f.result(
+        'approval',
+        runId,
+        '--approval',
+        update.approval.request.approvalId,
+        '--tool-call',
+        update.call.id,
+        '--approve',
+        '--defer-resume',
+      );
+    }
+    expect((await f.result('query', runId)).status).toBe('paused');
+    expect(await readFile(path.join(f.root, file), 'utf8')).toBe('original\n');
+    await f.result('resume', runId);
+    expect(await f.wait(runId)).toMatchObject({ exitCode: 0, frames: [{ result: { status: 'completed' } }] });
+    const after = await f.result('query', runId);
+    const edits = after.tools.filter((tool: any) => tool.call.toolName === 'edit_file');
+    expect(edits).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ result: expect.objectContaining({ effect: 'applied' }) }),
+        expect.objectContaining({
+          result: expect.objectContaining({
+            effect: 'none',
+            outcome: { status: 'error', error: expect.objectContaining({ code: 'FILE_VERSION_CONFLICT' }) },
+          }),
+        }),
+      ]),
+    );
+    expect(edits.every((tool: any) => tool.attempts.length === 1)).toBe(true);
+    const reports: TeamState['inbox'] = (await f.result('inbox', runId, '--member', 'main')).inbox;
+    const writer = reports.find((report) => report.text.endsWith('write applied'))?.from;
+    expect(writer).toMatch(/^(alpha|beta)$/);
+    expect(await readFile(path.join(f.root, file), 'utf8')).toBe(writer + '\n');
+    expect(reports.some((report) => report.text.endsWith('stale revision'))).toBe(true);
+    expect(facts(f.root).filter((event: any) => event.event_type === 'tool.approval.resolved')).toHaveLength(
+      2,
+    );
+    expect((await f.result('status')).driverFailures).toEqual([]);
+  } finally {
+    await f.close();
+  }
+}, 60000);
+
+it.each(['live', 'restart', 'restart-deferred'])(
+  'honors an approval made while a teammate is still running (%s)',
+  async (variant) => {
+    const contents = 'before\n';
+    const file = 'early.txt';
+    const revision = createHash('sha256').update(contents).digest('hex');
+    let releaseSibling!: () => void;
+    const sibling = new Promise<void>((resolve) => {
+      releaseSibling = resolve;
+    });
+    const f = await setup(
+      async (body) => {
+        const input = body.input as { type: string }[];
+        const text = JSON.stringify(input);
+        if (text.includes('EARLY REPORT')) return final('ROOT FINISHED', 'root');
+        if (text.includes('EARLY SIBLING')) {
+          await sibling;
+          return final('SIBLING FINISHED', 'sibling');
+        }
+        if (input.some(({ type }) => type === 'function_call_output')) return final('EDIT FINISHED', 'edit');
+        return call(
+          'edit_file',
+          { path: file, old_text: 'before', new_text: 'after', expected_sha256: revision },
+          'edit',
+        );
+      },
+      { workspaceTools: true, toolSetVersion: '7' },
+    );
+    try {
+      await writeFile(path.join(f.root, file), contents);
+      const { runId } = await f.submit(
+        {
+          concurrency: 2,
+          members: [
+            { id: 'workerA', parent: 'main', task: 'EARLY WRITER' },
+            { id: 'workerB', parent: 'main', task: 'EARLY SIBLING' },
+          ],
+        },
+        'EARLY REPORT',
+      );
+      await expect
+        .poll(async () => (await f.result('progress', runId)).pendingApprovals, { timeout: 10000 })
+        .toMatchObject([{ memberId: 'workerA', toolName: 'edit_file', resources: expect.any(Array) }]);
+      expect(
+        f.fixture.requests.some((request) => JSON.stringify(request.body.input).includes('EARLY SIBLING')),
+      ).toBe(true);
+      const run = await f.result('query', runId);
+      expect(run.status).toBe('running');
+      const edit = run.tools[0];
+      const turn = run.turns.find(({ id }: { id: string }) => id === edit.turnId);
+      expect(turn).toMatchObject({
+        status: 'paused',
+        pausedAt: expect.any(String),
+        deadlineAt: expect.any(String),
+      });
+      const progress = await f.result('progress', runId, '--after', run.throughPosition);
+      expect(progress).toMatchObject({
+        status: 'running',
+        liveAgents: {
+          main: { phase: 'idle' },
+          workerA: { phase: 'waiting_approval', currentTool: 'edit_file', stepCount: 1 },
+          workerB: { phase: 'thinking', requestStartedAt: expect.any(String) },
+        },
+        pendingApprovals: [
+          {
+            memberId: 'workerA',
+            approvalId: edit.approval.request.approvalId,
+            toolCallId: edit.call.id,
+            turnId: turn.id,
+            reason: expect.any(String),
+            expiresAt: expect.any(String),
+          },
+        ],
+      });
+      await f.result(
+        'approval',
+        runId,
+        '--tool-call',
+        edit.call.id,
+        '--approval',
+        edit.approval.request.approvalId,
+        '--approve',
+        ...(variant === 'restart-deferred' ? ['--defer-resume'] : []),
+      );
+      if (variant === 'live') {
+        const page = await f.result('progress', runId, '--after', run.throughPosition);
+        const resumed = page.events.find(({ type }: { type: string }) => type === 'turn.resumed');
+        expect(resumed).toMatchObject({ turnId: turn.id, memberId: 'workerA', reason: 'approval' });
+        expect(Date.parse(resumed.deadlineAt)).toBeGreaterThan(Date.parse(turn.deadlineAt));
+        await expect
+          .poll(
+            async () => {
+              const state = await f.result('team', runId);
+              return Object.fromEntries(
+                state.members.map(({ id, status }: { id: string; status: string }) => [id, status]),
+              );
+            },
+            { timeout: 4000 },
+          )
+          .toMatchObject({ workerA: 'completed', workerB: 'running' });
+        expect((await f.result('progress', runId)).pendingApprovals).toEqual([]);
+        expect((await f.result('query', runId)).status).toBe('running');
+      } else if (variant === 'restart-deferred') {
+        expect(await readFile(path.join(f.root, file), 'utf8')).toBe(contents);
+      } else {
+        // Keep the sibling blocked while the approved edit records its outcome before the restart.
+        await expect
+          .poll(async () => (await f.result('query', runId)).tools[0], { timeout: 10000 })
+          .toMatchObject({ status: 'settled', result: { effect: 'applied' } });
+      }
+      if (variant !== 'live') await f.restart();
+      releaseSibling();
+      if (variant === 'restart-deferred') {
+        expect(await f.wait(runId)).toMatchObject({
+          exitCode: 0,
+          frames: [{ result: { status: 'paused' } }],
+        });
+        await f.restart();
+        expect((await f.result('query', runId)).status).toBe('paused');
+        expect(await readFile(path.join(f.root, file), 'utf8')).toBe(contents);
+        await f.result('resume', runId);
+      }
+      await expect
+        .poll(async () => (await f.result('query', runId)).status, { timeout: 10000 })
+        .toBe('completed');
+      expect(await readFile(path.join(f.root, file), 'utf8')).toBe('after\n');
+      expect((await f.result('inbox', runId)).inbox).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            from: 'workerA',
+            to: 'main',
+            text: 'EDIT FINISHED',
+            readAt: expect.any(String),
+          }),
+          expect.objectContaining({
+            from: 'workerB',
+            to: 'main',
+            text: 'SIBLING FINISHED',
+            readAt: expect.any(String),
+          }),
+        ]),
+      );
+      expect((await f.result('status')).driverFailures).toEqual([]);
+    } finally {
+      releaseSibling();
+      await f.close();
+    }
+  },
+  60000,
+);
+
+it('enforces one shared model attempt across two workers and preserves the resulting failure', async () => {
+  const f = await setup(() => final('WORKER RESULT', 'worker'), { modelLimit: 1 });
+  try {
+    const { runId } = await f.submit(
+      {
+        concurrency: 2,
+        members: [
+          { id: 'first', parent: 'main', task: 'TASK FIRST' },
+          { id: 'second', parent: 'main', task: 'TASK SECOND' },
+        ],
+      },
+      'TASK FINAL',
+    );
+    expect(await f.wait(runId)).toMatchObject({ exitCode: 4, frames: [{ result: { status: 'failed' } }] });
+    expect(await f.result('query', runId)).toMatchObject({
+      modelAttempts: 1,
+      reservedTokens: 0,
+      error: { code: 'LIMIT' },
+    });
+    expect(f.fixture.requests.length).toBeLessThanOrEqual(1);
+    expect(facts(f.root).filter((event: any) => event.event_type === 'model.requested')).toHaveLength(1);
+    expect(facts(f.root).filter((event: any) => event.event_type === 'run.failed')).toHaveLength(1);
+    expect((await f.result('status')).driverFailures).toEqual([]);
+  } finally {
+    await f.close();
+  }
+}, 60000);
+
+it('rejects an invalid team file before creating a workspace, Session, or Run', async () => {
+  const f = await setup(() => final('FORBIDDEN', 'unexpected'));
+  try {
+    await writeFile(f.teamFile, JSON.stringify({ members: [{ id: 'loop', parent: 'loop', task: 'cycle' }] }));
+    const rejected = await f.cli('submit', '--text', 'ROOT TASK', '--team-file', f.teamFile);
+    expect(rejected).toMatchObject({
+      exitCode: 2,
+      frames: [{ ok: false, error: { code: 'INVALID_TEAM_CONFIG' } }],
+    });
+    expect(f.fixture.requests).toEqual([]);
+    expect(facts(f.root)).toEqual([]);
+  } finally {
+    await f.close();
+  }
+}, 60000);

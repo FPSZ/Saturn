@@ -1,0 +1,347 @@
+import type { JsonValue, SessionSurface, SurfaceItem, ToolCallId, ToolOutcome, TurnId } from './contracts.js';
+
+export const DEFAULT_PRUNER_MAX_TOOL_CHARS = 8192;
+export const DEFAULT_PRUNER_HEAD_CHARS = 2048;
+export const DEFAULT_PRUNER_TAIL_CHARS = 1024;
+export const DEFAULT_PRUNER_MIN_RECENT_STEPS = 2;
+export const DEFAULT_PRUNER_TAIL_WINDOW_RATIO = 0.16;
+
+export const DEFAULT_COMPACTION_THRESHOLD_RATIO = 0.78;
+export const DEFAULT_COMPACTION_MAX_HEADROOM_TOKENS = 65536;
+export const DEFAULT_COMPACTION_HEADROOM_RATIO = 0.22;
+export const DEFAULT_SUMMARY_PREFLIGHT_WINDOW_RATIO = 0.75;
+export const DEFAULT_SUMMARY_MAX_HALVINGS = 3;
+
+export interface ContextPressureOptions {
+  readonly thresholdRatio?: number;
+  readonly maxHeadroomTokens?: number;
+  readonly headroomRatio?: number;
+}
+
+export interface ToolResultPrunerOptions {
+  readonly contextWindow?: number;
+  readonly minRecentSteps?: number;
+  readonly tailWindowRatio?: number;
+  readonly maxToolResultChars?: number;
+  readonly headChars?: number;
+  readonly tailChars?: number;
+}
+
+export interface SurfaceUnit {
+  readonly kind: 'user' | 'step';
+  readonly turnId: TurnId;
+  readonly items: readonly SurfaceItem[];
+  readonly estimatedChars: number;
+  readonly estimatedTokens: number;
+}
+
+export interface CompactionPrefixSelection {
+  readonly units: readonly SurfaceUnit[];
+  readonly items: readonly SurfaceItem[];
+  readonly estimatedChars: number;
+  readonly lastTurnId: TurnId;
+  readonly splitsLastTurn: boolean;
+}
+
+export function shouldTriggerCompaction(
+  usedTokens: number,
+  contextWindow: number,
+  options?: ContextPressureOptions,
+): boolean {
+  if (!Number.isFinite(usedTokens) || !Number.isFinite(contextWindow) || contextWindow <= 0) return false;
+  const ratio = options?.thresholdRatio ?? DEFAULT_COMPACTION_THRESHOLD_RATIO;
+  const maxHeadroom = options?.maxHeadroomTokens ?? DEFAULT_COMPACTION_MAX_HEADROOM_TOKENS;
+  const headroomRatio = options?.headroomRatio ?? DEFAULT_COMPACTION_HEADROOM_RATIO;
+  const minHeadroom = Math.min(maxHeadroom, Math.floor(contextWindow * headroomRatio));
+  const ratioThreshold = Math.floor(contextWindow * ratio);
+  return usedTokens >= ratioThreshold || contextWindow - usedTokens < minHeadroom;
+}
+
+export function estimateTextTokens(chars: number): number {
+  return Math.max(0, Math.ceil(chars / 3.5));
+}
+
+export function estimateItemChars(item: SurfaceItem): number {
+  const m = item.message;
+  switch (m.role) {
+    case 'user':
+      return m.content.reduce((sum, part) => sum + (part.type === 'text' ? part.text.length : 64), 16);
+    case 'assistant': {
+      const contentLen = m.content.reduce(
+        (sum, part) => sum + (part.type === 'text' ? part.text.length : 64),
+        16,
+      );
+      const callLen = m.toolCalls.reduce((sum, call) => {
+        const argLen =
+          call.arguments.kind === 'json'
+            ? JSON.stringify(call.arguments.value).length
+            : call.arguments.raw.length;
+        return sum + call.toolName.length + argLen + 32;
+      }, 0);
+      return contentLen + callLen;
+    }
+    case 'tool':
+      return JSON.stringify(m.result.outcome).length + 32;
+  }
+}
+
+export function groupSurfaceUnits(activeItems: readonly SurfaceItem[]): readonly SurfaceUnit[] {
+  const units: SurfaceUnit[] = [];
+  let i = 0;
+  while (i < activeItems.length) {
+    const current = activeItems[i]!;
+    if (current.message.role === 'user') {
+      const chars = estimateItemChars(current);
+      units.push({
+        kind: 'user',
+        turnId: current.message.turnId,
+        items: [current],
+        estimatedChars: chars,
+        estimatedTokens: estimateTextTokens(chars),
+      });
+      i += 1;
+      continue;
+    }
+    if (current.message.role === 'assistant') {
+      const callIds = new Set(current.message.toolCalls.map((call) => call.id));
+      const groupItems: SurfaceItem[] = [current];
+      let j = i + 1;
+      while (j < activeItems.length && callIds.size > 0) {
+        const candidate = activeItems[j]!;
+        if (candidate.message.role === 'tool' && callIds.has(candidate.message.result.toolCallId)) {
+          groupItems.push(candidate);
+          j += 1;
+        } else {
+          break;
+        }
+      }
+      const chars = groupItems.reduce((sum, item) => sum + estimateItemChars(item), 0);
+      units.push({
+        kind: 'step',
+        turnId: current.message.turnId,
+        items: groupItems,
+        estimatedChars: chars,
+        estimatedTokens: estimateTextTokens(chars),
+      });
+      i = j;
+      continue;
+    }
+    // Defensive fallback if an orphan tool item appears in synthetic tests.
+    const chars = estimateItemChars(current);
+    units.push({
+      kind: 'step',
+      turnId: current.message.turnId,
+      items: [current],
+      estimatedChars: chars,
+      estimatedTokens: estimateTextTokens(chars),
+    });
+    i += 1;
+  }
+  return units;
+}
+
+export function selectProtectedTailStart(
+  units: readonly SurfaceUnit[],
+  options?: Pick<ToolResultPrunerOptions, 'contextWindow' | 'minRecentSteps' | 'tailWindowRatio'>,
+): number {
+  if (!units.length) return 0;
+  const minRecentSteps = Math.max(0, options?.minRecentSteps ?? DEFAULT_PRUNER_MIN_RECENT_STEPS);
+  const tailWindowRatio = options?.tailWindowRatio ?? DEFAULT_PRUNER_TAIL_WINDOW_RATIO;
+  const tailTokenBudget =
+    options?.contextWindow && options.contextWindow > 0
+      ? Math.floor(options.contextWindow * tailWindowRatio)
+      : 0;
+
+  let protectedSteps = 0;
+  let protectedTokens = 0;
+  let start = units.length;
+
+  for (let i = units.length - 1; i >= 0; i--) {
+    const unit = units[i]!;
+    if (protectedSteps < minRecentSteps) {
+      start = i;
+      protectedTokens += unit.estimatedTokens;
+      if (unit.kind === 'step') protectedSteps += 1;
+      continue;
+    }
+    if (tailTokenBudget > 0 && protectedTokens + unit.estimatedTokens <= tailTokenBudget) {
+      start = i;
+      protectedTokens += unit.estimatedTokens;
+      if (unit.kind === 'step') protectedSteps += 1;
+      continue;
+    }
+    break;
+  }
+  return start;
+}
+
+export function pruneTextMiddle(
+  text: string,
+  maxChars = DEFAULT_PRUNER_MAX_TOOL_CHARS,
+  headChars = DEFAULT_PRUNER_HEAD_CHARS,
+  tailChars = DEFAULT_PRUNER_TAIL_CHARS,
+): { readonly text: string; readonly prunedChars: number } {
+  if (text.length <= maxChars) return { text, prunedChars: 0 };
+  const safeHead = Math.max(64, Math.min(headChars, Math.floor(maxChars * 0.5)));
+  const safeTail = Math.max(64, Math.min(tailChars, Math.floor(maxChars * 0.35)));
+  if (safeHead + safeTail >= text.length) return { text, prunedChars: 0 };
+  const head = text.slice(0, safeHead);
+  const tail = text.slice(text.length - safeTail);
+  const prunedChars = text.length - head.length - tail.length;
+  const marker = `\n...[pruned ${prunedChars} chars; full output stored locally]...\n`;
+  if (head.length + marker.length + tail.length >= text.length) return { text, prunedChars: 0 };
+  return { text: `${head}${marker}${tail}`, prunedChars };
+}
+
+function pruneDataStrings(
+  data: JsonValue | undefined,
+  maxChars: number,
+  headChars: number,
+  tailChars: number,
+): { readonly data: JsonValue | undefined; readonly prunedChars: number } {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return { data, prunedChars: 0 };
+  let prunedTotal = 0;
+  let changed = false;
+  const next: Record<string, JsonValue> = {};
+  for (const [key, value] of Object.entries(data)) {
+    if (typeof value === 'string' && value.length > maxChars) {
+      const result = pruneTextMiddle(value, maxChars, headChars, tailChars);
+      next[key] = result.text;
+      if (result.prunedChars > 0) {
+        prunedTotal += result.prunedChars;
+        changed = true;
+      }
+    } else {
+      next[key] = value;
+    }
+  }
+  return { data: changed ? next : data, prunedChars: prunedTotal };
+}
+
+export function pruneToolOutcome(
+  outcome: ToolOutcome,
+  options?: Pick<ToolResultPrunerOptions, 'maxToolResultChars' | 'headChars' | 'tailChars'>,
+): { readonly outcome: ToolOutcome; readonly prunedChars: number } {
+  const maxChars = options?.maxToolResultChars ?? DEFAULT_PRUNER_MAX_TOOL_CHARS;
+  const headChars = options?.headChars ?? DEFAULT_PRUNER_HEAD_CHARS;
+  const tailChars = options?.tailChars ?? DEFAULT_PRUNER_TAIL_CHARS;
+
+  if (outcome.status === 'success') {
+    let totalPruned = 0;
+    let contentChanged = false;
+    const content = outcome.content.map((part) => {
+      if (part.type !== 'text' || part.text.length <= maxChars) return part;
+      const pruned = pruneTextMiddle(part.text, maxChars, headChars, tailChars);
+      if (pruned.prunedChars > 0) {
+        totalPruned += pruned.prunedChars;
+        contentChanged = true;
+        return { ...part, text: pruned.text };
+      }
+      return part;
+    });
+    const prunedData = pruneDataStrings(outcome.data, maxChars, headChars, tailChars);
+    totalPruned += prunedData.prunedChars;
+    if (!contentChanged && prunedData.prunedChars === 0) return { outcome, prunedChars: 0 };
+    return {
+      outcome: {
+        ...outcome,
+        content,
+        ...(prunedData.data === undefined ? {} : { data: prunedData.data }),
+      },
+      prunedChars: totalPruned,
+    };
+  }
+
+  let totalPruned = 0;
+  const prunedMessage = pruneTextMiddle(outcome.error.message, maxChars, headChars, tailChars);
+  totalPruned += prunedMessage.prunedChars;
+  const prunedData = pruneDataStrings(outcome.data, maxChars, headChars, tailChars);
+  totalPruned += prunedData.prunedChars;
+  if (totalPruned === 0) return { outcome, prunedChars: 0 };
+  return {
+    outcome: {
+      ...outcome,
+      error: { ...outcome.error, message: prunedMessage.text },
+      ...(prunedData.data === undefined ? {} : { data: prunedData.data }),
+    },
+    prunedChars: totalPruned,
+  };
+}
+
+export function selectPrunableToolCallIds(
+  activeItems: readonly SurfaceItem[],
+  options?: ToolResultPrunerOptions,
+): ReadonlySet<ToolCallId> {
+  const units = groupSurfaceUnits(activeItems);
+  const tailStart = selectProtectedTailStart(units, options);
+  const prunable = new Set<ToolCallId>();
+  for (let i = 0; i < tailStart; i++) {
+    for (const item of units[i]!.items) {
+      if (item.message.role === 'tool') prunable.add(item.message.result.toolCallId);
+    }
+  }
+  return prunable;
+}
+
+export function selectSafeCompactionPrefix(
+  surface: SessionSurface,
+  options?: Pick<ToolResultPrunerOptions, 'contextWindow' | 'minRecentSteps' | 'tailWindowRatio'> & {
+    readonly minPrefixChars?: number;
+  },
+): CompactionPrefixSelection | undefined {
+  if (surface.pendingRequestIds.length > 0) return undefined;
+  if (surface.groups.some((group) => !group.complete)) return undefined;
+  const active = surface.items.filter((item) => item.active);
+  if (active.length < 2) return undefined;
+
+  const units = groupSurfaceUnits(active);
+  const tailStart = selectProtectedTailStart(units, options);
+  if (tailStart <= 0) return undefined;
+
+  const prefixUnits = units.slice(0, tailStart);
+  const prefixItems = prefixUnits.flatMap((unit) => unit.items);
+  if (!prefixItems.length) return undefined;
+
+  // Never re-compact a lone existing summary message.
+  if (
+    prefixItems.length === 1 &&
+    surface.items.some((item) => item.supersededBy === prefixItems[0]!.sourceEventId)
+  ) {
+    return undefined;
+  }
+
+  // Require at least 1 completed step (or >= 2 messages) in the prefix so we do not summarize a lone user prompt.
+  const hasStep = prefixUnits.some((unit) => unit.kind === 'step');
+  if (!hasStep && prefixItems.length < 2) return undefined;
+
+  const estimatedChars = prefixUnits.reduce((sum, unit) => sum + unit.estimatedChars, 0);
+  const minPrefixChars = options?.minPrefixChars ?? 256;
+  if (estimatedChars < minPrefixChars) return undefined;
+
+  // Double-check no tool group is split by the selected prefix.
+  const replacedIds = new Set(prefixItems.map((item) => item.message.id));
+  const splitsGroup = surface.groups.some(
+    (group) =>
+      replacedIds.has(group.assistantMessageId) &&
+      group.callIds.some(
+        (callId) =>
+          !prefixItems.some(
+            (item) => item.message.role === 'tool' && item.message.result.toolCallId === callId,
+          ),
+      ),
+  );
+  if (splitsGroup) return undefined;
+
+  const lastTurnId = prefixItems.at(-1)!.message.turnId;
+  const splitsLastTurn = active.some(
+    (item) => item.message.turnId === lastTurnId && !replacedIds.has(item.message.id),
+  );
+
+  return {
+    units: prefixUnits,
+    items: prefixItems,
+    estimatedChars,
+    lastTurnId,
+    splitsLastTurn,
+  };
+}

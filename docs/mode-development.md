@@ -1,0 +1,257 @@
+# Mode Development Guide
+
+This guide explains how to design, configure, extend, and test custom **Modes** in Saturn using `ModeDefinition` TOML configuration, the host-controlled Sandbox Execution Layer, Agent Skills, and `@saturn-universe/plugin-sdk` v1 (`Apache-2.0`).
+
+---
+
+## 1. Single-Host, Single-Mode Architecture
+
+In Saturn, one Runtime Host instance owns one workspace and binds to **one active `ModeDefinition`** for its lifetime (`apps/runtime-host/src/modes.ts`):
+
+1. The Host builds the mode catalog from built-in modes and `[modes."<ref>"]` entries. An entry with a built-in reference overrides that mode. A new reference defines a custom mode.
+2. The Host and CLI use the same selector. A versioned reference selects that exact mode. A short name such as `ctf` selects the highest matching version. Two digit-only versions compare numerically. Other pairs compare using locale order. The legacy name `m4-c` selects `default@1`.
+3. Every `run.submit` command is validated against the active Mode (`MODE_MISMATCH` if they differ). Switching Modes in the TUI via `/mode` restarts the Host into the target Mode.
+
+A `ModeDefinition` controls five orthogonal layers:
+
+- **`prompts`**: Base instructions, `core` / `execution_policy` overrides, and role-scoped sections (`main`, `planner`, `worker`).
+- **`tools`**: Built-in tool toggles, allowlists/denylists, and default permission mode (`strict` | `default` | `full`).
+- **`plugins`**: In-process Host extensions via `@saturn-universe/plugin-sdk` v1 (`saturn-registrar` or Cordis) with explicit tool grants.
+- **`sandbox`**: Execution backend (`host` | `docker` | `gvisor` | `sysbox`), container lifecycle scope, image, mounts, network, resources, and fail-closed fallback policy.
+- **`skills`**: Domain methodology via native Agent Skills auto-discovery, explicit `[skills."name@1"]` entries, or plugin-managed skill stores.
+
+---
+
+## 2. `ModeDefinition` & TOML Schema Reference
+
+Custom Modes are declared under `[modes."<name>@<version>"]` (validated by `modeDefinitionSchema` in `apps/runtime-host/src/context-extensions.ts`):
+
+```toml
+[modes."code-audit@1"]
+display_name = "Code Audit Mode"
+description = "Read-focused static audit with isolated Docker verification"
+
+[modes."code-audit@1".prompts]
+instructions = """
+Focus on authentication, authorization, input validation, and secret handling.
+Cite exact file paths and line ranges for every finding.
+"""
+
+# Optional: append to or replace core / execution_policy system sections
+[modes."code-audit@1".prompts.core]
+mode = "append"
+text = "Prefer minimal reproducible verification scripts over broad edits."
+
+# Optional: role-specific prompt sections (main | planner | worker)
+[[modes."code-audit@1".prompts.roles.main]]
+id = "audit-main-discipline"
+priority = 30
+required = true
+mode = "append"
+text = "Delegate independent modules to workers only when tasks do not overlap."
+
+[[modes."code-audit@1".prompts.roles.worker]]
+id = "audit-worker-discipline"
+priority = 30
+required = true
+mode = "append"
+text = "Report verified evidence and file/line references only."
+
+[modes."code-audit@1".tools]
+workspace_tools = true
+process_manager = true
+builtin_agent_tools = true
+permission_mode = "default"       # "strict" | "default" | "full"
+# allowed_tools = ["read_file", "list_dir", "glob", "grep", "todo_write"]
+# denied_tools = ["write_file", "edit_file", "apply_patch"]
+
+# Bind the Plugin inside this Mode. The Plugin is loaded only when this Mode is active.
+[modes."code-audit@1".plugins.audit_helper]
+enabled = true
+entry = "./plugins/audit-helper/index.mjs"
+allowed_tools = ["audit_record_finding", "audit_list_findings"]
+read_only_tools = ["audit_list_findings"]
+auto_approve_tools = ["audit_record_finding"]
+
+[modes."code-audit@1".plugins.audit_helper.config]
+strict_evidence = true
+
+[modes."code-audit@1".sandbox]
+backend = "docker"                # "host" | "docker" | "gvisor" | "sysbox"
+scope = "per_run_and_worker"      # "none" | "per_run_and_worker"
+image = "saturn-sandbox:latest"   # Local tag; set this to the image actually installed
+network = "none"                  # "none" | "internal" | "proxy"
+# network_name = "my-internal-net"
+# proxy_url = "http://127.0.0.1:8888"
+# cap_add = ["SYS_PTRACE"]
+tmpfs_size_mb = 512
+fallback_policy = "fail_closed"   # "fail_closed" | "allow_host_fallback"
+
+[[modes."code-audit@1".sandbox.readonly_mounts]]
+host_path = "/opt/shared-rules"
+container_path = "/readonly/rules" # container_path MUST start with /readonly/
+
+[modes."code-audit@1".sandbox.resources]
+cpus = 2
+memory_mb = 2048
+pids_limit = 256
+disk_soft_limit_mb = 2048
+
+[modes."code-audit@1".sandbox.retention]
+mode = "ttl"                      # "always" | "on_success" | "ttl"
+ttl_hours = 24
+```
+
+### Important Invariants
+
+- **Do not duplicate top-level & nested prompt/tool keys**: `instructions`, `allowed_tools`, and `denied_tools` can be specified either directly under `[modes."..."]` or under `[modes."...".prompts]` / `[modes."...".tools]`, not both simultaneously.
+- **Plugin tool subset rule**: `read_only_tools` and `auto_approve_tools` must both be subsets of `allowed_tools`.
+- **Mode ownership**: A Plugin entry, configuration, and tool grant live in the Mode binding. The Plugin is loaded only when that Mode is active.
+- **Trusted config required for plugins**: Any Mode binding that enables an executable external plugin (`entry = "..."`) must live in `~/.saturn/config.toml` or an explicit `--config FILE`. Enabling an external plugin inside workspace `.saturn/config.toml` is rejected before import with `PLUGIN_TRUST_REQUIRED`.
+- **Read-only mount prefix**: Every `sandbox.readonly_mounts[].container_path` must normalize under `/readonly/`.
+
+---
+
+## 3. `@saturn-universe/plugin-sdk` v1 API (`Apache-2.0`)
+
+`packages/plugin-sdk/src/index.ts` defines the versioned plugin contract (`Apache-2.0` licensed, usable for proprietary or open-source plugins):
+
+### Constants & Helpers
+
+- `SATURN_PLUGIN_API_VERSION` = `1`
+- `SATURN_PLUGIN_SDK_VERSION` = `'0.1.0'`
+- `SUPPORTED_CORDIS_VERSION` = `'4.1.0'`
+- `defineSaturnPlugin(declaration)` — creates a `kind: 'saturn-registrar'` descriptor
+- `defineCordisPlugin(declaration)` — creates a `kind: 'cordis'` descriptor (must resolve the Host's `@deepseek-ai/cordis` `Context` instance)
+- `validatePluginCompatibility(input)` — checks API, SDK, and Cordis compatibility
+
+### Minimal registrar
+
+A registrar exports its Plugin identity and a `setup(api)` function. Register the implementation with `api.registerTool(definition, { invoke })`. The definition identifies its source as `{ kind: 'plugin', sourceId: api.pluginId }`. The handler returns an `effect` and an `outcome`. Grant the tool by name in the active Mode’s Plugin table. For a complete, runnable read-only example, see [the notes Mode walkthrough](mode-quickstart.zh-CN.md).
+
+```js
+export default {
+  id: 'audit_helper',
+  version: '0.1.0',
+  kind: 'saturn-registrar',
+  apiVersion: 1,
+  setup(api) {
+    api.registerTool(
+      {
+        name: 'audit_ping',
+        version: '1',
+        source: { kind: 'plugin', sourceId: api.pluginId },
+        description: 'Report whether the audit helper plugin is active.',
+        inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+        effects: 'read',
+        supportsIdempotencyKey: true,
+        supportsReconcile: false,
+        concurrency: 'parallel',
+        timeoutMs: 1000,
+      },
+      {
+        async invoke() {
+          return {
+            effect: 'none',
+            outcome: { status: 'success', content: [{ type: 'text', text: 'Audit helper ready.' }] },
+          };
+        },
+      },
+    );
+  },
+};
+```
+
+### `SaturnPluginRegistrarV1` Surface
+
+| Member                                                 | Purpose                                                                                                  |
+| ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
+| `pluginId`, `pluginVersion`, `workspaceRoot`, `logger` | Plugin identity, bound workspace root, and structured Pino logger                                        |
+| `registerTool(definition, handler, options?)`          | Registers a tool; supports `scope` (`global`, `role`, `agentSession`) and returns an unregister disposer |
+| `registerModelProfile(profile)`                        | Contributes a `ProviderProfile`                                                                          |
+| `registerContextProvider(provider, options?)`          | Injects prompt or background sections during context assembly                                            |
+| `registerHook(hook, options?)`                         | Registers `RuntimeHooks` (e.g., `evaluateToolPermission` for monotonic permission tightening)            |
+| `onDispose(cleanup)`                                   | Registers async cleanup invoked when the plugin deactivates or the Host shuts down                       |
+
+Valid `SaturnPluginScopeV1` shapes:
+
+- `{ kind: 'global' }`
+- `{ kind: 'role', roles: ['main' | 'worker' | 'planner' | 'search'] }`
+- `{ kind: 'agentSession', agentSessionId }`
+
+---
+
+## 4. Reference Walkthrough: `ctf@1`
+
+The built-in `ctf@1` Mode (`apps/runtime-host/src/modes.ts` + `plugins/saturn-plugin-ctf/`) demonstrates all extension mechanisms working together:
+
+1. **Plugin Entry (`plugins/saturn-plugin-ctf/index.mjs`)**:
+   - Validates `[modes."ctf@1"]` settings (`max_active_challenges`, `max_helpers_per_challenge`, `board_port`, `auto_submit`, `max_remote_instances`, etc.) in `settingsFor()`.
+   - Manages per-session challenge boards, platform adapters (`ctfd`, `gzctf`, `ctfplus`), instance leases, and cleans up board/ledger handles via `api.onDispose()`.
+2. **Per-Challenge Evidence-Checked Ledger (`src/ledger.mjs`)**:
+   - Registers `ctf_record_fact`, `ctf_record_hypothesis`, and `ctf_query_ledger` scoped to each challenge (`challengeId` on `main` or bound `workSubpath` on workers).
+   - Rejects `confidence = "verified"` facts without non-empty `evidence`, and rejects `verified` / `falsified` hypotheses without `outcome` and `evidence`.
+   - Persists append-only JSONL under `<workspaceRoot>/.saturn/sessions/<sessionId>/plugins/ctf/ledgers/<challengeId>.jsonl`.
+3. **Challenge Board & Live WebUI (`src/board.mjs`, `src/server.mjs`, `src/view.mjs`)**:
+   - Registers `ctf_scan_workspace`, `ctf_board_init`, `ctf_board_register`, `ctf_board_update`, and `ctf_board_status`.
+   - Serves a live loopback challenge board (`/board`) with SSE updates and per-challenge ledger inspection.
+4. **Role-Scoped Policies (`apps/runtime-host/src/modes.ts`)**:
+   - Defines global `prompts.instructions` and role-scoped sections for `main` (`<ctf_coordinator_policy>`) and `worker` (`<ctf_worker_policy>`).
+5. **Mode & Sandbox Binding (`apps/runtime-host/src/modes.ts`)**:
+   - Binds the `ctf` plugin with explicit `allowedTools`, `readOnlyTools`, and `autoApproveTools`.
+   - Configures `docker` backend, `per_run_and_worker` scope, `saturn-sandbox:latest`, `network: 'none'`, `capAdd: ['SYS_PTRACE']`, resource limits, 24h TTL retention, `workerAllowTargetServices: true`, and `fallbackPolicy: 'fail_closed'`.
+
+---
+
+## 5. Skills Integration
+
+Modes can combine three complementary Skill mechanisms:
+
+1. **Native Agent Skills Auto-Discovery (`apps/cli/src/skill-cli.ts`, `packages/protocol/src/skills.ts`)**:
+   - Automatically discovers `<skill-name>/SKILL.md` in `~/.saturn/skills/`, `~/.agents/skills/`, `<workspace>/.saturn/skills/`, and `<workspace>/.agents/skills/`.
+   - Install or inspect skills via:
+     ```bash
+     saturn skill list
+     saturn skill add github:owner/repo/path/to/skill --scope user
+     saturn skill remove <name>
+     ```
+2. **Explicit Versioned Skills in `config.toml`**:
+   ```toml
+   [skills."qa@1"]
+   path = "skills/qa/SKILL.md"
+   resources = ["skills/qa/checklist.md"]
+   ```
+   Pass via `saturn --mode default --skill qa@1` or `/skill` in the TUI.
+3. **Plugin-Managed Tools & Resources**:
+   - A custom plugin can register domain-specific tools (for example, loading curated playbooks or checklists with strict `realpath` containment) and emit ledger/audit events when invoked.
+
+---
+
+## 6. Registering, Launching & Testing a Custom Mode
+
+### Local Registration & Launch
+
+1. Add `[modes."code-audit@1"]` (and any `[providers.<id>]`) to `~/.saturn/config.toml`.
+2. Validate your configuration:
+   ```bash
+   saturn config check
+   ```
+3. Build any custom sandbox image if using `docker`/`gvisor`/`sysbox`, then launch:
+   ```bash
+   saturn --mode code-audit
+   ```
+4. Inspect resolved Host state and active Mode:
+   ```bash
+   saturn status --json
+   ```
+
+### Automated Testing
+
+- **Plugin unit tests**: Test `setup(api, rawConfig)` with a lightweight mock `SaturnPluginRegistrarV1` object (see `tests/ctf-plugin.test.ts` for board, ledger, platform, and scope isolation assertions).
+- **Host Mode integration tests**: Follow `tests/single-host-mode.test.ts` using `composeRuntime(store, root, undefined, { configFile, mode: 'code-audit@1' })` with `modelFixture` from `tests/fixtures/responses-fixtures.ts` to verify prompt injection, tool allowlists, `MODE_MISMATCH` enforcement, and sandbox config resolution.
+
+Run the existing Mode and Plugin test suites to verify your environment:
+
+```bash
+pnpm exec vitest run tests/single-host-mode.test.ts tests/ctf-plugin.test.ts tests/external-plugins.test.ts
+```

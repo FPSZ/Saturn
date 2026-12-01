@@ -1,0 +1,1487 @@
+import { describe, it, expect, vi } from 'vitest';
+import { copyFile, mkdtemp, readFile, readdir } from 'node:fs/promises';
+import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
+import { canonicalJson, MAX_SESSION_HISTORY_PAGE_SIZE } from '@saturn-universe/core';
+import type {
+  AgentId,
+  AgentSessionId,
+  CommitRequest,
+  EventIntent,
+  CommandId,
+  MessageId,
+  JsonValue,
+  RunConfig,
+  RunId,
+  SessionId,
+  StepId,
+  ToolCallId,
+  TurnId,
+  WorkspaceId,
+  EventId,
+  EventPosition,
+} from '@saturn-universe/core';
+import { openSqliteStore, restoreSqliteBackup } from '../dist/index.js';
+import { writeFixtureBackupManifest } from '../test/backup-fixtures.js';
+import { Sqlite } from './driver.js';
+
+const workspaceId = 'w' as WorkspaceId;
+const time = '2026-11-10T00:00:00.000Z';
+const historicalBackup = path.resolve('packages/storage/test/fixtures/projection-v4/backup.sqlite');
+const hash = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex');
+function workspace(rootUri: string): EventIntent {
+  return {
+    id: randomUUID() as EventId,
+    type: 'workspace.created',
+    eventVersion: 1,
+    scope: { kind: 'workspace', workspaceId },
+    occurredAt: time,
+    causationId: null,
+    payload: { workspace: { id: workspaceId, rootUri, status: 'open', createdAt: time } },
+  };
+}
+function request(epoch: number, events: readonly EventIntent[], seq = 0): CommitRequest {
+  return {
+    commandId: randomUUID() as CommandId,
+    commandHash: hash(events),
+    correlationId: 'test',
+    actor: { kind: 'user', id: 'test' },
+    hostEpoch: epoch,
+    events,
+    expected: [{ stream: { kind: 'workspace', id: workspaceId }, lastSeq: seq }],
+  };
+}
+
+describe('real worker SQLite commits', () => {
+  it('reports a stable storage error when SQLite cannot open during worker startup', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/storage-worker-startup-error-'));
+    await expect(openSqliteStore({ filename: root, instanceId: 'owner' })).rejects.toMatchObject({
+      code: 'STORAGE_UNAVAILABLE',
+      cause: expect.any(Error),
+    });
+  });
+
+  it('keeps the first fatal worker error for pending and later requests', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/storage-worker-fatal-error-'));
+    const postMessage = Worker.prototype.postMessage;
+    let openedWorker!: Worker;
+    const openSpy = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
+      this: Worker,
+      ...args: Parameters<Worker['postMessage']>
+    ) {
+      openedWorker = this;
+      return postMessage.apply(this, args);
+    });
+    const store = await openSqliteStore({
+      filename: path.join(root, 'runtime.sqlite'),
+      instanceId: 'owner',
+    }).finally(() => openSpy.mockRestore());
+    try {
+      const pending = store.head().catch((error: unknown) => error);
+      const cause = new Error('injected worker failure');
+      openedWorker.emit('error', cause);
+      const first = await pending;
+      await openedWorker.terminate();
+
+      expect(first).toMatchObject({ code: 'STORAGE_UNAVAILABLE', cause });
+      await expect(store.head()).rejects.toBe(first);
+      await expect(store.close()).rejects.toBe(first);
+    } finally {
+      await store.close().catch(() => undefined);
+    }
+  });
+
+  it('releases a queue slot when posting a request to the worker fails', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/storage-post-failure-'));
+    const store = await openSqliteStore({
+      filename: path.join(root, 'runtime.sqlite'),
+      instanceId: 'owner',
+      maxQueue: 1,
+    });
+    try {
+      const valid = request(store.epoch, [workspace(root)]);
+      await expect(store.commit(new Proxy(valid, {}))).rejects.toMatchObject({ name: 'DataCloneError' });
+      await expect(store.commit(valid)).resolves.toMatchObject({ lastPosition: '1' });
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('drains admitted writes during concurrent close with a full queue', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/storage-close-queue-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    const store = await openSqliteStore({ filename, instanceId: 'owner', maxQueue: 1 });
+    const committed = store.commit(request(store.epoch, [workspace(root)]));
+    const busy = store.head();
+    const closed = store.close();
+    const closedAgain = store.close();
+    const rejectedDuringClose = store.head();
+    const results = await Promise.allSettled([committed, busy, closed, closedAgain, rejectedDuringClose]);
+
+    expect(results).toMatchObject([
+      { status: 'fulfilled', value: { lastPosition: '1' } },
+      { status: 'rejected', reason: { code: 'STORAGE_BUSY' } },
+      { status: 'fulfilled' },
+      { status: 'fulfilled' },
+      { status: 'rejected', reason: { code: 'STORAGE_UNAVAILABLE' } },
+    ]);
+    expect(closedAgain).toBe(closed);
+
+    const reopened = await openSqliteStore({ filename, instanceId: 'next-owner' });
+    try {
+      expect(await reopened.head()).toBe('1');
+    } finally {
+      await reopened.close();
+    }
+  });
+
+  it.each(['new', 'existing'] as const)('serializes concurrent open of a %s database', async (kind) => {
+    const root = await mkdtemp(path.resolve('.tmp/concurrent-storage-open-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    const through = kind === 'existing' ? '1' : '0';
+    if (kind === 'existing') {
+      const store = await openSqliteStore({ filename, instanceId: 'initial-owner' });
+      try {
+        await store.commit(request(store.epoch, [workspace(root)]));
+      } finally {
+        await store.close();
+      }
+    }
+
+    const results = await Promise.allSettled(
+      Array.from({ length: 6 }, (_, index) => openSqliteStore({ filename, instanceId: `owner-${index}` })),
+    );
+    const stores = results.flatMap((result) => (result.status === 'fulfilled' ? [result.value] : []));
+    try {
+      expect(
+        results.flatMap((result) => (result.status === 'rejected' ? [result.reason.message] : [])),
+      ).toEqual([]);
+      expect(new Set(stores.map((store) => store.epoch)).size).toBe(6);
+      const snapshots = await Promise.all(stores.map((store) => store.snapshot()));
+      expect(new Set(snapshots.map(({ generation }) => generation)).size).toBe(1);
+      expect(snapshots.map(({ state }) => state.through)).toEqual(Array(6).fill(through));
+    } finally {
+      for (const store of stores) await store.close();
+    }
+  });
+
+  it('rolls back the lease when rebuilding a stale checkpoint fails', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/checkpoint-rebuild-rollback-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    const initial = await openSqliteStore({ filename, instanceId: 'initial-owner' });
+    try {
+      await initial.commit(request(initial.epoch, [workspace(root)]));
+    } finally {
+      await initial.close();
+    }
+    const db = new Sqlite(filename);
+    try {
+      const lease = db.prepare('SELECT epoch FROM host_leases WHERE singleton=1');
+      const projection = db.prepare('SELECT active_generation FROM projection_meta WHERE singleton=1');
+      const migrations = db.prepare('SELECT version,checksum FROM schema_migrations ORDER BY version');
+      const before = { lease: lease.get(), projection: projection.get(), migrations: migrations.all() };
+      db.exec("UPDATE checkpoints SET projection_version=2 WHERE projection_name='core'");
+      db.exec(
+        "CREATE TRIGGER reject_upgrade BEFORE INSERT ON checkpoints BEGIN SELECT RAISE(ABORT,'injected upgrade failure'); END",
+      );
+
+      await expect(openSqliteStore({ filename, instanceId: 'failed-upgrade' })).rejects.toThrow(
+        'injected upgrade failure',
+      );
+      expect({ lease: lease.get(), projection: projection.get(), migrations: migrations.all() }).toEqual(
+        before,
+      );
+      db.exec('DROP TRIGGER reject_upgrade');
+    } finally {
+      db.close();
+    }
+    const store = await openSqliteStore({ filename, instanceId: 'retry-upgrade' });
+    try {
+      expect(await store.head()).toBe('1');
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('rebuilds a previous projection version from EventLog before exposing current state', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/m2-projection-upgrade-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    let store = await openSqliteStore({ filename, instanceId: 'old' });
+    await store.commit(request(store.epoch, [workspace(root)]));
+    const original = await store.snapshot();
+    await store.close();
+    const db = new Sqlite(filename);
+    try {
+      db.exec("UPDATE checkpoints SET projection_version=2 WHERE projection_name='core'");
+    } finally {
+      db.close();
+    }
+    store = await openSqliteStore({ filename, instanceId: 'new' });
+    try {
+      expect((await store.snapshot()).generation).toBeGreaterThan(original.generation);
+      expect((await store.snapshot()).state).toEqual(original.state);
+      expect(await store.head()).toBe('1');
+      const upgraded = new Sqlite(filename, { readonly: true });
+      try {
+        // Existing databases store these checksums. Appending a migration must leave them intact.
+        expect(
+          upgraded
+            .prepare('SELECT version,checksum FROM schema_migrations WHERE version<=2 ORDER BY version')
+            .all(),
+        ).toEqual([
+          { version: 1, checksum: 'c07500c517d0dda37adfeb5a982d262596c07d1dc9c1b33af2890f3a3a2a5956' },
+          { version: 2, checksum: 'e650da3f9d101131781d714bd19c30ba7e3fab19cc4a3bb425f090f61f6d0d0b' },
+        ]);
+        expect(upgraded.prepare('SELECT * FROM teams').all()).toEqual([]);
+      } finally {
+        upgraded.close();
+      }
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('rejects a prerelease database before changing its schema or write lease', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/retired-storage-schema-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    await copyFile(historicalBackup, filename);
+    const db = new Sqlite(filename, { readonly: true });
+    try {
+      const migrations = db.prepare('SELECT version,checksum FROM schema_migrations ORDER BY version');
+      const lease = db.prepare('SELECT * FROM host_leases');
+      const before = { migrations: migrations.all(), lease: lease.all() };
+      expect(before.migrations.map(({ version }) => version)).toEqual([1]);
+      const opening = openSqliteStore({ filename, instanceId: 'rejected-owner' });
+      try {
+        await expect(opening).rejects.toMatchObject({ code: 'MIGRATION_REQUIRED' });
+      } finally {
+        await opening.then(
+          (store) => store.close(),
+          () => {},
+        );
+      }
+      expect({ migrations: migrations.all(), lease: lease.all() }).toEqual(before);
+      expect(db.prepare("SELECT name FROM sqlite_schema WHERE name='teams'").get()).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('treats a nonempty SQLite database without a schema ledger as an unsupported format', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/unrecognized-storage-schema-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    const db = new Sqlite(filename);
+    try {
+      db.exec('CREATE TABLE unrelated (value TEXT NOT NULL)');
+      db.prepare('INSERT INTO unrelated VALUES (?)').run('existing data');
+      await expect(openSqliteStore({ filename, instanceId: 'rejected-owner' })).rejects.toMatchObject({
+        code: 'MIGRATION_REQUIRED',
+      });
+      expect(db.prepare('SELECT value FROM unrelated').all()).toEqual([{ value: 'existing data' }]);
+      expect(
+        db.prepare("SELECT name FROM sqlite_schema WHERE name='schema_migrations'").get(),
+      ).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('rebuilds an incomplete current-version checkpoint from EventLog', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/incomplete-checkpoint-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    const store = await openSqliteStore({ filename, instanceId: 'writer', checkpointInterval: 1 });
+    await store.commit(request(store.epoch, [workspace(root)]));
+    const before = await store.snapshot();
+    await store.close();
+
+    const { runIdsBySession: _missing, ...indexes } = before.state.indexes;
+    const serialized = JSON.stringify({ ...before.state, indexes });
+    const db = new Sqlite(filename);
+    try {
+      db.prepare('UPDATE checkpoints SET snapshot_json=?,snapshot_hash=? WHERE generation=?').run(
+        serialized,
+        createHash('sha256').update(serialized).digest('hex'),
+        before.generation,
+      );
+    } finally {
+      db.close();
+    }
+
+    const reopened = await openSqliteStore({ filename, instanceId: 'reader' });
+    try {
+      const after = await reopened.snapshot();
+      expect(after.generation).toBeGreaterThan(before.generation);
+      expect(after.state).toEqual(before.state);
+    } finally {
+      await reopened.close();
+    }
+  });
+
+  it('rebuilds a checkpoint whose valid bytes disagree with its generation digest', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/checkpoint-generation-digest-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    const store = await openSqliteStore({ filename, instanceId: 'writer', checkpointInterval: 1 });
+    await store.commit(request(store.epoch, [workspace(root)]));
+    const before = await store.snapshot();
+    await store.close();
+
+    const db = new Sqlite(filename);
+    try {
+      const snapshot = JSON.stringify({
+        ...before.state,
+        workspaces: { [workspaceId]: { ...before.state.workspaces[workspaceId], rootUri: 'file:///wrong' } },
+      });
+      const digest = createHash('sha256').update(snapshot).digest('hex');
+      db.prepare('UPDATE checkpoints SET snapshot_json=?,snapshot_hash=? WHERE generation=?').run(
+        snapshot,
+        digest,
+        before.generation,
+      );
+    } finally {
+      db.close();
+    }
+
+    const reopened = await openSqliteStore({ filename, instanceId: 'reader' });
+    try {
+      const recovered = await reopened.snapshot();
+      expect.soft(recovered.state.workspaces[workspaceId]?.rootUri).toBe(root);
+      expect(recovered.generation).toBeGreaterThan(before.generation);
+    } finally {
+      await reopened.close();
+    }
+  });
+
+  it('commits, reads, deduplicates, checks OCC, notifies after commit and persists across reopen', async () => {
+    const dir = await mkdtemp(path.resolve('.tmp/store-'));
+    const filename = path.join(dir, 'runtime.sqlite');
+    let store = await openSqliteStore({ filename, instanceId: 'one' });
+    try {
+      const command = request(store.epoch, [workspace(dir)]);
+      const notifications: string[] = [];
+      store.subscribe((cursor) => {
+        notifications.push(cursor);
+        throw new Error('consumer error');
+      });
+      const first = await store.commit(command);
+      expect(first.lastPosition).toBe('1');
+      expect(notifications).toEqual(['1']);
+      expect(await store.commit(command)).toEqual({ ...first, deduplicated: true });
+      await expect(store.commit({ ...command, commandHash: hash('different') })).rejects.toMatchObject({
+        code: 'IDEMPOTENCY_CONFLICT',
+      });
+      const archive = {
+        ...workspace(dir),
+        type: 'workspace.archived',
+        payload: { reason: 'done' },
+      } as EventIntent;
+      await expect(store.commit(request(store.epoch, [archive]))).rejects.toMatchObject({
+        code: 'VERSION_CONFLICT',
+      });
+      const race = request(store.epoch, [archive], 1);
+      const results = await Promise.allSettled([
+        store.commit(race),
+        store.commit({ ...race, commandId: randomUUID() as CommandId }),
+      ]);
+      expect(results.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
+      expect(await store.head()).toBe('2');
+      expect(await store.readStream({ kind: 'workspace', id: workspaceId }, 0, 10)).toHaveLength(2);
+      const before = await store.snapshot();
+      const epoch = store.epoch;
+      await store.close();
+      store = await openSqliteStore({ filename, instanceId: 'two' });
+      expect(store.epoch).toBe(epoch + 1);
+      expect(await store.snapshot()).toEqual(before);
+      expect(await store.commit(command)).toMatchObject({ deduplicated: true });
+      await expect(store.commit({ ...request(epoch, [archive], 2) })).rejects.toMatchObject({
+        code: 'STALE_HOST',
+      });
+    } finally {
+      await store.close();
+    }
+  });
+
+  it.each(['rebuild', 'close'] as const)(
+    'keeps the current generation and checkpoint when the stale worker requests %s',
+    async (operation) => {
+      const root = await mkdtemp(path.resolve('.tmp/store-stale-generation-'));
+      const filename = path.join(root, 'runtime.sqlite');
+      const prior = await openSqliteStore({ filename, instanceId: 'prior' });
+      let current: Awaited<ReturnType<typeof openSqliteStore>> | undefined;
+      try {
+        const allocator = new Sqlite(filename);
+        try {
+          allocator.prepare("INSERT INTO sqlite_sequence(name,seq) VALUES('events',?)").run(255n);
+        } finally {
+          allocator.close();
+        }
+        const original = request(prior.epoch, [workspace(pathToFileURL(root).href)]);
+        await expect(prior.commit(original)).resolves.toMatchObject({ lastPosition: '256' });
+
+        current = await openSqliteStore({ filename, instanceId: 'current', checkpointInterval: 1 });
+        expect(current.epoch).toBe(prior.epoch + 1);
+        const archive = {
+          ...workspace(pathToFileURL(root).href),
+          type: 'workspace.archived',
+          payload: { reason: 'done' },
+        } as EventIntent;
+        await expect(current.commit(request(current.epoch, [archive], 1))).resolves.toMatchObject({
+          lastPosition: '257',
+        });
+        await expect(prior.commit(original)).resolves.toMatchObject({ deduplicated: true });
+        const before = await current.snapshot();
+        const db = new Sqlite(filename, { readonly: true });
+        try {
+          const activeCheckpoint = db.prepare(
+            `SELECT generation,CAST(through_position AS TEXT) position FROM checkpoints
+             WHERE generation=(SELECT active_generation FROM projection_meta WHERE singleton=1) AND scope_key='global'`,
+          );
+          const expected = { generation: before.generation, position: '257' };
+          expect(activeCheckpoint.get()).toEqual(expected);
+          if (operation === 'rebuild') {
+            await expect(prior.rebuild()).rejects.toMatchObject({ code: 'STALE_HOST' });
+          } else {
+            await prior.close();
+          }
+          expect(activeCheckpoint.get()).toEqual(expected);
+          expect(await current.snapshot()).toEqual(before);
+        } finally {
+          db.close();
+        }
+      } finally {
+        try {
+          await current?.close();
+        } finally {
+          await prior.close();
+        }
+      }
+    },
+  );
+
+  it('rolls back event, receipt, head and projection together on reducer failure and enforces append-only SQL', async () => {
+    const dir = await mkdtemp(path.resolve('.tmp/rollback-'));
+    const filename = path.join(dir, 'runtime.sqlite');
+    const store = await openSqliteStore({ filename, instanceId: 'rollback' });
+    try {
+      const bad = request(store.epoch, [workspace(dir), workspace(dir)]);
+      await expect(store.commit(bad)).rejects.toMatchObject({ code: 'INVALID_TRANSITION' });
+      expect(await store.head()).toBe('0');
+      expect(await store.receipt(bad.commandId, bad.commandHash)).toBeNull();
+      expect((await store.snapshot()).state.workspaces).toEqual({});
+      await store.commit(request(store.epoch, [workspace(dir)]));
+      const db = new Sqlite(filename);
+      try {
+        expect(() => db.prepare('UPDATE events SET event_version=2').run()).toThrow('append-only');
+        expect(() => db.prepare('DELETE FROM events').run()).toThrow('append-only');
+      } finally {
+        db.close();
+      }
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('rebuilds a generation and reopens a verified online backup', async () => {
+    const dir = await mkdtemp(path.resolve('.tmp/backup-'));
+    const filename = path.join(dir, 'runtime.sqlite');
+    const store = await openSqliteStore({ filename, instanceId: 'backup' });
+    try {
+      await store.commit(request(store.epoch, [workspace(dir)]));
+      const original = await store.snapshot();
+      const rebuilt = await store.rebuild();
+      expect(rebuilt.generation).toBe(2);
+      expect((await store.snapshot()).state).toEqual(original.state);
+      const destination = path.join(dir, 'backup.sqlite');
+      const backup = await store.backup(destination);
+      expect(backup.through).toBe('1');
+      const backupBytes = await readFile(destination);
+      expect(JSON.parse(await readFile(backup.manifestPath, 'utf8'))).toMatchObject({
+        databaseSha256: createHash('sha256').update(backupBytes).digest('hex'),
+      });
+      const restoreFile = path.join(dir, 'restored.sqlite');
+      const requests = vi.spyOn(Worker.prototype, 'postMessage');
+      try {
+        expect(
+          await restoreSqliteBackup({
+            source: destination,
+            destination: restoreFile,
+            instanceId: 'restore-verifier',
+          }),
+        ).toMatchObject({ through: '1', eventCount: 1 });
+        const methods = requests.mock.calls.map(([message]) => (message as { method: string }).method);
+        expect(methods).toContain('backupCoverage');
+        expect(methods).not.toContain('readGlobal');
+      } finally {
+        requests.mockRestore();
+      }
+      const restored = await openSqliteStore({ filename: restoreFile, instanceId: 'restore' });
+      try {
+        expect((await restored.snapshot()).state).toEqual(original.state);
+        expect((await restored.verify()).quickCheck).toBe('ok');
+      } finally {
+        await restored.close();
+      }
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('keeps the winning backup intact when independent workers publish to the same destination', async () => {
+    const dir = await mkdtemp(path.resolve('.tmp/concurrent-backup-'));
+    const first = await openSqliteStore({ filename: path.join(dir, 'first.sqlite'), instanceId: 'first' });
+    try {
+      const second = await openSqliteStore({
+        filename: path.join(dir, 'second.sqlite'),
+        instanceId: 'second',
+      });
+      try {
+        await first.commit(request(first.epoch, [workspace(dir)]));
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const filename = path.join(dir, `backup-${attempt}.sqlite`);
+          const results = await Promise.allSettled([first.backup(filename), second.backup(filename)]);
+          expect(results.filter(({ status }) => status === 'fulfilled')).toHaveLength(1);
+          const winner = results[0].status === 'fulfilled' ? 0 : 1;
+          expect(results[1 - winner]).toMatchObject({
+            status: 'rejected',
+            reason: { code: 'DESTINATION_EXISTS' },
+          });
+          const restored = await restoreSqliteBackup({
+            source: filename,
+            destination: path.join(dir, `restored-${attempt}`, 'runtime.sqlite'),
+            instanceId: 'restore',
+          });
+          expect(restored).toMatchObject({ through: winner === 0 ? '1' : '0', eventCount: 1 - winner });
+        }
+      } finally {
+        await second.close();
+      }
+    } finally {
+      await first.close();
+    }
+  });
+
+  it('publishes a backup only when the projection and SQLite snapshot cover the same EventLog head', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/store-stale-backup-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    const prior = await openSqliteStore({ filename, instanceId: 'prior' });
+    let current: Awaited<ReturnType<typeof openSqliteStore>> | undefined;
+    try {
+      current = await openSqliteStore({ filename, instanceId: 'current' });
+      const empty = path.join(root, 'empty.sqlite');
+      await expect(prior.backup(empty)).resolves.toMatchObject({ through: '0' });
+      await expect(
+        restoreSqliteBackup({
+          source: empty,
+          destination: path.join(root, 'restore-empty', 'runtime.sqlite'),
+          instanceId: 'restore-empty',
+        }),
+      ).resolves.toMatchObject({ through: '0', eventCount: 0 });
+
+      await expect(
+        current.commit(request(current.epoch, [workspace(pathToFileURL(root).href)])),
+      ).resolves.toMatchObject({
+        lastPosition: '1',
+      });
+      const output = await mkdtemp(path.join(root, 'output-'));
+      const destination = path.join(output, 'backup.sqlite');
+      await expect(prior.backup(destination)).rejects.toMatchObject({ code: 'INVALID_BACKUP' });
+      expect(await readdir(output)).toEqual([]);
+      await expect(current.backup(destination)).resolves.toMatchObject({ through: '1' });
+      await expect(
+        restoreSqliteBackup({
+          source: destination,
+          destination: path.join(root, 'restore-current', 'runtime.sqlite'),
+          instanceId: 'restore-current',
+        }),
+      ).resolves.toMatchObject({ through: '1', eventCount: 1 });
+    } finally {
+      try {
+        await current?.close();
+      } finally {
+        await prior.close();
+      }
+    }
+  });
+
+  it.each(['an unknown event version', 'an invalid event payload'])(
+    'rejects a backup with %s before publishing its files',
+    async (failure) => {
+      const root = await mkdtemp(path.resolve('.tmp/store-invalid-backup-event-'));
+      const filename = path.join(root, 'runtime.sqlite');
+      const output = await mkdtemp(path.join(root, 'backup-'));
+      const store = await openSqliteStore({ filename, instanceId: 'backup-event-check' });
+      try {
+        const committed = await store.commit(request(store.epoch, [workspace(pathToFileURL(root).href)]));
+        const db = new Sqlite(filename);
+        try {
+          db.exec('DROP TRIGGER events_no_update');
+          if (failure === 'an unknown event version') {
+            db.prepare('UPDATE events SET event_version=999 WHERE position=?').run(
+              BigInt(committed.lastPosition),
+            );
+          } else {
+            db.prepare("UPDATE events SET payload_json='{}' WHERE position=?").run(
+              BigInt(committed.lastPosition),
+            );
+          }
+        } finally {
+          db.close();
+        }
+        await expect(store.backup(path.join(output, 'runtime.sqlite'))).rejects.toMatchObject({
+          code: 'MIGRATION_REQUIRED',
+        });
+        expect(await readdir(output)).toEqual([]);
+        expect(await store.head()).toBe(committed.lastPosition);
+      } finally {
+        await store.close();
+      }
+    },
+  );
+
+  it('keeps the old generation after failed rebuild, then switches atomically on success', async () => {
+    const dir = await mkdtemp(path.resolve('.tmp/rebuild-failure-'));
+    const filename = path.join(dir, 'runtime.sqlite');
+    const store = await openSqliteStore({ filename, instanceId: 'rebuild-failure' });
+    try {
+      await store.commit(request(store.epoch, [workspace(dir)]));
+      const original = await store.snapshot();
+      const db = new Sqlite(filename);
+      try {
+        db.exec(
+          "CREATE TRIGGER reject_rebuild BEFORE INSERT ON checkpoints WHEN NEW.generation>1 BEGIN SELECT RAISE(ABORT,'test projection failure'); END",
+        );
+        await expect(store.rebuild()).rejects.toThrow('test projection failure');
+        expect(await store.snapshot()).toEqual(original);
+        expect(
+          db.prepare("SELECT COUNT(*) value FROM projection_generations WHERE status='active'").get()!.value,
+        ).toBe(1);
+        db.exec('DROP TRIGGER reject_rebuild');
+      } finally {
+        db.close();
+      }
+      await store.rebuild();
+      expect((await store.snapshot()).state).toEqual(original.state);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('rolls back SQL projector failures and preserves positions above the JS safe-integer limit', async () => {
+    const dir = await mkdtemp(path.resolve('.tmp/positions-'));
+    const filename = path.join(dir, 'runtime.sqlite');
+    const store = await openSqliteStore({ filename, instanceId: 'positions' });
+    try {
+      const db = new Sqlite(filename);
+      try {
+        db.exec(
+          "CREATE TRIGGER reject_workspace BEFORE INSERT ON workspaces BEGIN SELECT RAISE(ABORT,'test SQL projector failure'); END",
+        );
+        const cmd = request(store.epoch, [workspace(dir)]);
+        await expect(store.commit(cmd)).rejects.toMatchObject({ code: 'PROJECTION_FAILED' });
+        expect(await store.head()).toBe('0');
+        expect(await store.receipt(cmd.commandId, cmd.commandHash)).toBeNull();
+        db.exec('DROP TRIGGER reject_workspace');
+        db.prepare("INSERT INTO sqlite_sequence(name,seq) VALUES('events',?)").run(9007199254740992n);
+      } finally {
+        db.close();
+      }
+      const receipt = await store.commit(request(store.epoch, [workspace(dir)]));
+      expect(receipt.lastPosition).toBe('9007199254740993');
+      expect((await store.readGlobal('0' as EventPosition, receipt.lastPosition, 10))[0]!.position).toBe(
+        '9007199254740993',
+      );
+      const allocator = new Sqlite(filename);
+      try {
+        allocator.prepare("UPDATE sqlite_sequence SET seq=? WHERE name='events'").run(9223372036854775806n);
+      } finally {
+        allocator.close();
+      }
+      const archive = {
+        ...workspace(dir),
+        type: 'workspace.archived',
+        payload: { reason: 'capacity test' },
+      } as EventIntent;
+      expect((await store.commit(request(store.epoch, [archive], 1))).lastPosition).toBe(
+        '9223372036854775807',
+      );
+      await expect(
+        store.commit(request(store.epoch, [{ ...archive, id: randomUUID() as EventId }], 2)),
+      ).rejects.toMatchObject({ code: 'STORAGE_CAPACITY' });
+      const snapshot = await store.snapshot();
+      await store.rebuild();
+      expect((await store.snapshot()).state).toEqual(snapshot.state);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('restores business rows, stream heads and command receipts from EventLog after derived caches are removed', async () => {
+    const dir = await mkdtemp(path.resolve('.tmp/recovery-'));
+    const filename = path.join(dir, 'runtime.sqlite');
+    const store = await openSqliteStore({ filename, instanceId: 'recovery' });
+    try {
+      const original = request(store.epoch, [workspace(dir)]);
+      const receipt = await store.commit(original);
+      const db = new Sqlite(filename);
+      try {
+        db.exec(
+          'DELETE FROM workspaces; DELETE FROM checkpoints; DELETE FROM event_streams; DELETE FROM command_receipts;',
+        );
+      } finally {
+        db.close();
+      }
+      await store.rebuild();
+      expect((await store.snapshot()).state.workspaces[workspaceId]!.rootUri).toBe(dir);
+      expect(await store.commit(original)).toEqual({ ...receipt, deduplicated: true });
+      const archive = {
+        ...workspace(dir),
+        type: 'workspace.archived',
+        payload: { reason: 'recovered' },
+      } as EventIntent;
+      expect((await store.commit(request(store.epoch, [archive], 1))).lastPosition).toBe('2');
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('shares the exact SQLite stream head between readers and commit version checks', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/stream-head-count-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    const store = await openSqliteStore({ filename, instanceId: 'stream-head-count' });
+    const stream = { kind: 'workspace', id: workspaceId } as const;
+    const db = new Sqlite(filename);
+    try {
+      expect(await store.streamHeads([stream])).toEqual([{ stream, lastSeq: 0 }]);
+      await store.commit(request(store.epoch, [workspace(root)]));
+      const before = await store.snapshot();
+      const archive: EventIntent = {
+        ...workspace(root),
+        type: 'workspace.archived',
+        scope: { kind: 'workspace', workspaceId },
+        payload: { reason: 'stream head boundary' },
+      };
+      const updateHead = db.prepare('UPDATE event_streams SET last_seq=? WHERE scope_kind=? AND stream_id=?');
+      const atCapacity = Number.MAX_SAFE_INTEGER;
+      updateHead.run(BigInt(atCapacity), stream.kind, stream.id);
+      expect(await store.streamHeads([stream])).toEqual([{ stream, lastSeq: atCapacity }]);
+      await expect(store.commit(request(store.epoch, [archive], atCapacity))).rejects.toMatchObject({
+        code: 'STORAGE_CAPACITY',
+      });
+
+      updateHead.run(BigInt(atCapacity) + 2n, stream.kind, stream.id);
+      const retry = request(store.epoch, [archive], 1);
+      await expect.soft(store.streamHeads([stream])).rejects.toMatchObject({ code: 'STORAGE_CAPACITY' });
+      await expect.soft(store.commit(retry)).rejects.toMatchObject({ code: 'STORAGE_CAPACITY' });
+      expect(await store.snapshot()).toEqual(before);
+      expect(await store.head()).toBe(before.state.through);
+      expect(await store.receipt(retry.commandId, retry.commandHash)).toBeNull();
+
+      updateHead.run(1n, stream.kind, stream.id);
+      expect((await store.commit(retry)).events[0]?.streamSeq).toBe(2);
+      expect(await store.streamHeads([stream])).toEqual([{ stream, lastSeq: 2 }]);
+    } finally {
+      db.close();
+      await store.close();
+    }
+  });
+});
+
+const legacyBackupManifestVariations = [
+  'without indexes or teams',
+  'without teams',
+  'without searches',
+  'without a digest',
+  'without a bundle or digest',
+] as const;
+it.each(legacyBackupManifestVariations)(
+  'rejects a retired backup %s before publishing anything',
+  async (variant) => {
+    const root = await mkdtemp(path.resolve('.tmp/m3c-legacy-backup-'));
+    const store = await openSqliteStore({
+      filename: path.join(root, 'source.sqlite'),
+      instanceId: randomUUID(),
+    });
+    try {
+      await store.commit(request(store.epoch, [workspace(root)]));
+      const original = (await store.snapshot()).state;
+      const { teams: _teams, ...preTeam } = original;
+      const { indexes: _indexes, ...preIndexes } = preTeam;
+      const { searches: _searches, ...preSearches } = original;
+      const source = path.join(root, 'backup.sqlite');
+      await store.backup(source);
+      const manifest = JSON.parse(await readFile(source + '.manifest.json', 'utf8')) as Record<
+        string,
+        unknown
+      >;
+      switch (variant) {
+        case 'without indexes or teams':
+          manifest.stateDigest = hash(preIndexes);
+          break;
+        case 'without teams':
+          manifest.stateDigest = hash(preTeam);
+          break;
+        case 'without searches':
+          manifest.stateDigest = hash(preSearches);
+          break;
+        case 'without a digest':
+          manifest.version = 2;
+          delete manifest.stateDigest;
+          break;
+        case 'without a bundle or digest':
+          manifest.version = 1;
+          manifest.artifactIds = [];
+          delete manifest.artifacts;
+          delete manifest.stateDigest;
+          break;
+      }
+      await writeFixtureBackupManifest(source, manifest);
+      const target = await mkdtemp(path.join(root, 'restore-'));
+      const destination = path.join(target, 'runtime.sqlite');
+      await expect(
+        restoreSqliteBackup({ source, destination, instanceId: randomUUID() }),
+      ).rejects.toMatchObject({
+        code: 'INVALID_BACKUP',
+        message: variant.startsWith('without a ')
+          ? 'unsupported backup manifest version'
+          : 'restored state digest mismatch',
+      });
+      expect(await readdir(target)).toEqual([]);
+    } finally {
+      await store.close();
+    }
+  },
+);
+
+it.each(['todo_write', 'skill'] as const)('reads session pages with %s', async (toolName) => {
+  const dir = await mkdtemp(path.resolve('.tmp/session-details-'));
+  const filename = path.join(dir, 'runtime.sqlite');
+  const store = await openSqliteStore({
+    filename,
+    instanceId: randomUUID(),
+  });
+  try {
+    const sessionId = 's-det' as SessionId;
+    const agentId = 'a-det' as AgentId;
+    const agentSessionId = 'as-det' as AgentSessionId;
+    const run1Id = 'r-det-1' as RunId;
+    const turn1Id = 't-det-1' as TurnId;
+    const msg1Id = 'm-det-1' as MessageId;
+    const step1Id = 'st-det-1' as StepId;
+    const asst1Id = 'ma-det-1' as MessageId;
+    const call1Id = 'tc-det-1' as ToolCallId;
+    const tool1Id = 'mt-det-1' as MessageId;
+    const attempt1Id = 'att-det-1' as import('@saturn-universe/core').AttemptId;
+    const run2Id = 'r-det-2' as RunId;
+    const turn2Id = 't-det-2' as TurnId;
+    const msg2Id = 'm-det-2' as MessageId;
+    const todos = [{ id: '1', content: 'Task one', status: 'in_progress' }];
+    const toolArguments: JsonValue =
+      toolName === 'todo_write' ? { todos } : { action: 'load', skill: 'docs' };
+    const document = '文'.repeat(96_000);
+    const toolData: JsonValue = toolName === 'todo_write' ? { kind: 'todo_write', todos } : { document };
+
+    const makeEvent = <T extends EventIntent['type']>(
+      type: T,
+      scope: EventIntent['scope'],
+      payload: Extract<EventIntent, { type: T }>['payload'],
+    ): EventIntent =>
+      ({
+        id: randomUUID() as EventId,
+        type,
+        eventVersion: 1,
+        scope,
+        occurredAt: time,
+        causationId: null,
+        payload,
+      }) as EventIntent;
+
+    const sessionScope = { kind: 'session' as const, workspaceId, sessionId };
+    const agentCreateScope = {
+      kind: 'agent_session' as const,
+      workspaceId,
+      sessionId,
+      agentId,
+      agentSessionId,
+    };
+    const agentRun1Scope = { ...agentCreateScope, runId: run1Id };
+    const run1Scope = { kind: 'run' as const, workspaceId, sessionId, runId: run1Id };
+    const run2Scope = { kind: 'run' as const, workspaceId, sessionId, runId: run2Id };
+    const agentRun2Scope = { ...agentCreateScope, runId: run2Id };
+
+    const cfg: RunConfig = {
+      modeRef: 'm1',
+      model: { providerId: 'p', modelId: 'm', profileRef: 'prof' },
+      policyVersion: '1',
+      toolSetVersion: '1',
+      limits: {
+        maxModelAttempts: 10,
+        maxToolCalls: 10,
+        maxSteps: 10,
+        maxTotalTokens: 10000,
+        wallTimeMs: 60000,
+        modelTimeoutMs: 10000,
+        toolTimeoutMs: 10000,
+        maxParallelTools: 2,
+      },
+      retry: { modelMaxAttemptsPerCall: 1, toolMaxAttemptsPerCall: 1, baseDelayMs: 10, maxDelayMs: 10 },
+      responses: { storage: 'local_stateless' },
+    };
+
+    const reqId = 'req-det-1' as import('@saturn-universe/core').RequestId;
+    const binding = {
+      profileId: 'p',
+      profileRevision: '1',
+      endpointFingerprint: 'fp',
+      credentialScopeRef: 'cred',
+      modelId: 'm',
+      codecId: 'saturn-responses',
+      codecVersion: 1,
+      compatibilityKey: 'ck',
+      capabilityDigest: 'cd',
+    };
+    const modelReq = {
+      id: reqId,
+      callGroupId: 'cg-1',
+      attempt: 1,
+      agentSessionId,
+      runId: run1Id,
+      turnId: turn1Id,
+      model: cfg.model,
+      binding,
+      responses: {
+        version: 1 as const,
+        binding,
+        epochId: 'ep-1',
+        decision: { kind: 'new' as const },
+        fullInputDigest: hash([]),
+        configurationDigest: 'cfg',
+        replaySources: [],
+        transport: { kind: 'local_replay' as const },
+      },
+      responsesOptions: cfg.responses,
+      output: { kind: 'text' as const },
+      maxOutputTokens: 100,
+      budget: { estimatedInputTokens: 10, reservedTotalTokens: 110, accuracy: 'tokenizer' as const },
+      context: { surfaceSeq: 4, selectedMessageIds: [], assemblyHash: 'ah', providerVersions: {} },
+    };
+    const fcItem = {
+      kind: 'function_call' as const,
+      value: {
+        type: 'function_call' as const,
+        id: 'fc-1',
+        call_id: 'pc-1',
+        name: toolName,
+        arguments: JSON.stringify(toolArguments),
+      },
+    };
+    const modelResp = {
+      requestId: reqId,
+      providerResponseId: 'resp-1',
+      content: [],
+      toolCalls: [
+        {
+          outputIndex: 0,
+          providerCallId: 'pc-1',
+          toolName,
+          arguments: {
+            kind: 'json' as const,
+            value: toolArguments,
+          },
+        },
+      ],
+      turnDisposition: 'tool_calls' as const,
+      finishReason: 'tool_calls' as const,
+      usage: { inputTokens: 10, outputTokens: 5, accuracy: 'reported' as const },
+      continuation: {
+        version: 1 as const,
+        protocol: 'openai-responses' as const,
+        binding,
+        epochId: 'ep-1',
+        responseId: 'resp-1',
+        sourceRequestId: reqId,
+        requestInputDigest: modelReq.responses.fullInputDigest,
+        configurationDigest: 'cfg',
+        outputItems: [fcItem],
+        outputDigest: hash([fcItem.value]),
+        providerMetadata: {},
+        capture: { source: 'wire_json' as const, complete: true as const },
+      },
+    };
+    const call = {
+      id: call1Id,
+      assistantMessageId: asst1Id,
+      providerCallId: 'pc-1',
+      callIndex: 0,
+      toolName,
+      toolVersion: '1',
+      arguments: {
+        kind: 'json' as const,
+        value: toolArguments,
+      },
+    };
+    const toolResult = {
+      toolCallId: call1Id,
+      effect: 'none' as const,
+      outcome: {
+        status: 'success' as const,
+        content: [{ type: 'text' as const, text: 'updated' }],
+        data: toolData,
+      },
+    };
+
+    await store.commit({
+      commandId: randomUUID() as CommandId,
+      commandHash: hash('init'),
+      correlationId: 'test',
+      actor: { kind: 'user', id: 'test' },
+      hostEpoch: store.epoch,
+      expected: [
+        { stream: { kind: 'workspace', id: workspaceId }, lastSeq: 0 },
+        { stream: { kind: 'session', id: sessionId }, lastSeq: 0 },
+        { stream: { kind: 'agent_session', id: agentSessionId }, lastSeq: 0 },
+      ],
+      events: [
+        workspace(dir),
+        makeEvent(
+          'agent.created',
+          { kind: 'workspace', workspaceId },
+          {
+            agent: {
+              id: agentId,
+              workspaceId,
+              role: 'main',
+              defaultScope: 'session',
+              modeRef: 'm1',
+              createdAt: time,
+            },
+          },
+        ),
+        makeEvent('session.created', sessionScope, {
+          session: { id: sessionId, workspaceId, title: 'Details', status: 'open', createdAt: time },
+        }),
+        makeEvent('agent_session.created', agentCreateScope, {
+          agentSession: {
+            id: agentSessionId,
+            workspaceId,
+            agentId,
+            owner: { scope: 'session', sessionId },
+            status: 'open',
+            createdAt: time,
+          },
+        }),
+        makeEvent('session.agent.bound', sessionScope, {
+          binding: { sessionId, agentId, agentSessionId, role: 'main' },
+        }),
+      ],
+    });
+
+    expect(await store.sessionDetails(sessionId)).toMatchObject({
+      id: sessionId,
+      runCount: 0,
+      turnCount: 0,
+      todos: [],
+    });
+
+    await store.commit({
+      commandId: randomUUID() as CommandId,
+      commandHash: hash('run1'),
+      correlationId: 'test',
+      actor: { kind: 'user', id: 'test' },
+      hostEpoch: store.epoch,
+      expected: [
+        { stream: { kind: 'run', id: run1Id }, lastSeq: 0 },
+        { stream: { kind: 'agent_session', id: agentSessionId }, lastSeq: 1 },
+      ],
+      events: [
+        makeEvent('run.created', run1Scope, {
+          runId: run1Id,
+          inputMessageId: msg1Id,
+          workingDirectoryUri: dir,
+        }),
+        makeEvent('run.agent.attached', run1Scope, {
+          membership: { runId: run1Id, agentId, agentSessionId, role: 'main', config: cfg },
+        }),
+        makeEvent('turn.queued', agentRun1Scope, { turnId: turn1Id, ordinal: 1, inputMessageId: msg1Id }),
+        makeEvent('message.user.added', agentRun1Scope, {
+          message: {
+            id: msg1Id,
+            agentSessionId,
+            runId: run1Id,
+            turnId: turn1Id,
+            role: 'user',
+            content: [{ type: 'text', text: 'hi' }],
+          },
+        }),
+        makeEvent('run.started', run1Scope, { startedAt: time }),
+        makeEvent('turn.started', agentRun1Scope, { turnId: turn1Id, startedAt: time }),
+        makeEvent('step.started', agentRun1Scope, {
+          step: { id: step1Id, turnId: turn1Id, ordinal: 1, kind: 'model', status: 'running' },
+        }),
+        makeEvent('model.requested', agentRun1Scope, { stepId: step1Id, request: modelReq }),
+        makeEvent('model.responded', agentRun1Scope, { stepId: step1Id, response: modelResp }),
+        makeEvent('message.assistant.added', agentRun1Scope, {
+          requestId: reqId,
+          message: {
+            id: asst1Id,
+            agentSessionId,
+            runId: run1Id,
+            turnId: turn1Id,
+            role: 'assistant',
+            content: [],
+            toolCalls: [call],
+          },
+        }),
+        makeEvent('step.completed', agentRun1Scope, { stepId: step1Id }),
+        makeEvent('tool.call.requested', agentRun1Scope, {
+          turnId: turn1Id,
+          call,
+          executionKey: 'ek-1',
+          policyVersion: '1',
+          definition: {
+            name: toolName,
+            version: '1',
+            description: toolName,
+            inputSchema: { type: 'object' },
+            source: { kind: 'builtin' },
+            effects: 'read',
+            supportsIdempotencyKey: false,
+            supportsReconcile: false,
+            concurrency: 'serial_per_run',
+            timeoutMs: 10000,
+          },
+        }),
+        makeEvent('step.started', agentRun1Scope, {
+          step: { id: 'st-det-2' as StepId, turnId: turn1Id, ordinal: 2, kind: 'tool', status: 'running' },
+        }),
+        makeEvent('tool.call.started', agentRun1Scope, {
+          attempt: {
+            id: attempt1Id,
+            toolCallId: call1Id,
+            stepId: 'st-det-2' as StepId,
+            number: 1,
+            executionKey: 'ek-1',
+            executorInstanceId: 'exec',
+            hostEpoch: store.epoch,
+            startedAt: time,
+          },
+        }),
+        makeEvent('tool.call.completed', agentRun1Scope, { attemptId: attempt1Id, result: toolResult }),
+        makeEvent('step.completed', agentRun1Scope, { stepId: 'st-det-2' as StepId }),
+        makeEvent('tool.call.settled', agentRun1Scope, {
+          message: {
+            id: tool1Id,
+            agentSessionId,
+            runId: run1Id,
+            turnId: turn1Id,
+            role: 'tool',
+            result: toolResult,
+          },
+        }),
+        makeEvent('turn.interrupted', agentRun1Scope, {
+          turnId: turn1Id,
+          reason: 'cancelled',
+          usage: { inputTokens: 10, outputTokens: 5, accuracy: 'reported' },
+          unresolvedCallIds: [],
+        }),
+        makeEvent('run.cancel_requested', run1Scope, { reason: 'done' }),
+        makeEvent('run.cancelled', run1Scope, { reason: 'done', unresolvedCallIds: [] }),
+      ],
+    });
+
+    const allocator = new Sqlite(filename);
+    try {
+      allocator.prepare("UPDATE sqlite_sequence SET seq=? WHERE name='events'").run(9007199254740992n);
+    } finally {
+      allocator.close();
+    }
+    const nextRun = await store.commit({
+      commandId: randomUUID() as CommandId,
+      commandHash: hash('run2'),
+      correlationId: 'test',
+      actor: { kind: 'user', id: 'test' },
+      hostEpoch: store.epoch,
+      expected: [
+        { stream: { kind: 'run', id: run2Id }, lastSeq: 0 },
+        { stream: { kind: 'agent_session', id: agentSessionId }, lastSeq: 16 },
+      ],
+      events: [
+        makeEvent('run.created', run2Scope, {
+          runId: run2Id,
+          inputMessageId: msg2Id,
+          workingDirectoryUri: dir,
+        }),
+        makeEvent('run.agent.attached', run2Scope, {
+          membership: { runId: run2Id, agentId, agentSessionId, role: 'main', config: cfg },
+        }),
+        makeEvent('turn.queued', agentRun2Scope, { turnId: turn2Id, ordinal: 2, inputMessageId: msg2Id }),
+        makeEvent('message.user.added', agentRun2Scope, {
+          message: {
+            id: msg2Id,
+            agentSessionId,
+            runId: run2Id,
+            turnId: turn2Id,
+            role: 'user',
+            content: [{ type: 'text', text: 'next' }],
+          },
+        }),
+      ],
+    });
+
+    expect(await store.sessionDetails(sessionId)).toMatchObject({
+      id: sessionId,
+      runCount: 2,
+      turnCount: 2,
+      stepCount: 2,
+      mainTurn: { ordinal: 1, status: 'interrupted' },
+      ...(toolName === 'todo_write' ? { todos } : {}),
+    });
+    const newest = await store.sessionHistory({ type: 'session.history', sessionId, limit: 1 });
+    expect(newest).toMatchObject({ messages: [{ id: msg2Id, role: 'user', text: 'next' }] });
+    if (!('messages' in newest) || !newest.nextBefore) throw new Error('Expected another history page');
+    expect(newest.nextBefore).toBe(nextRun.lastPosition);
+    expect(BigInt(newest.nextBefore)).toBeGreaterThan(BigInt(Number.MAX_SAFE_INTEGER));
+    expect(
+      await store.sessionHistory({
+        type: 'session.history.message',
+        sessionId,
+        position: newest.messages[0]!.position as EventPosition,
+        offset: 2,
+      }),
+    ).toMatchObject({ id: msg2Id, role: 'user', text: 'xt' });
+    const older = await store.sessionHistory({
+      type: 'session.history',
+      sessionId,
+      limit: MAX_SESSION_HISTORY_PAGE_SIZE,
+      through: newest.through,
+      before: newest.nextBefore as EventPosition,
+    });
+    if (toolName === 'skill') {
+      expect(older).toMatchObject({ messages: [{ id: tool1Id, role: 'tool', toolName }] });
+      if (!('messages' in older) || !older.nextBefore) throw new Error('Expected continuation after tool');
+      expect(older.nextBefore).toBe(older.messages[0]?.position);
+      expect(older.messages[0]?.toolData).toEqual({ document });
+      expect(
+        await store.sessionHistory({
+          type: 'session.history',
+          sessionId,
+          limit: MAX_SESSION_HISTORY_PAGE_SIZE,
+          through: older.through,
+          before: older.nextBefore as EventPosition,
+        }),
+      ).toMatchObject({ messages: [{ id: msg1Id, role: 'user', text: 'hi' }] });
+    } else {
+      expect(older).toMatchObject({ messages: [{ id: msg1Id, role: 'user', text: 'hi' }] });
+    }
+
+    const exportThrough = await store.head();
+    const firstExportPage = await store.sessionExport({ type: 'session.export', sessionId, limit: 1 });
+    const workerAgentId = 'ag-worker-det' as AgentId;
+    const workerSessionId = 'as-worker-det' as AgentSessionId;
+    const workerScope = {
+      kind: 'agent_session',
+      workspaceId,
+      sessionId,
+      agentSessionId: workerSessionId,
+      agentId: workerAgentId,
+    } as const;
+    const workerRun2Scope = {
+      ...workerScope,
+      runId: run2Id,
+    } as const;
+    const workerTurnId = 'tn-worker-det' as TurnId;
+    const workerMsgId = 'msg-worker-det' as MessageId;
+    await store.commit({
+      commandId: randomUUID() as CommandId,
+      commandHash: hash('worker-export'),
+      correlationId: 'test',
+      actor: { kind: 'user', id: 'test' },
+      hostEpoch: store.epoch,
+      expected: [
+        { stream: { kind: 'workspace', id: workspaceId }, lastSeq: 2 },
+        { stream: { kind: 'run', id: run2Id }, lastSeq: 2 },
+        { stream: { kind: 'agent_session', id: workerSessionId }, lastSeq: 0 },
+      ],
+      events: [
+        makeEvent(
+          'agent.created',
+          { kind: 'workspace', workspaceId },
+          {
+            agent: {
+              id: workerAgentId,
+              workspaceId,
+              role: 'worker',
+              defaultScope: 'session',
+              modeRef: 'researcher',
+              createdAt: time,
+            },
+          },
+        ),
+        makeEvent('agent_session.created', workerScope, {
+          agentSession: {
+            id: workerSessionId,
+            workspaceId,
+            agentId: workerAgentId,
+            owner: { scope: 'session', sessionId },
+            status: 'open',
+            createdAt: time,
+          },
+        }),
+        makeEvent('run.agent.attached', run2Scope, {
+          membership: {
+            runId: run2Id,
+            agentId: workerAgentId,
+            agentSessionId: workerSessionId,
+            role: 'worker',
+            config: cfg,
+          },
+        }),
+        makeEvent('turn.queued', workerRun2Scope, {
+          turnId: workerTurnId,
+          ordinal: 1,
+          inputMessageId: workerMsgId,
+        }),
+        makeEvent('message.user.added', workerRun2Scope, {
+          message: {
+            id: workerMsgId,
+            agentSessionId: workerSessionId,
+            runId: run2Id,
+            turnId: workerTurnId,
+            role: 'user',
+            content: [{ type: 'text', text: 'worker finding' }],
+          },
+        }),
+      ],
+    });
+
+    const sessions = await store.sessionList({ type: 'session.list', workspaceId, limit: 10 });
+    expect(sessions).toMatchObject([
+      {
+        id: sessionId,
+        modeRef: 'm1',
+        firstUserMessage: 'hi',
+      },
+    ]);
+    expect(await store.sessionList({ type: 'session.list' })).toEqual(sessions);
+    expect(await store.sessionList({ type: 'session.list', workspaceId: 'other' as WorkspaceId })).toEqual(
+      [],
+    );
+
+    let page = await store.sessionExport({ type: 'session.export', sessionId });
+    const exportPages = [page.records];
+    while (page.nextAfter) {
+      const after = page.nextAfter as EventPosition;
+      page = await store.sessionExport({ type: 'session.export', sessionId, after });
+      if (page.nextAfter) expect(BigInt(page.nextAfter)).toBeGreaterThan(BigInt(after));
+      exportPages.push(page.records);
+    }
+    if (toolName === 'skill') {
+      const toolPage = exportPages.find((items) => items.some((item) => item.kind === 'tool.call.settled'));
+      expect(toolPage?.map((item) => item.kind)).toEqual(['tool.call.settled']);
+    }
+    const records = exportPages.flat();
+    expect(
+      records.some((record) => record.agentRole === 'main' && record.kind === 'message.user.added'),
+    ).toBe(true);
+    expect(
+      records.some(
+        (record) =>
+          record.agentRole === 'worker' &&
+          record.agentId === workerAgentId &&
+          record.kind === 'message.user.added',
+      ),
+    ).toBe(true);
+    for (let i = 1; i < records.length; i += 1) {
+      expect(records[i]!.ts >= records[i - 1]!.ts).toBe(true);
+    }
+
+    const originalRecords = records.filter((record) => BigInt(record.position) <= BigInt(exportThrough));
+    const snapshotRecords = [...firstExportPage.records];
+    page = firstExportPage;
+    while (page.nextAfter) {
+      const after = page.nextAfter as EventPosition;
+      const request = { type: 'session.export' as const, sessionId, after, through: exportThrough };
+      page = await store.sessionExport(request);
+      if (page.nextAfter) expect(BigInt(page.nextAfter)).toBeGreaterThan(BigInt(after));
+      snapshotRecords.push(...page.records);
+    }
+    expect(snapshotRecords.map(({ position }) => position)).toEqual(
+      originalRecords.map(({ position }) => position),
+    );
+    expect(snapshotRecords.map(({ position }) => position)).toContain(nextRun.lastPosition);
+    expect(firstExportPage).toHaveProperty('through', exportThrough);
+    expect(page).toHaveProperty('through', exportThrough);
+    await expect(
+      store.sessionExport({
+        type: 'session.export',
+        sessionId,
+        after: '1' as EventPosition,
+        through: '0' as EventPosition,
+      }),
+    ).rejects.toMatchObject({ code: 'INVALID_CURSOR' });
+  } finally {
+    await store.close();
+  }
+});
+
+it('flushes an up-to-date checkpoint on clean close when deferred by larger checkpointInterval', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/store-close-checkpoint-'));
+  const filename = path.join(root, 'runtime.sqlite');
+  const store = await openSqliteStore({ filename, instanceId: 'close-ckpt-1', checkpointInterval: 2048 });
+  const scope = { kind: 'workspace', workspaceId } as const;
+  try {
+    const batch: EventIntent[] = [workspace(pathToFileURL(root).href)];
+    for (let i = 1; i < 256; i += 1) {
+      batch.push({
+        id: randomUUID() as EventId,
+        type: 'agent.created',
+        eventVersion: 1,
+        scope,
+        occurredAt: time,
+        causationId: null,
+        payload: {
+          agent: {
+            id: `w-${i}` as AgentId,
+            workspaceId,
+            role: 'worker',
+            defaultScope: 'session',
+            modeRef: 'researcher',
+            createdAt: time,
+          },
+        },
+      });
+    }
+    await store.commit(request(store.epoch, batch));
+
+    const beforeClose = new Sqlite(filename, { readonly: true });
+    try {
+      const ckpt = beforeClose
+        .prepare("SELECT CAST(through_position AS TEXT) throughPos FROM checkpoints WHERE scope_key='global'")
+        .get() as { throughPos?: string } | undefined;
+      expect(ckpt?.throughPos).toBe('0');
+    } finally {
+      beforeClose.close();
+    }
+  } finally {
+    await store.close();
+  }
+
+  const db = new Sqlite(filename, { readonly: true });
+  try {
+    const ckpt = db
+      .prepare("SELECT CAST(through_position AS TEXT) throughPos FROM checkpoints WHERE scope_key='global'")
+      .get() as { throughPos?: string } | undefined;
+    expect(ckpt?.throughPos).toBe('256');
+  } finally {
+    db.close();
+  }
+
+  const reopened = await openSqliteStore({ filename, instanceId: 'close-ckpt-2' });
+  try {
+    const snap = await reopened.snapshot();
+    expect(snap.state.through).toBe('256');
+    expect(snap.state.workspaces[workspaceId]).toBeDefined();
+  } finally {
+    await reopened.close();
+  }
+});

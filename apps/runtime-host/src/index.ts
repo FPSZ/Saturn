@@ -1,0 +1,147 @@
+#!/usr/bin/env node
+import { createServer } from 'node:net';
+import { mkdir, realpath, chmod, lstat, unlink } from 'node:fs/promises';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { randomUUID } from 'node:crypto';
+import { RuntimeError, sameWorkspaceRootUri } from '@saturn-universe/core';
+import { openSqliteStore } from '@saturn-universe/storage';
+import { resolveHostEndpoint } from '@saturn-universe/protocol';
+import type { HostStatusSnapshot, ProtocolReply } from '@saturn-universe/protocol';
+import { acquireOwnership } from './ownership.js';
+import { composeRuntime } from './composition.js';
+import { ReplyWriter, receiveCommands } from './ipc.js';
+import { createCommandDispatch } from './command-dispatch.js';
+import { parseHostArguments } from './host-configuration.js';
+import { createHostLogger, openHostDiagnostics } from './logger.js';
+
+async function main(): Promise<void> {
+  const startup = performance.now();
+  const args = parseHostArguments(process.argv.slice(2));
+  const root = await realpath(path.resolve(args.root));
+  const dataDir = path.join(root, '.saturn');
+  await mkdir(dataDir, { recursive: true });
+  const { key, endpoint } = resolveHostEndpoint(root);
+  const ownership = await acquireOwnership(key, dataDir);
+  const diagnostics = openHostDiagnostics(dataDir);
+  const startupLogger = createHostLogger([], diagnostics.destination);
+  let store: Awaited<ReturnType<typeof openSqliteStore>> | undefined;
+  let closeRuntime: (() => Promise<void>) | undefined;
+  try {
+    const opening = performance.now();
+    store = await openSqliteStore({
+      filename: path.join(dataDir, 'runtime.sqlite'),
+      artifactRoot: path.join(dataDir, 'artifacts'),
+      instanceId: randomUUID(),
+    });
+    const storageMs = Math.round(performance.now() - opening);
+    const rootUri = pathToFileURL(root).href;
+    if ((await store.workspaceRoots()).some((uri) => !sameWorkspaceRootUri(uri, rootUri)))
+      throw new RuntimeError('WORKSPACE_MISMATCH', 'database belongs to another root');
+    const runtime = await composeRuntime(store, root, args, diagnostics.destination);
+    closeRuntime = runtime.close;
+    await runtime.recover();
+    let latestCursor = await store.head();
+    const unsubscribeCursor = store.subscribe((cursor) => {
+      latestCursor = cursor;
+    });
+    const statusSnapshot = () =>
+      ({ epoch: store!.epoch, cursor: latestCursor, ...runtime.status }) satisfies HostStatusSnapshot;
+    const sockets = new Set<import('node:net').Socket>();
+    const commands = createCommandDispatch({ execute: runtime.handle, status: statusSnapshot, shutdown });
+    const writers = new Map<import('node:net').Socket, ReplyWriter>();
+    let closing = false;
+    const server = createServer((socket) => {
+      if (closing) {
+        socket.end();
+        return;
+      }
+      sockets.add(socket);
+      const writer = new ReplyWriter(socket);
+      writers.set(socket, writer);
+      socket.on('error', () => {});
+      socket.on('close', () => {
+        sockets.delete(socket);
+        writers.delete(socket);
+      });
+      receiveCommands(socket, writer, commands.submit, failure);
+    });
+    if (process.platform !== 'win32') {
+      const stale = await lstat(endpoint).catch(() => undefined);
+      if (stale) {
+        if (!stale.isSocket())
+          throw new RuntimeError('IPC_PATH_EXISTS', 'IPC endpoint is not a stale socket');
+        await unlink(endpoint).catch(() => {
+          throw new RuntimeError('IPC_PATH_EXISTS', 'Stale IPC socket could not be removed');
+        });
+      }
+    }
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(endpoint, () => resolve());
+    });
+    if (process.platform !== 'win32') await chmod(endpoint, 0o600);
+    // Composition awaits external module imports and Cordis startup before IPC opens.
+    startupLogger.info(
+      { storageMs, ...store.startupTimings, hostReadyMs: Math.round(performance.now() - startup) },
+      'Host ready',
+    );
+    process.stdout.write(
+      JSON.stringify({
+        ready: true,
+        endpoint,
+        epoch: store.epoch,
+        status: statusSnapshot(),
+      }) + '\n',
+    );
+    void ownership.lost.then(() => shutdown());
+    async function shutdown() {
+      if (closing) return;
+      closing = true;
+      unsubscribeCursor();
+      server.close();
+      await commands.close();
+      await Promise.all([...writers.values()].map((writer) => writer.drain()));
+      for (const socket of sockets) socket.end();
+      await runtime.close();
+      await store!.close();
+      diagnostics.close();
+      await ownership.release();
+    }
+    process.once('SIGINT', () => void shutdown());
+    process.once('SIGTERM', () => void shutdown());
+  } catch (error) {
+    try {
+      await closeRuntime?.();
+    } finally {
+      await store?.close();
+      await ownership.release();
+    }
+    diagnostics.close();
+    throw error;
+  }
+}
+function failure(requestId: string, error: unknown): ProtocolReply {
+  return {
+    requestId,
+    ok: false,
+    error: {
+      code: error instanceof RuntimeError ? error.code : 'INTERNAL',
+      message: `Command failed [diagnosticId: ${randomUUID()}]`,
+      retryable:
+        error instanceof RuntimeError &&
+        ['VERSION_CONFLICT', 'STORAGE_BUSY', 'HOST_BUSY'].includes(error.code),
+    },
+  };
+}
+
+main().catch((error) => {
+  process.stderr.write(
+    JSON.stringify({
+      error: error instanceof RuntimeError ? error.code : 'HOST_START_FAILED',
+      message: error instanceof RuntimeError ? error.message : 'Host failed',
+      diagnosticId: randomUUID(),
+    }) + '\n',
+  );
+  process.exitCode = 1;
+});

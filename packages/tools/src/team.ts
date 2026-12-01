@@ -1,0 +1,380 @@
+import {
+  maxTeamMembers,
+  RuntimeError,
+  teamNotifyMessagePrefix,
+  validateTeamConfig,
+} from '@saturn-universe/core';
+import type {
+  JsonValue,
+  RunId,
+  TeamConfig,
+  ToolBinding,
+  ToolContext,
+  ToolObservation,
+} from '@saturn-universe/core';
+
+export const spawnTeamToolName = 'spawn_team';
+export const teamNotifyParentToolName = 'team_notify_parent';
+
+export interface SpawnTeamCallerContext {
+  readonly memberId: string;
+  readonly depth: number;
+  readonly maxDepth: number;
+  readonly modeRef?: string | undefined;
+  readonly maxActiveDepth1?: number | undefined;
+  readonly activeDepth1Count?: number | undefined;
+  readonly maxConcurrentWorkers?: number | undefined;
+}
+
+export interface CreateSpawnTeamToolOptions {
+  readonly includeSandboxProfile?: boolean;
+  readonly includeWorkSubpath?: boolean;
+  readonly resolveCaller?: (ctx: ToolContext) => Promise<SpawnTeamCallerContext>;
+}
+
+interface SpawnTeamInput {
+  readonly reason: string;
+  readonly concurrency?: number;
+  readonly members: readonly {
+    readonly id: string;
+    readonly parent?: string;
+    readonly task: string;
+    readonly sandboxProfile?: 'default' | 'readonly' | 'build';
+    readonly workSubpath?: string;
+  }[];
+}
+
+const MAIN_PARENT_ALIASES = new Set(['coordinator', 'root', 'self']);
+
+function isCtfModeRef(modeRef?: string): boolean {
+  return modeRef === 'ctf@1' || Boolean(modeRef?.startsWith('ctf@'));
+}
+
+export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolBinding {
+  const includeSandboxProfile = options?.includeSandboxProfile === true;
+  const includeWorkSubpath = options?.includeWorkSubpath === true;
+  const isV2 = includeSandboxProfile || includeWorkSubpath;
+  return {
+    definition: {
+      name: spawnTeamToolName,
+      version: isV2 ? '2' : '1',
+      description: isV2
+        ? "Default to handling single-file, single-binary, simple linear verification, or short-command tasks directly as a single agent; do NOT spawn workers for simple static checks, a single debugging session, or short validation scripts. Call spawn_team only when the task genuinely contains 2+ time-consuming, independent modules or subsystems (e.g., separate services, frontend/backend splits, or parallel multi-module analysis in a large codebase) where you need parallel coverage while occupied elsewhere. Give each worker a strictly non-overlapping scope and concrete deliverable so teammates do not repeat identical baseline checks. members[].parent is optional and defaults to the current caller ('main' for the main session, or your own member ID for a Depth-1 worker; main-session aliases 'coordinator', 'root', and 'self' automatically normalize to 'main'). End your turn immediately with NO further tool calls after calling this tool so the runtime executes the team workers and returns their reports in the next turn."
+        : 'Default to handling single-file, single-binary, simple linear verification, or short-command tasks directly as a single agent; do NOT spawn workers for simple static checks, a single debugging session, or short validation scripts. Call spawn_team only when the task genuinely contains 2+ time-consuming, independent modules or subsystems (e.g., separate services, frontend/backend splits, or parallel multi-module analysis in a large codebase) where you need parallel coverage while occupied elsewhere. Give each worker a strictly non-overlapping scope and concrete deliverable so teammates do not repeat identical baseline checks. End your turn immediately with NO further tool calls after calling this tool so the runtime executes the team workers and returns their reports in the next turn.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          reason: { type: 'string', minLength: 1, maxLength: 1000 },
+          concurrency: { type: 'integer', minimum: 1, maximum: 16 },
+          members: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 15,
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string', minLength: 1, maxLength: 64 },
+                parent: isV2
+                  ? {
+                      type: 'string',
+                      minLength: 1,
+                      maxLength: 64,
+                      description:
+                        "Optional parent member ID. Omit to default to the current caller ('main' for the main coordinator, or your own member ID for a Depth-1 worker). For the main coordinator, 'coordinator', 'root', and 'self' normalize to 'main'.",
+                    }
+                  : { type: 'string', minLength: 1, maxLength: 64 },
+                task: { type: 'string', minLength: 1, maxLength: isV2 ? 8000 : 4000 },
+                ...(includeSandboxProfile
+                  ? { sandboxProfile: { type: 'string', enum: ['default', 'readonly', 'build'] } }
+                  : {}),
+                ...(includeWorkSubpath
+                  ? {
+                      workSubpath: {
+                        type: 'string',
+                        minLength: 1,
+                        maxLength: 512,
+                        description:
+                          "Relative directory path under workspace root mounted at container /workspace root. Required for Depth-1 workers in ctf@1 mode; Depth-2 helpers omit it to inherit their parent worker's workSubpath.",
+                      },
+                    }
+                  : {}),
+              },
+              required: isV2 ? ['id', 'task'] : ['id', 'parent', 'task'],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ['reason', 'members'],
+        additionalProperties: false,
+      },
+      source: { kind: 'builtin' },
+      effects: 'read',
+      supportsIdempotencyKey: false,
+      supportsReconcile: false,
+      concurrency: 'serial_per_run',
+      timeoutMs: 10000,
+    },
+    handler: {
+      async invoke(input, ctx): Promise<ToolObservation> {
+        const caller = options?.resolveCaller
+          ? await options.resolveCaller(ctx)
+          : { memberId: 'main', depth: 0, maxDepth: 1 };
+        if (caller.depth >= caller.maxDepth) {
+          return {
+            effect: 'none',
+            outcome: {
+              status: 'error',
+              error: {
+                code: 'TEAM_MAX_DEPTH_EXCEEDED',
+                message: `Member "${caller.memberId}" at depth ${caller.depth} cannot spawn further sub-teams (maxDepth=${caller.maxDepth})`,
+                retryable: false,
+              },
+            },
+          };
+        }
+        const parsed = input as unknown as SpawnTeamInput;
+        const reason = typeof parsed?.reason === 'string' ? parsed.reason.trim() : '';
+        if (!reason) return invalidTeam('reason must not be empty');
+        if (!Array.isArray(parsed.members) || parsed.members.length === 0) {
+          return invalidTeam('members must contain at least one worker');
+        }
+        const declaredIds = new Set(
+          parsed.members
+            .map((member) => (typeof member?.id === 'string' ? member.id.trim() : ''))
+            .filter(Boolean),
+        );
+        const members = parsed.members.map((member) => {
+          const rawParent = typeof member.parent === 'string' ? member.parent.trim() : '';
+          let resolvedParent = rawParent || caller.memberId;
+          if (
+            caller.memberId === 'main' &&
+            MAIN_PARENT_ALIASES.has(resolvedParent.toLowerCase()) &&
+            !declaredIds.has(resolvedParent)
+          ) {
+            resolvedParent = 'main';
+          }
+          return {
+            id: member.id,
+            parent: resolvedParent,
+            task: member.task,
+            ...(member.sandboxProfile !== undefined ? { sandboxProfile: member.sandboxProfile } : {}),
+            ...(member.workSubpath !== undefined ? { workSubpath: member.workSubpath } : {}),
+          };
+        });
+        if (includeWorkSubpath && isCtfModeRef(caller.modeRef) && caller.depth === 0) {
+          for (const member of members) {
+            if (member.parent !== 'main') continue;
+            if (typeof member.workSubpath !== 'string' || !member.workSubpath.trim()) {
+              return invalidTeam(
+                `In ctf@1 mode, every Depth-1 worker spawned by main (member "${member.id}") must provide a non-empty workSubpath matching its challenge directory name (for example, "task_01"). Do not omit workSubpath.`,
+              );
+            }
+          }
+        }
+        if (caller.depth === 0 && caller.maxActiveDepth1 !== undefined) {
+          const requestedDepth1 = members.filter((member) => member.parent === 'main').length;
+          const activeDepth1 = caller.activeDepth1Count ?? 0;
+          const availableSlots = Math.max(0, caller.maxActiveDepth1 - activeDepth1);
+          if (requestedDepth1 > availableSlots) {
+            return invalidTeam(
+              `Cannot spawn ${requestedDepth1} Depth-1 worker(s): max_active_challenges is ${caller.maxActiveDepth1}, currently ${activeDepth1} active Depth-1 worker(s) (${availableSlots} slot(s) available). Spawn at most ${availableSlots} Depth-1 worker(s) now and backfill incrementally as active workers complete.`,
+            );
+          }
+        }
+        const concurrencyCap = caller.maxConcurrentWorkers ?? maxTeamMembers;
+        const effectiveConcurrency =
+          parsed.concurrency !== undefined
+            ? Math.min(parsed.concurrency, concurrencyCap)
+            : caller.depth === 0 && caller.maxActiveDepth1 !== undefined
+              ? Math.max(1, Math.min(caller.maxActiveDepth1, concurrencyCap))
+              : undefined;
+        const team: TeamConfig = {
+          members,
+          ...(effectiveConcurrency !== undefined ? { concurrency: effectiveConcurrency } : {}),
+          ...(caller.memberId !== 'main' ? { rootId: caller.memberId } : {}),
+        };
+        try {
+          validateTeamConfig(
+            team,
+            caller.memberId === 'main'
+              ? undefined
+              : { rootId: caller.memberId, maxDepth: Math.max(1, caller.maxDepth - caller.depth) },
+          );
+        } catch (err) {
+          if (err instanceof RuntimeError) {
+            return {
+              effect: 'none',
+              outcome: {
+                status: 'error',
+                error: { code: err.code, message: err.message, retryable: false },
+              },
+            };
+          }
+          throw err;
+        }
+        const teamData: { [key: string]: JsonValue } = {
+          members: members.map((member) => ({ ...member })),
+          ...(effectiveConcurrency !== undefined ? { concurrency: effectiveConcurrency } : {}),
+          ...(caller.memberId !== 'main' ? { rootId: caller.memberId } : {}),
+        };
+        return {
+          effect: 'none',
+          outcome: {
+            status: 'success',
+            content: [
+              {
+                type: 'text',
+                text: `Team spawn recorded with ${team.members.length} worker(s). End your turn immediately so the runtime executes the team workers and returns their reports in the next turn.`,
+              },
+            ],
+            data: {
+              kind: spawnTeamToolName,
+              reason,
+              team: teamData,
+            },
+          },
+        };
+      },
+    },
+  };
+}
+
+function invalidTeam(message: string): ToolObservation {
+  return {
+    effect: 'none',
+    outcome: {
+      status: 'error',
+      error: { code: 'INVALID_TEAM_CONFIG', message, retryable: false },
+    },
+  };
+}
+
+export interface TeamNotifyParentCallerContext {
+  readonly memberId: string;
+  readonly parentId?: string | null;
+  readonly depth: number;
+}
+
+export interface TeamNotifyParentDelivery {
+  readonly runId: RunId;
+  readonly from: string;
+  readonly to: string;
+  readonly messageId: string;
+  readonly text: string;
+  readonly kind?: string;
+}
+
+export interface CreateTeamNotifyParentToolOptions {
+  readonly resolveCaller?: (ctx: ToolContext) => Promise<TeamNotifyParentCallerContext>;
+  readonly notifyParent?: (delivery: TeamNotifyParentDelivery) => Promise<void>;
+}
+
+interface TeamNotifyParentInput {
+  readonly message: string;
+  readonly kind?: string;
+}
+
+export function createTeamNotifyParentTool(options?: CreateTeamNotifyParentToolOptions): ToolBinding {
+  return {
+    definition: {
+      name: teamNotifyParentToolName,
+      version: '1',
+      description:
+        'Depth-1 Worker only: send a lightweight non-blocking incremental update to your parent coordinator (main) without terminating or interrupting your own turn. Use this to report key milestones, remote instance quota/cooldown blocks, or cross-challenge clues.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          message: { type: 'string', minLength: 1, maxLength: 4000 },
+          kind: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 64,
+            description:
+              "Optional category label such as 'milestone', 'blocker', 'quota', 'clue', or 'info'.",
+          },
+        },
+        required: ['message'],
+        additionalProperties: false,
+      },
+      source: { kind: 'builtin' },
+      effects: 'read',
+      supportsIdempotencyKey: false,
+      supportsReconcile: false,
+      concurrency: 'serial_per_run',
+      timeoutMs: 10000,
+    },
+    handler: {
+      async invoke(input, ctx): Promise<ToolObservation> {
+        const parsed = input as unknown as TeamNotifyParentInput;
+        const message = typeof parsed?.message === 'string' ? parsed.message.trim() : '';
+        if (!message || message.length > 4000) {
+          return notifyError('INVALID_INPUT', 'message must be a non-empty string up to 4000 characters');
+        }
+        const rawKind = parsed?.kind;
+        if (
+          rawKind !== undefined &&
+          (typeof rawKind !== 'string' || !rawKind.trim() || rawKind.trim().length > 64)
+        ) {
+          return notifyError('INVALID_INPUT', 'kind must be a non-empty string up to 64 characters');
+        }
+        const kind = typeof rawKind === 'string' ? rawKind.trim() : undefined;
+
+        const caller = options?.resolveCaller
+          ? await options.resolveCaller(ctx)
+          : { memberId: 'main', parentId: null, depth: 0 };
+        if (caller.depth !== 1 || caller.memberId === 'main' || !caller.parentId) {
+          return notifyError(
+            'TEAM_NOTIFY_FORBIDDEN',
+            `team_notify_parent is only available to Depth-1 workers (caller "${caller.memberId}" has depth=${caller.depth})`,
+          );
+        }
+
+        const callKey =
+          (typeof ctx?.executionKey === 'string' && ctx.executionKey.trim()) ||
+          (typeof ctx?.attemptId === 'string' && ctx.attemptId.trim()) ||
+          `${caller.memberId}:${Date.now()}`;
+        const messageId = `${teamNotifyMessagePrefix}${callKey}`;
+        const text = kind ? `[${kind}] ${message}` : message;
+
+        await options?.notifyParent?.({
+          runId: ctx.runId,
+          from: caller.memberId,
+          to: caller.parentId,
+          messageId,
+          text,
+          ...(kind ? { kind } : {}),
+        });
+
+        return {
+          effect: 'applied',
+          outcome: {
+            status: 'success',
+            content: [
+              {
+                type: 'text',
+                text: `Incremental notification (${messageId}) sent to ${caller.parentId}. Continue executing your assigned task.`,
+              },
+            ],
+            data: {
+              kind: teamNotifyParentToolName,
+              from: caller.memberId,
+              to: caller.parentId,
+              messageId,
+              ...(kind ? { notificationKind: kind } : {}),
+            },
+          },
+        };
+      },
+    },
+  };
+}
+
+function notifyError(code: string, message: string): ToolObservation {
+  return {
+    effect: 'none',
+    outcome: {
+      status: 'error',
+      error: { code, message, retryable: false },
+    },
+  };
+}

@@ -1,0 +1,473 @@
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { text } from 'node:stream/consumers';
+import { describe, expect, it } from 'vitest';
+import { modelConfiguration } from '@saturn-universe/core';
+import type {
+  ModelRequest,
+  ModelStreamEvent,
+  ProviderProfile,
+  ResponsesInputItem,
+} from '@saturn-universe/core';
+import { createModelGateway, digest, ProviderRegistry } from './index.js';
+import type { SdkProtocol } from './sdk-messages.js';
+
+const apiKey = 'fixture-secret';
+const modelIds = {
+  'openai-chat': 'chat-fixture',
+  anthropic: 'claude-sonnet-4-20250514',
+  gemini: 'gemini-2.5-flash',
+} as const;
+const usage = { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 };
+const geminiUsage = { promptTokenCount: 12, candidatesTokenCount: 8, totalTokenCount: 20 };
+const args = { city: 'Shanghai' };
+const toolResult = { kind: 'success', value: 'Sunny' };
+const tools = [
+  {
+    canonicalName: 'weather.lookup',
+    wireName: 'weather',
+    version: '1',
+    description: 'Get the weather',
+    inputSchema: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] },
+  },
+] as const;
+const user: ResponsesInputItem = {
+  type: 'message',
+  role: 'user',
+  content: [{ type: 'input_text', text: 'Weather?' }],
+};
+const resultText = 'Sunny in Shanghai.';
+
+function sse(response: ServerResponse, values: readonly object[]) {
+  response.writeHead(200, { 'content-type': 'text/event-stream' });
+  response.end(values.map((value) => `data: ${JSON.stringify(value)}\n\n`).join('') + 'data: [DONE]\n\n');
+}
+
+function chatStream(response: ServerResponse) {
+  function chunk(delta: object, finish_reason: string | null = null, extras = {}) {
+    return {
+      id: 'chat-1',
+      model: modelIds['openai-chat'],
+      choices: [{ index: 0, delta, finish_reason }],
+      ...extras,
+    };
+  }
+  sse(response, [
+    chunk({ role: 'assistant', reasoning_content: 'Check the weather.' }),
+    chunk({ content: 'Checking.' }),
+    chunk({
+      tool_calls: [
+        {
+          index: 0,
+          id: 'call-weather',
+          type: 'function',
+          function: { name: 'weather', arguments: '{"city":' },
+        },
+      ],
+    }),
+    chunk({ tool_calls: [{ index: 0, function: { arguments: '"Shanghai"}' } }] }),
+    chunk({}, 'tool_calls', { usage }),
+  ]);
+}
+
+function anthropicStream(response: ServerResponse) {
+  const start = (index: number, content_block: object) => ({
+    type: 'content_block_start',
+    index,
+    content_block,
+  });
+  const delta = (index: number, delta: object) => ({ type: 'content_block_delta', index, delta });
+  const stop = (index: number) => ({ type: 'content_block_stop', index });
+  sse(response, [
+    {
+      type: 'message_start',
+      message: {
+        id: 'anthropic-1',
+        model: modelIds.anthropic,
+        type: 'message',
+        role: 'assistant',
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { input_tokens: 12, output_tokens: 0 },
+      },
+    },
+    start(0, { type: 'thinking', thinking: '', signature: '' }),
+    delta(0, { type: 'thinking_delta', thinking: 'Check the weather.' }),
+    delta(0, { type: 'signature_delta', signature: 'signed-thought' }),
+    stop(0),
+    start(1, { type: 'text', text: '' }),
+    delta(1, { type: 'text_delta', text: 'Checking.' }),
+    stop(1),
+    start(2, { type: 'tool_use', id: 'call-weather', name: 'weather', input: {} }),
+    delta(2, { type: 'input_json_delta', partial_json: JSON.stringify(args) }),
+    stop(2),
+    {
+      type: 'message_delta',
+      delta: { stop_reason: 'tool_use', stop_sequence: null },
+      usage: { output_tokens: 8 },
+    },
+    { type: 'message_stop' },
+  ]);
+}
+
+function geminiStream(response: ServerResponse) {
+  sse(response, [
+    {
+      responseId: 'gemini-1',
+      candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'Check the weather.' }] } }],
+    },
+    {
+      candidates: [{ content: { role: 'model', parts: [{ text: 'Checking.' }] } }],
+    },
+    {
+      candidates: [
+        {
+          content: {
+            role: 'model',
+            parts: [{ functionCall: { name: 'weather', args }, thoughtSignature: 'gemini-signature' }],
+          },
+          finishReason: 'STOP',
+        },
+      ],
+      usageMetadata: geminiUsage,
+    },
+  ]);
+}
+
+const responses = {
+  'openai-chat': {
+    stream: chatStream,
+    text: {
+      id: 'chat-2',
+      choices: [{ index: 0, message: { role: 'assistant', content: resultText }, finish_reason: 'stop' }],
+      usage,
+    },
+  },
+  anthropic: {
+    stream: anthropicStream,
+    text: {
+      id: 'anthropic-2',
+      model: modelIds.anthropic,
+      type: 'message',
+      role: 'assistant',
+      content: [{ type: 'text', text: resultText }],
+      stop_reason: 'end_turn',
+      stop_sequence: null,
+      usage: { input_tokens: 12, output_tokens: 8 },
+    },
+  },
+  gemini: {
+    stream: geminiStream,
+    text: {
+      responseId: 'gemini-2',
+      candidates: [{ content: { role: 'model', parts: [{ text: resultText }] }, finishReason: 'STOP' }],
+      usageMetadata: geminiUsage,
+    },
+  },
+};
+
+async function mockServer(
+  handler: (request: IncomingMessage, response: ServerResponse, index: number) => void,
+) {
+  const requests: { path: string | undefined; headers: IncomingMessage['headers']; body: unknown }[] = [];
+  const server = createServer(async (request, response) => {
+    const body: unknown = JSON.parse(await text(request));
+    const index = requests.push({ path: request.url, headers: request.headers, body }) - 1;
+    handler(request, response, index);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    baseURL: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
+    requests,
+    [Symbol.asyncDispose]: () => {
+      server.closeAllConnections();
+      return new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+    },
+  };
+}
+
+async function fixture(protocol: SdkProtocol, baseURL: string) {
+  const model = { providerId: 'fixture', modelId: modelIds[protocol], profileRef: 'fixture@1' };
+  const registry = new ProviderRegistry();
+  const profile: ProviderProfile = {
+    id: 'fixture',
+    revision: '1',
+    protocol,
+    baseURL,
+    apiKeyRef: 'secret',
+    headers: { 'x-custom': { kind: 'literal', value: 'saturn' } },
+    credentialScopeRef: 'secret',
+    codecId: 'saturn-responses',
+    codecVersion: 2,
+    models: {
+      [model.modelId]: {
+        contextWindow: 32768,
+        maxOutputTokens: 8192,
+        tools: true,
+        parallelToolCalls: false,
+        structuredOutput: true,
+        streaming: true,
+        images: false,
+        files: false,
+        responses: {
+          store: 'unsupported',
+          encryptedReasoning: 'not_emitted',
+          encryptedContentInclude: 'not_needed',
+          assistantPhase: 'not_emitted',
+          reasoningModel: true,
+          reasoningEfforts: ['low'],
+          reasoningSummary: false,
+          reasoningContexts: [],
+          instructionPlacement: 'instructions',
+          parallelToolCallsParameter: false,
+          truncation: 'unsupported',
+          metadataParameter: false,
+        },
+      },
+    },
+  };
+  registry.register(profile);
+  const gateway = createModelGateway(registry, { resolve: async () => apiKey });
+  const { binding } = await gateway.describe(model);
+  const instructions = 'Answer with local weather.';
+  const reasoning = { effort: 'low' };
+  const makeRequest = (
+    fullInput: readonly ResponsesInputItem[] = [user],
+    output: ModelRequest['output'] = { kind: 'text' },
+  ): ModelRequest => ({
+    id: 'request' as ModelRequest['id'],
+    callGroupId: 'group',
+    attempt: 1,
+    agentSessionId: 'agent' as ModelRequest['agentSessionId'],
+    runId: 'run' as ModelRequest['runId'],
+    turnId: 'turn' as ModelRequest['turnId'],
+    model,
+    binding,
+    messages: [],
+    responses: {
+      version: 1,
+      binding,
+      epochId: 'epoch',
+      decision: { kind: 'new' },
+      instructions,
+      fullInput,
+      fullInputDigest: digest(fullInput),
+      replaySources: [],
+      transport: { kind: 'local_replay' },
+      configurationDigest: digest(
+        modelConfiguration({ binding, instructions, placement: 'instructions', tools, output, reasoning }),
+      ),
+    },
+    responsesOptions: { storage: 'local_stateless', reasoning },
+    tools,
+    output,
+    maxOutputTokens: 4096,
+    budget: { estimatedInputTokens: 12, reservedTotalTokens: 4108, accuracy: 'conservative_estimate' },
+    context: { surfaceSeq: 0, selectedMessageIds: [], assemblyHash: 'assembly', providerVersions: {} },
+  });
+  return { gateway, makeRequest, options: { signal: new AbortController().signal, timeoutMs: 3000 } };
+}
+
+describe.each(['openai-chat', 'anthropic', 'gemini'] as const)('%s adapter over HTTP', (protocol) => {
+  it('classifies context overflow and tool rejection with safe diagnostics', async () => {
+    const providerError = {
+      code: 'InvalidParameter',
+      message: 'maximum context length exceeded at https://relay.example for ' + apiKey,
+    };
+    await using server = await mockServer((_request, response, index) => {
+      response.writeHead(400, { 'content-type': 'application/json' });
+      response.end(
+        JSON.stringify({
+          error: index === 0 ? providerError : { message: 'This model does not support tools.' },
+        }),
+      );
+    });
+    const { gateway, makeRequest, options } = await fixture(protocol, server.baseURL);
+    await expect(gateway.execute(makeRequest(), options)).rejects.toMatchObject({
+      error: {
+        code: 'context_overflow',
+        retryable: true,
+        message: 'HTTP 400 · InvalidParameter · maximum context length exceeded at [REDACTED] for [REDACTED]',
+      },
+    });
+    const events: ModelStreamEvent[] = [];
+    for await (const event of gateway.stream(makeRequest(), options)) events.push(event);
+    expect(events.at(-1)).toMatchObject({
+      type: 'failed',
+      error: {
+        code: 'unsupported_capability',
+        message: expect.stringContaining('HTTP 400 · This model does not support tools.'),
+      },
+    });
+    expect(server.requests).toHaveLength(2);
+  });
+
+  it('recognizes an overflow error sent inside an SSE response', async () => {
+    const message = 'The input is too long. Rejected key ' + apiKey;
+    const error =
+      protocol === 'gemini'
+        ? { error: { code: 400, status: 'INVALID_ARGUMENT', message } }
+        : protocol === 'anthropic'
+          ? { type: 'error', error: { type: 'invalid_request_error', message } }
+          : { error: { type: 'invalid_request_error', message } };
+    await using server = await mockServer((_request, response) => sse(response, [error]));
+    const { gateway, makeRequest, options } = await fixture(protocol, server.baseURL);
+    const events: ModelStreamEvent[] = [];
+    for await (const event of gateway.stream(makeRequest(), options)) events.push(event);
+    expect(events.at(-1)).toMatchObject({
+      type: 'failed',
+      error: { code: 'context_overflow', retryable: true },
+    });
+    expect(JSON.stringify(events)).not.toContain(apiKey);
+  });
+
+  it('streams reasoning, text and tools then replays tool results for a non-streaming completion', async () => {
+    await using server = await mockServer((_request, response, index) => {
+      if (!index) responses[protocol].stream(response);
+      else {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify(responses[protocol].text));
+      }
+    });
+    const { gateway, makeRequest, options } = await fixture(protocol, server.baseURL);
+    const events: ModelStreamEvent[] = [];
+    for await (const event of gateway.stream(makeRequest(), options)) events.push(event);
+    expect(events.find((event) => event.type === 'failed')).toBeUndefined();
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: 'reasoning_summary_delta', text: 'Check the weather.' }),
+    );
+    expect(events).toContainEqual(expect.objectContaining({ type: 'text_delta', text: 'Checking.' }));
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: 'tool_delta', fragment: JSON.stringify(args) }),
+    );
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'usage',
+        usage: expect.objectContaining({ inputTokens: 12, outputTokens: 8, accuracy: 'reported' }),
+      }),
+    );
+    const finished = events.at(-1);
+    if (finished?.type !== 'finished') throw new Error('Expected streamed response');
+    expect(finished.response).toMatchObject({
+      turnDisposition: 'tool_calls',
+      finishReason: 'tool_calls',
+      continuation: { protocol, capture: { source: 'sdk', complete: true } },
+      toolCalls: [{ toolName: 'weather.lookup', arguments: { kind: 'json', value: args } }],
+    });
+    const call = finished.response.toolCalls[0]!;
+    const followUp = makeRequest([
+      user,
+      ...finished.response.continuation.outputItems.map((item) => item.value as ResponsesInputItem),
+      { type: 'function_call_output', call_id: call.providerCallId, output: JSON.stringify(toolResult) },
+    ]);
+    expect(await gateway.generate(followUp, options)).toMatchObject({
+      turnDisposition: 'final',
+      finishReason: 'stop',
+      content: [{ type: 'text', text: resultText }],
+    });
+    expect(server.requests).toHaveLength(2);
+    const [first, replay] = server.requests;
+    expect(first!.headers['x-custom']).toBe('saturn');
+    switch (protocol) {
+      case 'openai-chat':
+        expect(first).toMatchObject({
+          path: '/v1/chat/completions',
+          headers: { authorization: 'Bearer ' + apiKey },
+          body: {
+            reasoning_effort: 'low',
+            max_tokens: 4096,
+            stream: true,
+            messages: [
+              { role: 'system', content: 'Answer with local weather.' },
+              { role: 'user', content: 'Weather?' },
+            ],
+          },
+        });
+        expect(replay).toMatchObject({
+          path: '/v1/chat/completions',
+          body: {
+            messages: expect.arrayContaining([
+              expect.objectContaining({
+                role: 'assistant',
+                reasoning_content: 'Check the weather.',
+                tool_calls: [
+                  {
+                    id: call.providerCallId,
+                    type: 'function',
+                    function: { name: 'weather', arguments: JSON.stringify(args) },
+                  },
+                ],
+              }),
+              { role: 'tool', tool_call_id: call.providerCallId, content: JSON.stringify(toolResult) },
+            ]),
+          },
+        });
+        break;
+      case 'anthropic':
+        expect(first).toMatchObject({
+          path: '/v1/messages',
+          headers: { 'x-api-key': apiKey },
+          body: {
+            max_tokens: 4096,
+            thinking: { type: 'enabled', budget_tokens: 1024 },
+            stream: true,
+            system: [{ type: 'text', text: 'Answer with local weather.' }],
+          },
+        });
+        expect(replay).toMatchObject({
+          path: '/v1/messages',
+          body: {
+            messages: [
+              { role: 'user' },
+              {
+                role: 'assistant',
+                content: [
+                  { type: 'thinking', thinking: 'Check the weather.', signature: 'signed-thought' },
+                  { type: 'text', text: 'Checking.' },
+                  { type: 'tool_use', id: call.providerCallId, name: 'weather', input: args },
+                ],
+              },
+              { role: 'user', content: [{ type: 'tool_result', tool_use_id: call.providerCallId }] },
+            ],
+          },
+        });
+        expect(JSON.stringify(replay!.body)).toContain('Sunny');
+        break;
+      case 'gemini':
+        expect(first).toMatchObject({
+          path: '/v1/models/gemini-2.5-flash:streamGenerateContent?alt=sse',
+          headers: { 'x-goog-api-key': apiKey },
+          body: {
+            generationConfig: {
+              maxOutputTokens: 4096,
+              thinkingConfig: { includeThoughts: true, thinkingBudget: expect.any(Number) },
+            },
+            systemInstruction: { parts: [{ text: 'Answer with local weather.' }] },
+          },
+        });
+        expect(replay).toMatchObject({
+          path: '/v1/models/gemini-2.5-flash:generateContent',
+          body: {
+            contents: [
+              { role: 'user' },
+              {
+                role: 'model',
+                parts: [
+                  { text: 'Checking.' },
+                  { functionCall: { name: 'weather', args }, thoughtSignature: 'gemini-signature' },
+                ],
+              },
+              {
+                role: 'user',
+                parts: [{ functionResponse: { name: 'weather', response: { content: toolResult } } }],
+              },
+            ],
+          },
+        });
+        break;
+    }
+  });
+});

@@ -1,0 +1,31 @@
+{
+  "name": "@saturn-universe/runtime-host",
+  "version": "0.1.0",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@deepseek-ai/cordis": "4.1.0",
+    "@saturn-universe/context": "workspace:*",
+    "@saturn-universe/core": "workspace:*",
+    "@saturn-universe/model": "workspace:*",
+    "@saturn-universe/plugin-sdk": "workspace:*",
+    "@saturn-universe/protocol": "workspace:*",
+    "@saturn-universe/runtime": "workspace:*",
+    "@saturn-universe/storage": "workspace:*",
+    "@saturn-universe/tools": "workspace:*",
+    "import-meta-resolve": "4.2.0",
+    "pino": "10.4.0",
+    "semver": "7.7.4",
+    "smol-toml": "1.9.1",
+    "zod": "4.6.0"
+  },
+  "bin": {
+    "saturn-host": "./dist/index.js"
+  },
+  "devDependencies": {
+    "@types/semver": "7.7.1"
+  }
+}

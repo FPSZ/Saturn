@@ -1,0 +1,1479 @@
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import type { SessionListItem } from '@saturn-universe/protocol';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { parse } from 'smol-toml';
+import { hostStatusFixture } from '../test-fixtures/host-status.js';
+import * as client from './client.js';
+import { CliError } from './cli-diagnostics.js';
+import { renderReplHelp } from './renderer.js';
+import { createReplHostConnection } from './repl-host.js';
+import { handleSlashCommand, isImmediateSlashCommand, SLASH_COMMAND_HINTS } from './slash-commands.js';
+import type { ReplHooks, ReplState } from './slash-commands.js';
+import { resolvePaletteState } from './composer.js';
+import { initUserConfig } from './user-config.js';
+
+vi.mock('./client.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./client.js')>();
+  return {
+    ...actual,
+    request: vi.fn(),
+  };
+});
+
+let testSaturnHome: string | undefined;
+
+beforeEach(async () => {
+  testSaturnHome = await mkdtemp(path.join(os.tmpdir(), 'saturn-slash-home-'));
+  vi.stubEnv('SATURN_HOME', testSaturnHome);
+});
+
+afterEach(async () => {
+  vi.clearAllMocks();
+  vi.unstubAllEnvs();
+  if (testSaturnHome) {
+    await rm(testSaturnHome, { recursive: true, force: true });
+    testSaturnHome = undefined;
+  }
+});
+
+function createState(): ReplState {
+  return {
+    workdir: process.cwd(),
+    skillRefs: [],
+    permissionMode: 'default',
+    runCursors: new Map<string, string>(),
+  };
+}
+
+function createHooks() {
+  const lines: string[] = [];
+  const hooks: ReplHooks = {
+    write: vi.fn(),
+    writeLine: (line) => {
+      lines.push(line);
+    },
+    submitAndFollow: vi.fn(),
+    followRun: vi.fn(),
+    ensureConnected: vi.fn(),
+    refreshHostStatus: vi.fn(),
+  };
+  return { hooks, lines };
+}
+
+describe('/mcp auth', () => {
+  it.each(['user', 'project'] as const)(
+    'updates the current %s HTTP service before restarting',
+    async (scope) => {
+      const workdir = testSaturnHome!;
+      const configPath = path.join(workdir, scope === 'user' ? 'config.toml' : '.mcp.json');
+      const base = 'https://example.invalid/token/sensitive-path?secret=sensitive-query';
+      const entry = {
+        url: base,
+        headers: { authorization: 'Bearer old-token', 'X-API-KEY': 'old-custom-value' },
+      };
+      await writeFile(
+        configPath,
+        scope === 'user'
+          ? `version = 1
+[mcp_servers.fixture]
+transport = "http"
+url = "${base}"
+[mcp_servers.fixture.headers]
+authorization = "Bearer old-token"
+X-API-KEY = "old-custom-value"
+`
+          : JSON.stringify({ metadata: 'retained', mcpServers: { fixture: { type: 'http', ...entry } } }),
+      );
+      const token = 'fixture-new-token';
+      const state = { ...createState(), workdir };
+      const { hooks, lines } = createHooks();
+      const prompt = vi.fn().mockResolvedValue(token);
+      const restart = vi.fn(async () => {
+        const text = await readFile(configPath, 'utf8');
+        if (scope === 'user') {
+          expect(parse(text)).toMatchObject({
+            mcp_servers: {
+              fixture: {
+                url: base,
+                headers: { Authorization: `Bearer ${token}`, 'X-API-KEY': 'old-custom-value' },
+              },
+            },
+          });
+          expect(text).not.toContain('old-token');
+        } else {
+          expect(JSON.parse(text)).toEqual({
+            metadata: 'retained',
+            mcpServers: {
+              fixture: {
+                type: 'http',
+                url: base,
+                headers: { authorization: 'Bearer old-token', 'x-api-key': token },
+              },
+            },
+          });
+        }
+        return hostStatusFixture({
+          mcpServers: [{ id: 'fixture', scope, transport: 'http', discovery: 'ready', toolCount: 1 }],
+        });
+      });
+      await expect(
+        handleSlashCommand(
+          scope === 'user' ? '/mcp auth fixture' : '/mcp auth fixture --header x-api-key',
+          state,
+          { ...hooks, promptMcpSecret: prompt, restartHost: restart },
+        ),
+      ).resolves.toBe('continue');
+      expect(prompt).toHaveBeenCalledExactlyOnceWith(
+        `fixture [${scope}] ${scope === 'user' ? 'Bearer Token' : 'x-api-key'}: `,
+      );
+      expect(restart).toHaveBeenCalledOnce();
+      expect(lines).toEqual([`[${scope}] fixture (http) · ready · 1 tools`]);
+      expect(hooks.submitAndFollow).not.toHaveBeenCalled();
+    },
+  );
+
+  it('leaves the configuration and Host untouched when the credential prompt is cancelled', async () => {
+    const workdir = testSaturnHome!;
+    const configPath = path.join(workdir, 'config.toml');
+    const config =
+      'version = 1\n[mcp_servers.fixture]\ntransport = "http"\nurl = "https://example.invalid/mcp"\n';
+    await writeFile(configPath, config);
+    const { hooks, lines } = createHooks();
+    const restartHost = vi.fn();
+    await handleSlashCommand(
+      '/mcp auth fixture',
+      { ...createState(), workdir },
+      {
+        ...hooks,
+        promptMcpSecret: async () => null,
+        restartHost,
+      },
+    );
+    expect(restartHost).not.toHaveBeenCalled();
+    expect(await readFile(configPath, 'utf8')).toBe(config);
+    expect(lines).toEqual(['已取消 MCP 授权。']);
+  });
+
+  it('renders the safe discovery result in list and show without implying zero tools', async () => {
+    const workdir = testSaturnHome!;
+    await writeFile(
+      path.join(workdir, 'config.toml'),
+      `version = 1
+[mcp_servers.fixture]
+transport = "http"
+url = "https://example.invalid/auth/sensitive-path?secret=sensitive-query"
+`,
+    );
+    const { hooks, lines } = createHooks();
+    const status = hostStatusFixture({
+      mcpServers: [
+        {
+          id: 'fixture',
+          discovery: 'auth_required',
+          scope: 'user',
+          transport: 'http',
+          toolCount: 0,
+          error: 'server/discover · HTTP 401 · Bearer · invalid_token',
+        },
+      ],
+    });
+    const state = { ...createState(), workdir, host: { owned: false, status } };
+    await handleSlashCommand('/mcp list', state, hooks);
+    await handleSlashCommand('/mcp show fixture', state, hooks);
+    expect(lines[0]).toContain('auth_required · server/discover · HTTP 401 · Bearer · invalid_token');
+    expect(lines[1]).toContain('/auth/[redacted]?[redacted]');
+    expect(lines.join(' ')).not.toMatch(/0 tools|sensitive-path|sensitive-query/);
+  });
+});
+
+it('renders no-argument configuration, MCP, skill, and sandbox status directly', async () => {
+  const status = hostStatusFixture({
+    discoveredSkills: [],
+    sandbox: {
+      backend: 'docker',
+      scope: 'per_run_and_worker',
+      state: 'ready',
+      activeContainers: 2,
+      fallbackActive: false,
+    },
+  });
+  const state = { ...createState(), workdir: testSaturnHome!, host: { owned: false, status } };
+  const { hooks, lines } = createHooks();
+  await handleSlashCommand('/config', state, hooks);
+  await handleSlashCommand('/mcp', state, hooks);
+  await handleSlashCommand('/skill', state, hooks);
+  await handleSlashCommand('/sandbox', state, hooks);
+  expect(lines).toEqual([
+    expect.stringContaining('当前设置'),
+    expect.stringContaining('MCP servers:'),
+    'Discovered skills: (none)',
+    expect.stringMatching(/Sandbox: docker \(ready\).*运行中容器 2/),
+  ]);
+});
+
+describe('selecting an approval within the current run', () => {
+  const runId = 'run-approval';
+  const pending = [
+    {
+      call: { id: 'call-first' },
+      approval: { status: 'pending', request: { approvalId: 'approval-first' } },
+    },
+    { call: { id: 'call-next' }, approval: { status: 'pending', request: { approvalId: 'approval-next' } } },
+  ];
+
+  it.each([
+    { command: '/approve', approvalId: 'approval-first', toolCallId: 'call-first', deferred: false },
+    {
+      command: '/approve --approval approval-next',
+      approvalId: 'approval-next',
+      toolCallId: 'call-next',
+      deferred: false,
+    },
+    {
+      command: '/approve --tool-call call-next',
+      approvalId: 'approval-next',
+      toolCallId: 'call-next',
+      deferred: false,
+    },
+    {
+      command: '/deny --approval approval-next --tool-call call-next --defer-resume',
+      approvalId: 'approval-next',
+      toolCallId: 'call-next',
+      deferred: true,
+    },
+  ])('selects the matched pair for $command', async ({ command, approvalId, toolCallId, deferred }) => {
+    const state = { ...createState(), lastRunId: runId, runCursors: new Map([[runId, '19']]) };
+    const { hooks, lines } = createHooks();
+    const request = vi.mocked(client.request);
+    request
+      .mockResolvedValueOnce({ requestId: 'query', ok: true, result: { runId, tools: pending } })
+      .mockResolvedValueOnce({ requestId: 'decision', ok: true, result: { approvalId, cursor: '42' } });
+    const approved = command.startsWith('/approve');
+
+    await expect(handleSlashCommand(command, state, hooks)).resolves.toBe('continue');
+    expect(request.mock.calls.map(([, sent]) => sent)).toEqual([
+      { type: 'run.query', runId },
+      {
+        type: 'tool.approval.resolve',
+        ...(deferred ? { resume: false } : {}),
+        decision: {
+          approvalId,
+          toolCallId,
+          approved,
+          decidedAt: expect.any(String),
+          decidedBy: 'cli',
+          reason: approved ? 'Approved from CLI' : 'Denied from CLI',
+        },
+      },
+    ]);
+    expect(lines).toEqual([`${approved ? 'Approved' : 'Denied'} ${approvalId} (${toolCallId}).`]);
+    if (deferred) expect(hooks.followRun).not.toHaveBeenCalled();
+    else expect(hooks.followRun).toHaveBeenCalledExactlyOnceWith(runId, '19');
+  });
+
+  it.each([
+    '/approve --approval approval-other --tool-call call-other',
+    '/approve --approval approval-next --tool-call call-first',
+    '/approve --approval approval-other',
+  ])('rejects an unmatched approval for %s before sending a decision', async (command) => {
+    const state = { ...createState(), lastRunId: runId };
+    const { hooks, lines } = createHooks();
+    const request = vi.mocked(client.request);
+    request.mockResolvedValue({ requestId: 'query', ok: true, result: { runId, tools: pending } });
+    try {
+      await expect(handleSlashCommand(command, state, hooks)).rejects.toMatchObject({
+        code: 'INVALID_COMMAND',
+      });
+      expect(request.mock.calls.map(([, sent]) => sent)).toEqual([{ type: 'run.query', runId }]);
+      expect(hooks.followRun).not.toHaveBeenCalled();
+      expect(lines).toEqual([]);
+    } finally {
+      request.mockReset();
+    }
+  });
+
+  it('reports an empty pending list when no target was specified', async () => {
+    const state = { ...createState(), lastRunId: runId };
+    const { hooks, lines } = createHooks();
+    const request = vi.mocked(client.request);
+    request.mockResolvedValueOnce({ requestId: 'query', ok: true, result: { runId, tools: [] } });
+
+    await expect(handleSlashCommand('/deny', state, hooks)).resolves.toBe('continue');
+    expect(lines).toEqual([`No pending approval found on run ${runId}.`]);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(hooks.followRun).not.toHaveBeenCalled();
+  });
+
+  it('rejects an additional run ID before connecting', async () => {
+    const state = { ...createState(), lastRunId: runId };
+    const { hooks } = createHooks();
+    await expect(handleSlashCommand('/approve run-one run-two', state, hooks)).rejects.toMatchObject({
+      code: 'USAGE',
+    });
+    expect(hooks.ensureConnected).not.toHaveBeenCalled();
+    expect(client.request).not.toHaveBeenCalled();
+  });
+});
+
+it('renders a team board when the Host reply omits inbox and planner details', async () => {
+  const state: ReplState = { ...createState(), lastRunId: 'run-1' };
+  const { hooks, lines } = createHooks();
+  const request = vi.mocked(client.request).mockResolvedValueOnce({
+    requestId: 'team',
+    ok: true,
+    result: {
+      runId: state.lastRunId!,
+      concurrency: 2,
+      members: [{ id: 'main', parent: null, agentSessionId: 'main-agent', status: 'running' }],
+      tasks: [],
+    },
+  });
+  try {
+    await expect(handleSlashCommand('/team', state, hooks)).resolves.toBe('continue');
+    expect(lines.join('\n')).toContain('Run run-1 | concurrency=2');
+    expect(lines.join('\n')).toContain('main');
+    expect(request.mock.calls.map(([, command]) => command)).toEqual([
+      { type: 'team.query', runId: 'run-1' },
+    ]);
+  } finally {
+    request.mockReset();
+  }
+});
+
+it('switches to the parent session when an older team query omits the session ID', async () => {
+  const state: ReplState = {
+    ...createState(),
+    lastRunId: 'run-1',
+    sessionId: 'worker-session',
+    member: { id: 'worker', agentSessionId: 'worker-session', parentSessionId: 'parent' },
+  };
+  const { hooks } = createHooks();
+  hooks.checkSessionSwitch = vi.fn();
+  const { signal } = new AbortController();
+  hooks.getNavigationSignal = () => signal;
+  const request = vi
+    .mocked(client.request)
+    .mockResolvedValueOnce({
+      requestId: 'team',
+      ok: true,
+      result: {
+        runId: 'run-1',
+        concurrency: 2,
+        members: [{ id: 'main', parent: null, agentSessionId: 'main-agent', status: 'running' }],
+        tasks: [],
+      },
+    })
+    .mockResolvedValueOnce({
+      requestId: 'session',
+      ok: true,
+      result: { id: 'parent', latestRun: { id: 'run-1', status: 'running' } },
+    });
+  try {
+    await expect(handleSlashCommand('/team --member main', state, hooks)).resolves.toBe('continue');
+    expect(state.sessionId).toBe('parent');
+    expect(state.member).toBeUndefined();
+    expect(hooks.ensureConnected).toHaveBeenCalledTimes(1);
+    expect(hooks.checkSessionSwitch).toHaveBeenCalledWith(expect.objectContaining({ id: 'parent' }));
+    expect(request.mock.calls.map(([, command, , , usedSignal]) => [command, usedSignal])).toEqual([
+      [{ type: 'team.query', runId: 'run-1' }, signal],
+      [{ type: 'session.query', sessionId: 'parent' }, signal],
+    ]);
+  } finally {
+    request.mockReset();
+  }
+});
+
+describe('/shutdown', () => {
+  it('confirms an attached Host is offline before clearing the connection', async () => {
+    const state: ReplState = {
+      ...createState(),
+      host: { owned: false, status: hostStatusFixture({ epoch: 1 }) },
+    };
+    const { hooks, lines } = createHooks();
+    const request = vi.mocked(client.request);
+    request
+      .mockResolvedValueOnce({ requestId: 'shutdown', ok: true, result: { stopping: true } })
+      .mockRejectedValueOnce(new CliError('HOST_DISCONNECTED'))
+      .mockRejectedValueOnce(new CliError('HOST_UNAVAILABLE'));
+    try {
+      expect(await handleSlashCommand('/shutdown', state, hooks)).toBe('continue');
+      expect(request.mock.calls.map(([, command]) => command)).toEqual([
+        { type: 'host.shutdown' },
+        { type: 'host.status' },
+        { type: 'host.status' },
+      ]);
+      expect(state.host).toBeUndefined();
+      expect(lines).toEqual(['Host stopped.']);
+    } finally {
+      request.mockReset();
+    }
+  });
+
+  it('keeps the unavailable diagnostic when there is no local Host', async () => {
+    const state = createState();
+    const { hooks, lines } = createHooks();
+    const request = vi.mocked(client.request).mockRejectedValueOnce(new CliError('HOST_UNAVAILABLE'));
+    try {
+      await expect(handleSlashCommand('/shutdown', state, hooks)).rejects.toMatchObject({
+        code: 'HOST_UNAVAILABLE',
+      });
+      expect(lines).toEqual([]);
+    } finally {
+      request.mockReset();
+    }
+  });
+});
+
+it('registers and validates /btw and /steer and passes literal text through their immediate paths', async () => {
+  const state: ReplState = {
+    ...createState(),
+    sessionId: 'satellite-session',
+    member: { id: 'worker', parentSessionId: 'main-session', agentSessionId: 'satellite-session' },
+  };
+  const { hooks, lines } = createHooks();
+  const steer = vi.fn(async () => {});
+  const show = vi.fn<(question: string, ask: (signal?: AbortSignal) => Promise<string>) => void>();
+  hooks.steer = steer;
+  hooks.showSideQuestion = show;
+  hooks.isRunActive = () => true;
+  for (const command of ['/btw', '/steer']) {
+    expect(isImmediateSlashCommand(command)).toBe(true);
+    expect(SLASH_COMMAND_HINTS.find((hint) => hint.command === command)?.takesArgs).toBe(true);
+    expect(renderReplHelp()).toContain(command);
+    await handleSlashCommand(command + '   ', state, hooks);
+  }
+  expect(lines).toEqual(['Usage: /btw <question>', 'Usage: /steer <message>']);
+  expect(show).not.toHaveBeenCalled();
+  expect(steer).not.toHaveBeenCalled();
+  expect(isImmediateSlashCommand('/btw-extra question')).toBe(false);
+
+  const question = "What's in C:\\temp?";
+  const request = vi
+    .mocked(client.request)
+    .mockResolvedValue({ ok: true, result: { answer: 'resolved' }, requestId: '1' });
+  await handleSlashCommand('/BTW ' + question, state, hooks);
+  expect(show).toHaveBeenCalledWith(question, expect.any(Function));
+  const signal = new AbortController().signal;
+  await expect(show.mock.calls[0]![1](signal)).resolves.toBe('resolved');
+  expect(request).toHaveBeenCalledWith(
+    state.workdir,
+    {
+      type: 'session.btw',
+      sessionId: 'main-session',
+      agentSessionId: 'satellite-session',
+      question,
+    },
+    expect.any(String),
+    undefined,
+    signal,
+  );
+
+  await handleSlashCommand('/steer Keep "quoted" text\nsecond line', state, hooks);
+  expect(steer).toHaveBeenCalledWith('Keep "quoted" text\nsecond line');
+  expect(hooks.submitAndFollow).not.toHaveBeenCalled();
+  expect(hooks.followRun).not.toHaveBeenCalled();
+});
+
+describe('/permission slash command', () => {
+  it('supports viewing and switching between strict, default, and full modes', async () => {
+    const state = createState();
+    const { hooks, lines } = createHooks();
+
+    expect(await handleSlashCommand('/permission', state, hooks)).toBe('continue');
+    expect(lines.at(-1)).toBe('Permission mode: default');
+
+    expect(await handleSlashCommand('/permission strict', state, hooks)).toBe('continue');
+    expect(state.permissionMode).toBe('strict');
+    expect(lines.at(-1)).toContain('Permission mode: strict (new runs)');
+
+    expect(await handleSlashCommand('/permission full', state, hooks)).toBe('continue');
+    expect(state.permissionMode).toBe('full');
+    expect(lines.at(-1)).toContain('Permission mode: full (new runs)');
+
+    expect(await handleSlashCommand('/permission default', state, hooks)).toBe('continue');
+    expect(state.permissionMode).toBe('default');
+    expect(lines.at(-1)).toContain('Permission mode: default (new runs)');
+
+    expect(await handleSlashCommand('/permission invalid', state, hooks)).toBe('continue');
+    expect(state.permissionMode).toBe('default');
+    expect(lines.at(-1)).toBe('Usage: /permission [strict|default|full]');
+  });
+
+  it('exposes strict, default, and full argument options in slash command hints', () => {
+    const hint = SLASH_COMMAND_HINTS.find((item) => item.command === '/permission');
+    expect(hint?.summary).toContain('strict|default|full');
+    const options = hint?.argOptions?.([], { permissionMode: 'strict', skillRefs: [] }) ?? [];
+    expect(options.map((opt) => opt.value)).toEqual(['strict', 'default', 'full']);
+    expect(options.find((opt) => opt.value === 'strict')?.current).toBe(true);
+  });
+});
+
+describe('/resume slash command', () => {
+  const uuid = '66bf646c-0570-4ae5-9d3b-9cc28e560311';
+
+  it('opens a persisted session addressed by UUID without resuming a run', async () => {
+    const request = vi.mocked(client.request).mockResolvedValueOnce({
+      requestId: 'read',
+      ok: true,
+      result: { id: uuid, latestRun: { id: 'last-run', status: 'completed' } },
+    });
+    const state = createState();
+    const { hooks } = createHooks();
+    hooks.onSessionChanged = vi.fn();
+
+    expect(await handleSlashCommand('/resume ' + uuid, state, hooks)).toBe('continue');
+    expect(state).toMatchObject({ sessionId: uuid, lastRunId: 'last-run', hasRunHistory: true });
+    expect(hooks.onSessionChanged).toHaveBeenCalledWith(expect.objectContaining({ id: uuid }));
+    expect(hooks.followRun).not.toHaveBeenCalled();
+    expect(request.mock.calls.map(([, command]) => command)).toEqual([
+      { type: 'session.query', sessionId: uuid },
+    ]);
+  });
+
+  it('resumes an unfamiliar run ID after the Host confirms there is no matching session', async () => {
+    const request = vi
+      .mocked(client.request)
+      .mockResolvedValueOnce({
+        requestId: 'read',
+        ok: false,
+        error: new CliError('NOT_FOUND'),
+      })
+      .mockResolvedValueOnce({ requestId: 'resume', ok: true, result: { runId: 'continuation' } });
+    const state = createState();
+    state.runCursors.set('continuation', '12');
+    const { hooks } = createHooks();
+
+    expect(await handleSlashCommand('/resume ' + uuid, state, hooks)).toBe('continue');
+    expect(state.lastRunId).toBe('continuation');
+    expect(hooks.followRun).toHaveBeenCalledExactlyOnceWith('continuation', '12');
+    expect(request.mock.calls.map(([, command]) => command)).toEqual([
+      { type: 'session.query', sessionId: uuid },
+      { type: 'run.resume', runId: uuid },
+    ]);
+  });
+
+  it('keeps the current session when the switch hook rejects a valid target', async () => {
+    const request = vi.mocked(client.request).mockResolvedValueOnce({
+      requestId: 'read',
+      ok: true,
+      result: { id: 'target' },
+    });
+    const state = { ...createState(), sessionId: 'original' };
+    const { hooks } = createHooks();
+    const rejection = new CliError('NOT_FOUND');
+    hooks.checkSessionSwitch = () => {
+      throw rejection;
+    };
+
+    await expect(handleSlashCommand('/resume target', state, hooks)).rejects.toBe(rejection);
+    expect(state.sessionId).toBe('original');
+    expect(request.mock.calls.map(([, command]) => command)).toEqual([
+      { type: 'session.query', sessionId: 'target' },
+    ]);
+  });
+
+  it('updates state.lastRunId on resume so a second bare /resume targets Run 2 instead of Run 1', async () => {
+    const resumed = new Set<string>();
+    const sentRunIds: string[] = [];
+    const requestMock = vi.mocked(client.request);
+    requestMock.mockImplementation(async (_root, command) => {
+      const cmd = command as { type: string; runId: string };
+      expect(cmd.type).toBe('run.resume');
+      sentRunIds.push(cmd.runId);
+      if (resumed.has(cmd.runId)) {
+        return {
+          requestId: 'req-err',
+          ok: false,
+          error: new CliError('CHECKPOINT_ALREADY_RESUMED'),
+        };
+      }
+      resumed.add(cmd.runId);
+      const nextRunId = cmd.runId === 'run-1' ? 'run-2' : cmd.runId === 'run-2' ? 'run-3' : 'run-other';
+      return {
+        requestId: `req-${nextRunId}`,
+        ok: true,
+        result: { runId: nextRunId, cursor: '10' },
+      };
+    });
+
+    const state = createState();
+    state.lastRunId = 'run-1';
+    const { hooks } = createHooks();
+    const followed: string[] = [];
+    hooks.followRun = vi.fn(async (runId: string) => {
+      followed.push(runId);
+    });
+
+    // Run 1 failed -> first /resume starts Run 2
+    expect(await handleSlashCommand('/resume', state, hooks)).toBe('continue');
+    expect(state.lastRunId).toBe('run-2');
+
+    // Run 2 failed -> second bare /resume must resume Run 2 (not Run 1) and start Run 3
+    expect(await handleSlashCommand('/resume', state, hooks)).toBe('continue');
+    expect(state.lastRunId).toBe('run-3');
+    expect(sentRunIds).toEqual(['run-1', 'run-2']);
+    expect(followed).toEqual(['run-2', 'run-3']);
+  });
+});
+
+describe('/session slash command', () => {
+  it('switches sessions cleanly without emitting "Switched to session" noise', async () => {
+    vi.mocked(client.request).mockResolvedValueOnce({
+      requestId: 'req-sess',
+      ok: true,
+      result: {
+        id: 'sess-target',
+        runCount: 2,
+        turnCount: 3,
+        latestRun: { id: 'run-9', status: 'completed' },
+      },
+    });
+    const state = createState();
+    const { hooks, lines } = createHooks();
+    const changed = vi.fn();
+    hooks.onSessionChanged = changed;
+
+    expect(await handleSlashCommand('/session sess-target', state, hooks)).toBe('continue');
+    expect(state.sessionId).toBe('sess-target');
+    expect(changed).toHaveBeenCalledWith(expect.objectContaining({ id: 'sess-target' }));
+    expect(lines.join('\n')).not.toContain('Switched to session');
+  });
+});
+
+describe('starter user config template', () => {
+  it('does not hardcode max_total_tokens = 2000000 so main runs default to unlimited (0)', async () => {
+    const tmpHome = await mkdtemp(path.join(os.tmpdir(), 'saturn-cli-config-'));
+    try {
+      const result = await initUserConfig(true, { SATURN_HOME: tmpHome });
+      const content = await readFile(result.configPath, 'utf8');
+      expect(content).not.toMatch(/^\s*max_total_tokens\s*=\s*2000000\b/m);
+      expect(content).toMatch(/^\s*#\s*max_total_tokens\s*=\s*0\b/m);
+    } finally {
+      await rm(tmpHome, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('/effort, /usage, bare /compact, and removed commands', () => {
+  it('supports /effort view, validated switching, worker override, cache hint, and palette completion', async () => {
+    const state = createState();
+    state.host = {
+      owned: true,
+      status: hostStatusFixture({
+        epoch: 1,
+        defaultProfile: 'p',
+        profiles: [
+          {
+            name: 'p',
+            modelId: 'gpt-5',
+            ready: true,
+            reasoningModel: true,
+            reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+          },
+        ],
+      }),
+    };
+    const { hooks, lines } = createHooks();
+
+    // View without args
+    expect(await handleSlashCommand('/effort', state, hooks)).toBe('continue');
+    expect(lines.at(-1)).toContain('low, medium, high, xhigh');
+
+    // Switch valid level (no run history yet -> no cache invalidation warning)
+    expect(await handleSlashCommand('/effort high', state, hooks)).toBe('continue');
+    expect(state.reasoningEffort).toBe('high');
+    expect(lines.at(-1)).toContain('已切换思考强度为 high');
+    expect(lines.at(-1)).not.toContain('提示词缓存失效');
+
+    // Switch again when session already has run history -> displays cache invalidation hint
+    state.lastRunId = 'run-1';
+    expect(await handleSlashCommand('/effort medium', state, hooks)).toBe('continue');
+    expect(state.reasoningEffort).toBe('medium');
+    expect(lines.at(-1)).toContain('已切换思考强度为 medium');
+    expect(lines.at(-1)).toContain('提示词缓存失效');
+
+    // Worker override
+    expect(await handleSlashCommand('/effort worker low', state, hooks)).toBe('continue');
+    expect(state.workerReasoningEffort).toBe('low');
+
+    // Disable with off
+    expect(await handleSlashCommand('/effort off', state, hooks)).toBe('continue');
+    expect(state.reasoningEffort).toBe('off');
+
+    // Reject unsupported effort level
+    await expect(handleSlashCommand('/effort ultra', state, hooks)).rejects.toThrow('不支持思考强度');
+    expect(state.reasoningEffort).toBe('off');
+
+    // Palette completion options
+    const hint = SLASH_COMMAND_HINTS.find((item) => item.command === '/effort');
+    const options =
+      hint?.argOptions?.([], {
+        permissionMode: 'default',
+        skillRefs: [],
+        reasoningEffort: 'medium',
+        availableReasoningEfforts: ['low', 'medium', 'high'],
+      }) ?? [];
+    expect(options.map((opt) => opt.value)).toEqual(
+      expect.arrayContaining(['low', 'medium', 'high', 'off', 'worker']),
+    );
+    expect(options.find((opt) => opt.value === 'medium')?.current).toBe(true);
+  });
+
+  it('renders /usage card with context occupancy, token breakdown, tok/s, configured/reference pricing, and unconfigured notice', async () => {
+    const requestMock = vi.mocked(client.request);
+    const makeUsageResponse = (
+      modelId: string,
+      pricing?: { inputPerMillion: number; cachedInputPerMillion?: number; outputPerMillion: number },
+    ) => ({
+      requestId: 'req-usage',
+      ok: true as const,
+      result: {
+        sessionId: 'sess-1',
+        model: { providerId: 'p', modelId, profileRef: 'p@2' },
+        contextWindow: 275_000,
+        ...(pricing ? { pricing } : {}),
+        latest: {
+          inputTokens: 120_000,
+          cachedInputTokens: 108_000,
+          outputTokens: 3_000,
+          reasoningTokens: 500,
+          outputTokensPerSec: 72.4,
+        },
+        main: {
+          inputTokens: 200_000,
+          cachedInputTokens: 180_000,
+          outputTokens: 10_000,
+          reasoningTokens: 2_000,
+          requests: 4,
+        },
+        subagent: {
+          inputTokens: 50_000,
+          cachedInputTokens: 20_000,
+          outputTokens: 4_000,
+          reasoningTokens: 500,
+          requests: 2,
+        },
+        total: {
+          inputTokens: 250_000,
+          cachedInputTokens: 200_000,
+          outputTokens: 14_000,
+          reasoningTokens: 2_500,
+          requests: 6,
+        },
+        avgOutputTokensPerSec: 64.2,
+      },
+    });
+
+    const state = createState();
+    state.sessionId = 'sess-1';
+    const { hooks, lines } = createHooks();
+
+    // Case 1: explicit config [pricing]
+    requestMock.mockResolvedValueOnce(
+      makeUsageResponse('custom-model-x', {
+        inputPerMillion: 2,
+        cachedInputPerMillion: 0.5,
+        outputPerMillion: 8,
+      }),
+    );
+    expect(await handleSlashCommand('/usage', state, hooks)).toBe('continue');
+    const configuredCard = lines.at(-1) ?? '';
+    expect(configuredCard).toContain('123k / 275k (44.7%)');
+    expect(configuredCard).toContain('80.0%');
+    expect(configuredCard).toContain('72.4 tok/s');
+    expect(configuredCard).toContain('64.2 tok/s');
+    expect(configuredCard).toContain('$');
+    expect(configuredCard).toContain('config.toml 单价');
+
+    // Case 2: built-in reference pricing table (gpt-5)
+    requestMock.mockResolvedValueOnce(makeUsageResponse('gpt-5'));
+    expect(await handleSlashCommand('/usage', state, hooks)).toBe('continue');
+    const refCard = lines.at(-1) ?? '';
+    expect(refCard).toContain('$');
+    expect(refCard).toContain('参考单价');
+
+    // Case 3: unknown model with no configured pricing -> explicit notice, never fabricate price
+    requestMock.mockResolvedValueOnce(makeUsageResponse('totally-unknown-internal-model-999'));
+    expect(await handleSlashCommand('/usage', state, hooks)).toBe('continue');
+    const unpricedCard = lines.at(-1) ?? '';
+    expect(unpricedCard).toContain('未配置单价（可在 config.toml 添加 pricing）');
+    expect(unpricedCard).not.toContain('$');
+  });
+
+  it('removes /status, /inbox, /query from commands, hints, and help, and supports bare /compact', async () => {
+    const state = createState();
+    state.lastRunId = 'run-1';
+    const { hooks, lines } = createHooks();
+
+    for (const removed of ['/status', '/inbox', '/query']) {
+      lines.length = 0;
+      expect(await handleSlashCommand(removed, state, hooks)).toBe('continue');
+      expect(lines.at(-1)).toContain('Unknown command:');
+    }
+    for (const cmd of ['/status', '/inbox', '/query']) {
+      expect(SLASH_COMMAND_HINTS.some((hint) => hint.command === cmd)).toBe(false);
+    }
+    const help = renderReplHelp();
+    expect(help).toContain('/effort');
+    expect(help).toContain('/usage');
+    expect(help).not.toMatch(/\/status\b/);
+    expect(help).not.toMatch(/\/inbox\b/);
+    expect(help).not.toMatch(/\/query\b/);
+
+    // Bare /compact dispatches surface.compact without throughTurnId/summary
+    const requestMock = vi.mocked(client.request);
+    requestMock.mockResolvedValueOnce({
+      requestId: 'req-compact',
+      ok: true,
+      result: { runId: 'run-1', compactionId: 'compaction-1', replacedCount: 6, cursor: '12' },
+    });
+    expect(await handleSlashCommand('/compact', state, hooks)).toBe('continue');
+    expect(lines.at(-1)).toBe('Compaction compaction-1 replaced=6');
+    expect(requestMock).toHaveBeenCalledWith(
+      state.workdir,
+      { type: 'surface.compact', runId: 'run-1' },
+      expect.any(String),
+      undefined,
+      undefined,
+    );
+  });
+});
+
+describe('/compact arguments', () => {
+  it.each([
+    { text: 'run-target', runId: 'run-target', fields: {} },
+    { text: 'turn-1', runId: 'run-recent', fields: { throughTurnId: 'turn-1' } },
+    { text: '--through-turn turn-1', runId: 'run-recent', fields: { throughTurnId: 'turn-1' } },
+    { text: '--through-turn=turn-1', runId: 'run-recent', fields: { throughTurnId: 'turn-1' } },
+    { text: '--summary "Retained notes"', runId: 'run-recent', fields: { summary: 'Retained notes' } },
+    {
+      text: 'run-target --through-turn turn-1 --summary "Retained notes"',
+      runId: 'run-target',
+      fields: { throughTurnId: 'turn-1', summary: 'Retained notes' },
+    },
+    {
+      text: 'turn-1 Retained notes',
+      runId: 'run-recent',
+      fields: { throughTurnId: 'turn-1', summary: 'Retained notes' },
+    },
+  ])('dispatches /compact $text', async ({ text, runId, fields }) => {
+    const state = { ...createState(), lastRunId: 'run-recent' };
+    const { hooks } = createHooks();
+    const request = vi.mocked(client.request).mockResolvedValueOnce({
+      requestId: 'compact',
+      ok: true,
+      result: { runId, compactionId: 'compaction-1', cursor: '4', replacedCount: 2 },
+    });
+
+    await expect(handleSlashCommand(`/compact ${text}`, state, hooks)).resolves.toBe('continue');
+    expect(request).toHaveBeenCalledExactlyOnceWith(
+      state.workdir,
+      { type: 'surface.compact', runId, ...fields },
+      expect.any(String),
+      undefined,
+      undefined,
+    );
+  });
+
+  it.each(['run-target extra --summary notes', '--through-turn=', '--summary "  "', 'turn-1 "  "'])(
+    'rejects ambiguous or empty arguments in /compact %s before connecting',
+    async (text) => {
+      const state = { ...createState(), lastRunId: 'run-recent' };
+      const { hooks } = createHooks();
+      await expect(handleSlashCommand(`/compact ${text}`, state, hooks)).rejects.toThrow(/Usage:|USAGE/);
+      expect(hooks.ensureConnected).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe('/mode slash command', () => {
+  const defaultMode = {
+    ref: 'default@1',
+    displayName: '通用开发模式',
+    description: '通用编程与工程任务模式',
+  };
+  const securityMode = {
+    ref: 'security@1',
+    displayName: '通用安全任务模式',
+    description: '安全分析与验证模式',
+  };
+
+  it('displays active mode, available modes, and palette metadata with displayName and description', async () => {
+    const state = createState();
+    state.activeMode = defaultMode;
+    state.modeRef = defaultMode.ref;
+    state.host = {
+      owned: true,
+      status: hostStatusFixture({
+        epoch: 1,
+        activeMode: defaultMode,
+        availableModes: [defaultMode, securityMode],
+      }),
+    };
+    const { hooks, lines } = createHooks();
+    hooks.ensureConnected = vi.fn(async () => state.host!);
+
+    expect(await handleSlashCommand('/mode', state, hooks)).toBe('continue');
+    expect(lines.join('\n')).toContain('通用开发模式 (default@1)');
+    expect(lines.join('\n')).toContain('security@1 — 通用安全任务模式: 安全分析与验证模式');
+
+    const palette = resolvePaletteState('/mode ', SLASH_COMMAND_HINTS, {
+      skillRefs: [],
+      activeMode: defaultMode,
+      modeRef: defaultMode.ref,
+      availableModes: [defaultMode, securityMode],
+    });
+    expect(palette?.kind).toBe('args');
+    if (palette?.kind === 'args') {
+      expect(palette.currentLabel).toBe('通用开发模式 (default@1)');
+      expect(palette.options).toEqual([
+        { value: 'default@1', summary: '通用开发模式 — 通用编程与工程任务模式', current: true },
+        { value: 'security@1', summary: '通用安全任务模式 — 安全分析与验证模式', current: false },
+      ]);
+    }
+  });
+
+  it('resolves short names and versioned refs, switches Host via switchMode, and preserves session state', async () => {
+    const state = createState();
+    state.sessionId = 'sess-keep';
+    state.activeMode = defaultMode;
+    state.modeRef = defaultMode.ref;
+    state.host = {
+      owned: true,
+      status: hostStatusFixture({
+        epoch: 1,
+        activeMode: defaultMode,
+        availableModes: [defaultMode, securityMode],
+      }),
+    };
+    const { hooks, lines } = createHooks();
+    const switchMode = vi.fn(async (target: string) =>
+      hostStatusFixture({
+        epoch: 2,
+        activeMode: target === 'security@1' ? securityMode : defaultMode,
+        availableModes: [defaultMode, securityMode],
+      }),
+    );
+    hooks.switchMode = switchMode;
+
+    expect(await handleSlashCommand('/mode security', state, hooks)).toBe('continue');
+    expect(switchMode).toHaveBeenCalledWith('security@1');
+    expect(state.sessionId).toBe('sess-keep');
+    expect(state.activeMode).toEqual(securityMode);
+    expect(state.modeRef).toBe('security@1');
+    expect(lines.at(-1)).toContain('已切换至模式: 通用安全任务模式 (security@1)');
+
+    // Switching to already-active mode does not restart Host
+    switchMode.mockClear();
+    expect(await handleSlashCommand('/mode security@1', state, hooks)).toBe('continue');
+    expect(switchMode).not.toHaveBeenCalled();
+    expect(lines.at(-1)).toContain('当前已处于模式: 通用安全任务模式 (security@1)');
+  });
+
+  it('blocks /mode switching when a Run is active or paused on Host', async () => {
+    const state = createState();
+    state.activeMode = defaultMode;
+    state.modeRef = defaultMode.ref;
+    const { hooks } = createHooks();
+    hooks.isRunActive = () => true;
+    hooks.switchMode = vi.fn();
+
+    await expect(handleSlashCommand('/mode security', state, hooks)).rejects.toThrow('正在执行的任务');
+    expect(hooks.switchMode).not.toHaveBeenCalled();
+
+    hooks.isRunActive = () => false;
+    state.lastRunId = 'run-active';
+    vi.mocked(client.request).mockResolvedValueOnce({
+      requestId: 'req-run',
+      ok: true,
+      result: { status: 'running' },
+    });
+    await expect(handleSlashCommand('/mode security', state, hooks)).rejects.toThrow('正在执行的任务');
+    expect(hooks.switchMode).not.toHaveBeenCalled();
+  });
+});
+
+describe('/model', () => {
+  it.each([
+    { target: 'reasoning', chosen: 'high', expected: 'high', prompts: 2 },
+    { target: 'reasoning', chosen: null, expected: 'low', prompts: 2 },
+    { target: 'plain', chosen: null, expected: null, prompts: 1 },
+  ])(
+    'persists $target after $prompts steps with effort $chosen',
+    async ({ target, chosen, expected, prompts }) => {
+      const configPath = path.join(testSaturnHome!, 'config.toml');
+      await writeFile(
+        configPath,
+        'version = 1\ndefault_profile = "initial"\n[run_defaults]\nreasoning_effort = "medium"\n',
+      );
+      const state: ReplState = {
+        ...createState(),
+        reasoningEffort: 'medium',
+        host: {
+          owned: true,
+          status: hostStatusFixture({
+            defaultProfile: 'initial',
+            profiles: [
+              { name: 'initial', ready: true },
+              {
+                name: 'reasoning',
+                ready: true,
+                protocol: 'anthropic',
+                contextWindow: 1_048_576,
+                reasoningModel: true,
+                reasoningEfforts: ['low', 'medium', 'high'],
+                reasoningEffort: 'medium',
+                defaultReasoningEffort: 'low',
+              },
+              { name: 'plain', ready: true, protocol: 'gemini', reasoningModel: false },
+              { name: 'chat', ready: true, protocol: 'openai-chat' },
+              { name: 'unavailable', ready: false, protocol: 'gemini' },
+            ],
+          }),
+        },
+      };
+      const { hooks } = createHooks();
+      const promptChoice = vi
+        .fn<NonNullable<ReplHooks['promptChoice']>>()
+        .mockResolvedValueOnce(target)
+        .mockImplementationOnce(async () => {
+          expect(state.profile).toBeUndefined();
+          expect(parse(await readFile(configPath, 'utf8')).default_profile).toBe('initial');
+          return chosen;
+        });
+      await handleSlashCommand('/model', state, { ...hooks, promptChoice });
+      expect(promptChoice).toHaveBeenCalledTimes(prompts);
+      expect(promptChoice.mock.calls[0]?.[0].options).toEqual([
+        expect.objectContaining({ id: 'initial', current: true }),
+        expect.objectContaining({ id: 'reasoning', meta: expect.stringContaining('1M') }),
+        expect.objectContaining({ id: 'plain' }),
+        expect.objectContaining({ id: 'chat' }),
+      ]);
+      expect(
+        promptChoice.mock.calls[0]?.[0].options.every((option) => !option.meta?.includes('暂不可用')),
+      ).toBe(true);
+      if (prompts === 2) {
+        const options = promptChoice.mock.calls[1]?.[0].options;
+        expect(options?.map(({ id }) => id)).toEqual(['low', 'medium', 'high', 'off']);
+        expect(options?.[0]).toMatchObject({ id: 'low', current: true });
+      }
+      expect(state.profile).toBe(target);
+      expect(state.reasoningEffort ?? state.profileDefaultReasoningEffort).toBe(expected);
+      const saved = parse(await readFile(configPath, 'utf8'));
+      expect(saved.default_profile).toBe(target);
+      expect((saved.run_defaults as Record<string, unknown> | undefined)?.reasoning_effort).toBe(
+        chosen ?? undefined,
+      );
+    },
+  );
+
+  it('accepts an explicit profile directly and removes the /provider slash command', async () => {
+    const state = createState();
+    const { hooks, lines } = createHooks();
+    const promptChoice = vi.fn();
+    await handleSlashCommand('/model direct', state, { ...hooks, promptChoice });
+    await handleSlashCommand('/provider removed', state, { ...hooks, promptChoice });
+    expect(state.profile).toBe('direct');
+    expect(promptChoice).not.toHaveBeenCalled();
+    expect(lines.at(-1)).toContain('Unknown command: /provider');
+    expect(SLASH_COMMAND_HINTS.some(({ command }) => command === '/provider')).toBe(false);
+    expect(renderReplHelp()).not.toMatch(/\/provider\b/);
+  });
+});
+
+describe('global config sync, /skill, and /mcp slash commands', () => {
+  it('syncs /permission, /effort, /effort worker, /profile, and /mode atomically to ~/.saturn/config.toml and warns on workspace override', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'saturn-sync-test-'));
+    try {
+      const workspaceDir = path.join(tmpRoot, 'ws');
+      const { mkdir, writeFile } = await import('node:fs/promises');
+      await mkdir(path.join(workspaceDir, '.saturn'), { recursive: true });
+      const userCfgPath = path.join(testSaturnHome!, 'config.toml');
+
+      const defaultMode = { ref: 'default@1', displayName: '默认', description: 'd' };
+      const securityMode = { ref: 'security@1', displayName: '安全', description: 's' };
+      const state: ReplState = {
+        workdir: workspaceDir,
+        activeMode: defaultMode,
+        modeRef: 'default@1',
+        skillRefs: [],
+        permissionMode: 'default',
+        runCursors: new Map(),
+        host: {
+          owned: true,
+          status: hostStatusFixture({
+            epoch: 1,
+            defaultProfile: 'p1',
+            activeMode: defaultMode,
+            availableModes: [defaultMode, securityMode],
+            profiles: [
+              {
+                name: 'p1',
+                modelId: 'gpt-5',
+                ready: true,
+                reasoningModel: true,
+                reasoningEfforts: ['low', 'medium', 'high'],
+              },
+              { name: 'p2', modelId: 'gpt-5-mini', ready: true },
+            ],
+          }),
+        },
+      };
+      const { hooks, lines } = createHooks();
+      hooks.switchMode = vi.fn(async () =>
+        hostStatusFixture({
+          epoch: 2,
+          activeMode: securityMode,
+          availableModes: [defaultMode, securityMode],
+        }),
+      );
+
+      await handleSlashCommand('/permission strict', state, hooks);
+      await handleSlashCommand('/effort high', state, hooks);
+      await handleSlashCommand('/effort worker low', state, hooks);
+      await handleSlashCommand('/profile p2', state, hooks);
+      await handleSlashCommand('/mode security', state, hooks);
+
+      const { parse } = await import('smol-toml');
+      const saved = parse(await readFile(userCfgPath, 'utf8')) as {
+        default_profile?: string;
+        run_defaults?: Record<string, unknown>;
+      };
+      expect(saved.default_profile).toBe('p2');
+      expect(saved.run_defaults).toMatchObject({
+        permission_mode: 'strict',
+        reasoning_effort: 'high',
+        worker_reasoning_effort: 'low',
+        mode_ref: 'security@1',
+      });
+
+      // Resetting with default/clear removes override keys cleanly
+      await handleSlashCommand('/effort default', state, hooks);
+      await handleSlashCommand('/effort worker default', state, hooks);
+      await handleSlashCommand('/profile default', state, hooks);
+      const afterReset = parse(await readFile(userCfgPath, 'utf8')) as {
+        default_profile?: string;
+        run_defaults?: Record<string, unknown>;
+      };
+      expect(afterReset.default_profile).toBeUndefined();
+      expect(afterReset.run_defaults?.reasoning_effort).toBeUndefined();
+      expect(afterReset.run_defaults?.worker_reasoning_effort).toBeUndefined();
+
+      // Workspace .saturn/config.toml triggers concise override notice without mutating workspace file
+      const wsTomlPath = path.join(workspaceDir, '.saturn', 'config.toml');
+      await writeFile(wsTomlPath, 'version = 1\n', 'utf8');
+      await handleSlashCommand('/permission full', state, hooks);
+      expect(lines.at(-1)).toContain('当前工作区存在 .saturn/config.toml');
+      expect(await readFile(wsTomlPath, 'utf8')).toBe('version = 1\n');
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('lists, inspects, and toggles auto-discovered skills via /skill', async () => {
+    const state = createState();
+    state.host = {
+      owned: true,
+      status: hostStatusFixture({
+        epoch: 1,
+        discoveredSkills: [
+          {
+            name: 'repo-guide',
+            description: 'Repository coding guide',
+            scope: 'project',
+            source: 'project:.saturn/skills',
+            resources: ['references/style.md'],
+          },
+        ],
+      }),
+    };
+    const { hooks, lines } = createHooks();
+
+    await handleSlashCommand('/skill list', state, hooks);
+    expect(lines.at(-1)).toContain('[project] repo-guide');
+
+    await handleSlashCommand('/skill show repo-guide', state, hooks);
+    expect(lines.at(-1)).toContain('references/style.md');
+
+    await handleSlashCommand('/skill disable repo-guide', state, hooks);
+    expect(state.disabledSkills).toEqual(['repo-guide']);
+
+    await handleSlashCommand('/skill toggle repo-guide', state, hooks);
+    expect(state.disabledSkills).toEqual([]);
+
+    // Backward compatibility with legacy name@version
+    await handleSlashCommand('/skill add legacy@1', state, hooks);
+    expect(state.skillRefs).toEqual(['legacy@1']);
+  });
+
+  it('inspects MCP servers and manages project .mcp.json trust via /mcp', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'saturn-mcp-slash-'));
+    try {
+      const { writeFile } = await import('node:fs/promises');
+      await writeFile(
+        path.join(tmpRoot, '.mcp.json'),
+        JSON.stringify({
+          mcpServers: {
+            demo: { type: 'streamable-http', url: 'https://example.com/mcp' },
+          },
+        }),
+        'utf8',
+      );
+      const state = createState();
+      state.workdir = tmpRoot;
+      state.host = {
+        owned: true,
+        status: hostStatusFixture({
+          epoch: 1,
+          mcpServers: [
+            {
+              id: 'demo',
+              scope: 'project',
+              transport: 'http',
+              discovery: 'pending_trust',
+              toolCount: 0,
+              error: 'Project .mcp.json server disabled until workspace is trusted (/mcp trust)',
+            },
+          ],
+        }),
+      };
+      const { hooks, lines } = createHooks();
+      hooks.restartHost = vi.fn(async () =>
+        hostStatusFixture({
+          epoch: 2,
+          mcpServers: [
+            {
+              id: 'demo',
+              scope: 'project' as const,
+              transport: 'http' as const,
+              discovery: 'ready' as const,
+              toolCount: 3,
+            },
+          ],
+        }),
+      );
+
+      await handleSlashCommand('/mcp', state, hooks);
+      expect(lines.at(-1)).toContain('demo');
+      expect(lines.at(-1)).toContain('pending_trust');
+      expect(lines.at(-1)).toContain('/mcp trust');
+
+      await handleSlashCommand('/mcp show demo', state, hooks);
+      expect(lines.at(-1)).toContain('https://example.com/mcp');
+
+      await handleSlashCommand('/mcp trust', state, hooks);
+      expect(hooks.restartHost).toHaveBeenCalledOnce();
+      expect(lines.at(-1)).toContain('ready · 3 tools');
+
+      await handleSlashCommand('/mcp untrust', state, hooks);
+      expect(hooks.restartHost).toHaveBeenCalledTimes(2);
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('/export and interactive /resume slash commands', () => {
+  it('leaves the session picker unopened when the IPC list request fails', async () => {
+    vi.mocked(client.request).mockRejectedValueOnce(new CliError('INVALID_REPLY'));
+    const state = { ...createState(), workspaceId: 'ws-1' };
+    const { hooks, lines } = createHooks();
+    hooks.pickSession = vi.fn(async () => null);
+
+    await expect(handleSlashCommand('/resume', state, hooks)).rejects.toMatchObject({
+      code: 'INVALID_REPLY',
+    });
+    expect(hooks.pickSession).not.toHaveBeenCalled();
+    expect(lines).toEqual([]);
+  });
+
+  it('exports the active session to default or custom JSONL path via /export', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'saturn-cmd-export-'));
+    try {
+      const requestMock = vi.mocked(client.request);
+      requestMock.mockResolvedValueOnce({
+        requestId: 'req-exp',
+        ok: true,
+        result: {
+          sessionId: 'sess-12345678',
+          records: [
+            {
+              position: '1',
+              ts: '2026-11-26T10:00:00.000Z',
+              sessionId: 'sess-12345678',
+              runId: 'run-1',
+              agentId: 'main',
+              agentRole: 'main',
+              kind: 'message.user.added',
+              payload: { text: 'hello' },
+            },
+          ],
+        },
+      });
+      const state = createState();
+      state.workdir = tmpRoot;
+      state.sessionId = 'sess-12345678';
+      const { hooks, lines } = createHooks();
+
+      expect(await handleSlashCommand('/export custom/session.jsonl', state, hooks)).toBe('continue');
+      expect(lines.at(-1)).toContain('1 条记录');
+      const content = await readFile(path.join(tmpRoot, 'custom', 'session.jsonl'), 'utf8');
+      expect(content).toContain('"kind":"message.user.added"');
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('supports interactive /resume session picker and direct /resume <sessionId> restore', async () => {
+    const requestMock = vi.mocked(client.request);
+    requestMock.mockImplementation(async (_root, command) => {
+      const cmd = command as { type: string; sessionId?: string };
+      if (cmd.type === 'workspace.query') {
+        return { requestId: 'r1', ok: true, result: [{ id: 'ws-1' }] };
+      }
+      if (cmd.type === 'session.list') {
+        return {
+          requestId: 'r2',
+          ok: true,
+          result: [
+            {
+              id: 'sess-picked',
+              workspaceId: 'ws-1',
+              title: 'Picked',
+              status: 'open',
+              createdAt: '2026-11-26T09:00:00.000Z',
+              updatedAt: '2026-11-26T10:00:00.000Z',
+              modeRef: 'default@1',
+              firstUserMessage: 'Fix auth',
+              runCount: 1,
+              latestRunStatus: 'completed',
+            },
+          ] satisfies readonly SessionListItem[],
+        };
+      }
+      if (cmd.type === 'session.query') {
+        return {
+          requestId: 'r3',
+          ok: true,
+          result: {
+            id: cmd.sessionId ?? 'sess-picked',
+            runCount: 1,
+            turnCount: 2,
+            latestRun: { id: 'run-p', status: 'completed' },
+          },
+        };
+      }
+      return { requestId: 'r0', ok: true, result: {} };
+    });
+
+    const state = createState();
+    const { hooks, lines } = createHooks();
+    const changed = vi.fn();
+    hooks.onSessionChanged = changed;
+    hooks.pickSession = vi.fn(async (sessions) => sessions[0]!.id);
+
+    expect(await handleSlashCommand('/resume', state, hooks)).toBe('continue');
+    expect(requestMock).toHaveBeenCalledWith(
+      state.workdir,
+      { type: 'session.list', workspaceId: 'ws-1', limit: 10 },
+      expect.any(String),
+      undefined,
+      undefined,
+    );
+    expect(hooks.pickSession).toHaveBeenCalledOnce();
+    expect(state.sessionId).toBe('sess-picked');
+    expect(changed).toHaveBeenCalledWith(expect.objectContaining({ id: 'sess-picked' }));
+    expect(lines.join('\n')).not.toContain('Switched to session');
+
+    expect(await handleSlashCommand('/resume sess-direct', state, hooks)).toBe('continue');
+    expect(state.sessionId).toBe('sess-direct');
+  });
+});
+
+describe('/board slash command', () => {
+  it('prints the active boardUrl from host status or refreshes host.status when absent', async () => {
+    const state = createState();
+    state.host = {
+      owned: true,
+      status: hostStatusFixture({
+        epoch: 1,
+        activeMode: { ref: 'ctf@1', displayName: '多题并行编排模式', description: '' },
+        boardUrl: 'http://127.0.0.1:41234',
+      }),
+    };
+    const { hooks, lines } = createHooks();
+    hooks.ensureConnected = vi.fn(async () => state.host!);
+    hooks.refreshHostStatus = createReplHostConnection(state, {}).refreshSnapshot;
+
+    expect(await handleSlashCommand('/board', state, hooks)).toBe('continue');
+    expect(lines.at(-1)).toBe('Board: http://127.0.0.1:41234');
+
+    // Refresh via host.status when cached status lacks boardUrl
+    state.host = {
+      owned: true,
+      status: hostStatusFixture({
+        epoch: 1,
+        activeMode: { ref: 'ctf@1', displayName: '多题并行编排模式', description: '' },
+      }),
+    };
+    vi.mocked(client.request).mockResolvedValueOnce({
+      requestId: 'req-board',
+      ok: true,
+      result: hostStatusFixture({
+        epoch: 2,
+        activeMode: { ref: 'ctf@1', displayName: '多题并行编排模式', description: '' },
+        boardUrl: 'http://127.0.0.1:49999',
+      }),
+    });
+    expect(await handleSlashCommand('/board', state, hooks)).toBe('continue');
+    expect(lines.at(-1)).toBe('Board: http://127.0.0.1:49999');
+  });
+
+  it('explains inactive mode or missing boardUrl and registers /board in hints and help', async () => {
+    const state = createState();
+    state.host = {
+      owned: true,
+      status: hostStatusFixture({
+        epoch: 1,
+        activeMode: { ref: 'default@1', displayName: '通用开发模式', description: '' },
+      }),
+    };
+    const { hooks, lines } = createHooks();
+    hooks.ensureConnected = vi.fn(async () => state.host!);
+    hooks.refreshHostStatus = createReplHostConnection(state, {}).refreshSnapshot;
+    vi.mocked(client.request).mockResolvedValue({
+      requestId: 'req-status',
+      ok: true,
+      result: hostStatusFixture({
+        epoch: 1,
+        activeMode: { ref: 'default@1', displayName: '通用开发模式', description: '' },
+      }),
+    });
+
+    expect(await handleSlashCommand('/board', state, hooks)).toBe('continue');
+    expect(lines.at(-1)).toContain('/mode ctf@1');
+
+    state.host = {
+      owned: true,
+      status: hostStatusFixture({
+        epoch: 1,
+        activeMode: { ref: 'ctf@1', displayName: '多题并行编排模式', description: '' },
+      }),
+    };
+    vi.mocked(client.request).mockResolvedValueOnce({
+      requestId: 'req-status-ctf',
+      ok: true,
+      result: hostStatusFixture({
+        epoch: 1,
+        activeMode: { ref: 'ctf@1', displayName: '多题并行编排模式', description: '' },
+      }),
+    });
+    expect(await handleSlashCommand('/board', state, hooks)).toBe('continue');
+    expect(lines.at(-1)).toContain('暂未就绪');
+
+    expect(SLASH_COMMAND_HINTS.some((item) => item.command === '/board')).toBe(true);
+    expect(renderReplHelp()).toContain('/board');
+  });
+});

@@ -1,0 +1,20 @@
+{
+  "name": "@saturn-universe/storage",
+  "version": "0.1.0",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@saturn-universe/core": "workspace:*",
+    "@saturn-universe/projections": "workspace:*",
+    "better-sqlite3": "13.0.3"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  }
+}

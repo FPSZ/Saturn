@@ -1,0 +1,389 @@
+import { createAnthropic, type AnthropicLanguageModelOptions } from '@ai-sdk/anthropic';
+import { getModelCapabilities as anthropicCapabilities } from '@ai-sdk/anthropic/internal';
+import { createGoogleGenerativeAI } from '@ai-sdk/google';
+import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
+import { generateText, jsonSchema, Output, stepCountIs } from 'ai';
+import type { ContentPart, FinishReason, LanguageModelUsage, TextStreamPart, ToolSet } from 'ai';
+import { z } from 'zod';
+import { geminiModelPath } from '@saturn-universe/core';
+import type {
+  JsonValue,
+  ModelCapabilities,
+  ModelFailureDetails,
+  ModelInvocationOptions,
+  ModelRequest,
+  ModelResponse,
+  ModelStreamEvent,
+  ResponsesOutputItem,
+} from '@saturn-universe/core';
+import { decodeToolCalls, digest } from './codec.js';
+import { GatewayError } from './errors.js';
+import { parseJson, replayOptions, sdkMessages, type SdkProtocol } from './sdk-messages.js';
+import { providerFailure, transportFailure } from './provider-errors.js';
+import { maxCaptureBytes, observeBody, readBounded } from './wire.js';
+
+interface Connection {
+  protocol: SdkProtocol;
+  baseURL: string;
+  apiKey: string;
+  headers: Record<string, string>;
+  secrets: readonly string[];
+}
+interface RequestLifecycle {
+  signal: AbortSignal;
+  details(): ModelFailureDetails;
+  onActivity(phase?: ModelFailureDetails['phase']): void;
+}
+interface SdkCapture {
+  error?: GatewayError;
+}
+
+function endpoint(connection: Connection, modelId: string, streaming: boolean): URL {
+  const baseURL = connection.baseURL.replace(/\/$/, '');
+  if (connection.protocol === 'openai-chat') return new URL(baseURL + '/chat/completions');
+  if (connection.protocol === 'anthropic') return new URL(baseURL + '/messages');
+  const path = geminiModelPath(modelId);
+  if (path === undefined) throw new GatewayError('invalid_request');
+  return new URL(baseURL + '/' + path + (streaming ? ':streamGenerateContent?alt=sse' : ':generateContent'));
+}
+
+function sdkFetch(
+  url: URL,
+  lifecycle: RequestLifecycle,
+  transport: typeof fetch,
+  capture: SdkCapture,
+  secrets: readonly string[],
+  hasTools: boolean,
+): typeof fetch {
+  let sent = false;
+  const failTransport = (error: unknown) => {
+    if (lifecycle.signal.aborted) return lifecycle.signal.reason;
+    capture.error = transportFailure(error, lifecycle.details(), secrets);
+    return capture.error;
+  };
+  return async (input, init) => {
+    if (sent || init?.method !== 'POST' || new URL(String(input)).href !== url.href)
+      throw new GatewayError('protocol');
+    sent = true;
+    let response: Response;
+    try {
+      response = await transport(input, { ...init, signal: lifecycle.signal, redirect: 'error' });
+    } catch (error) {
+      throw failTransport(error);
+    }
+    lifecycle.signal.throwIfAborted();
+    lifecycle.onActivity('awaiting_first_frame');
+    let bytes = 0;
+    const body = response.body
+      ? observeBody(response.body, failTransport).pipeThrough(
+          new TransformStream<Uint8Array, Uint8Array>({
+            transform(chunk, controller) {
+              bytes += chunk.byteLength;
+              if (bytes > maxCaptureBytes) {
+                capture.error = new GatewayError('invalid_output');
+                throw capture.error;
+              }
+              lifecycle.onActivity('stream_idle');
+              controller.enqueue(chunk);
+            },
+          }),
+        )
+      : null;
+    if (!response.ok) {
+      const raw = await readBounded(body).catch((error: unknown) => {
+        if (lifecycle.signal.aborted || capture.error) throw error;
+        return '';
+      });
+      const value = parseJson(raw) ?? raw;
+      const status = response.status;
+      capture.error = providerFailure(value, {
+        status,
+        retry: response.headers.get('retry-after'),
+        secrets,
+        hasTools,
+      });
+      throw capture.error;
+    }
+    return new Response(body, { status: response.status, headers: response.headers });
+  };
+}
+
+const reasoningEfforts = z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+const thinkingBudgets = { minimal: 1024, low: 1024, medium: 4096, high: 8192, xhigh: 16384, max: 32768 };
+
+export function createSdkSettings(
+  request: ModelRequest,
+  connection: Connection,
+  capabilities: ModelCapabilities,
+  lifecycle: RequestLifecycle,
+  transport: typeof fetch,
+  capture: SdkCapture,
+  invocation: ModelInvocationOptions,
+  streaming: boolean,
+): Parameters<typeof generateText>[0] {
+  const { protocol, baseURL, apiKey, secrets } = connection;
+  const modelId = request.model.modelId;
+  const headers = new Headers(connection.headers);
+  if (invocation.promptCacheOnly) {
+    headers.delete('session_id');
+    headers.delete('conversation_id');
+    headers.delete('x-codex-turn-state');
+  }
+  const provider = {
+    baseURL: new URL(baseURL).href.replace(/\/$/, ''),
+    apiKey,
+    headers: Object.fromEntries(headers),
+    fetch: sdkFetch(
+      endpoint(connection, modelId, streaming),
+      lifecycle,
+      transport,
+      capture,
+      secrets,
+      request.tools.length > 0,
+    ),
+  };
+  const effort = request.responsesOptions.reasoning?.effort;
+  const parallel = request.responsesOptions.parallelToolCalls;
+  const mappedEffort = reasoningEfforts.safeParse(effort);
+  if (effort !== undefined && protocol !== 'openai-chat' && !mappedEffort.success)
+    throw new GatewayError('unsupported_capability');
+  let maxOutputTokens = request.maxOutputTokens;
+  let thinking: AnthropicLanguageModelOptions['thinking'];
+  if (protocol === 'anthropic' && mappedEffort.success) {
+    const caps = anthropicCapabilities(modelId);
+    if (mappedEffort.data !== 'none' && !caps.supportsAdaptiveThinking && !caps.rejectsBudgetThinking) {
+      const budgetTokens = Math.min(thinkingBudgets[mappedEffort.data], maxOutputTokens - 1);
+      if (budgetTokens < 1024) throw new GatewayError('unsupported_capability');
+      thinking = { type: 'enabled', budgetTokens };
+      // The Anthropic adapter adds thinking tokens to the visible output limit.
+      maxOutputTokens -= budgetTokens;
+    }
+  }
+  const model =
+    protocol === 'openai-chat'
+      ? createOpenAICompatible({
+          ...provider,
+          name: 'saturn',
+          includeUsage: true,
+          supportsStructuredOutputs: capabilities.structuredOutput,
+        }).chatModel(modelId)
+      : protocol === 'anthropic'
+        ? createAnthropic(provider).languageModel(modelId)
+        : createGoogleGenerativeAI(provider).languageModel(modelId);
+  const providerOptions =
+    protocol === 'openai-chat'
+      ? {
+          saturn: {
+            ...(effort === undefined ? {} : { reasoningEffort: effort }),
+            ...(parallel === undefined ? {} : { parallel_tool_calls: parallel }),
+          },
+        }
+      : protocol === 'anthropic'
+        ? {
+            anthropic: {
+              ...(thinking ? { thinking } : {}),
+              ...(parallel === undefined ? {} : { disableParallelToolUse: !parallel }),
+            },
+          }
+        : capabilities.responses.reasoningModel
+          ? { google: { thinkingConfig: { includeThoughts: effort !== 'none' } } }
+          : {};
+
+  return {
+    model,
+    ...sdkMessages(request, protocol),
+    tools: Object.fromEntries(
+      request.tools.map((tool) => [
+        tool.wireName,
+        { description: tool.description, inputSchema: jsonSchema(tool.inputSchema), strict: false },
+      ]),
+    ),
+    maxRetries: 0,
+    stopWhen: stepCountIs(1),
+    abortSignal: lifecycle.signal,
+    maxOutputTokens,
+    providerOptions,
+    ...(mappedEffort.success && protocol !== 'openai-chat' && !thinking
+      ? { reasoning: mappedEffort.data }
+      : {}),
+    ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
+    ...(request.output.kind === 'json'
+      ? { output: Output.object({ schema: jsonSchema(request.output.schema), name: request.output.name }) }
+      : {}),
+  };
+}
+
+interface SdkResponse {
+  text: string;
+  content: readonly ContentPart<ToolSet>[];
+  usage: LanguageModelUsage;
+  response: { id: string };
+  finishReason: FinishReason;
+}
+
+function checkSecrets(value: string, secrets: readonly string[]): void {
+  if (secrets.some((secret) => value.includes(secret))) throw new GatewayError('invalid_output');
+}
+
+export function sdkStreamProgress(
+  request: ModelRequest,
+  secrets: readonly string[],
+  publish: (event: ModelStreamEvent) => void,
+) {
+  let textIndex = 0;
+  const indices = new Map<string, number>();
+  const recent = new Map<string, string>();
+  const retain = Math.max(0, ...secrets.map((secret) => secret.length - 1));
+  return (part: TextStreamPart<ToolSet>) => {
+    const requestId = request.id;
+    if (part.type === 'text-start') indices.set(part.id, textIndex++);
+    if (part.type === 'text-delta' || part.type === 'reasoning-delta') {
+      const deltaKey = part.type + ':' + part.id;
+      const window = (recent.get(deltaKey) ?? '') + part.text;
+      checkSecrets(window, secrets);
+      if (retain > 0) recent.set(deltaKey, window.slice(-retain));
+      publish(
+        part.type === 'text-delta'
+          ? { type: 'text_delta', requestId, index: indices.get(part.id) ?? 0, text: part.text }
+          : { type: 'reasoning_summary_delta', requestId, text: part.text },
+      );
+    }
+    if (part.type === 'tool-input-delta' || part.type === 'tool-call' || part.type === 'start-step')
+      publish({
+        type: 'activity',
+        requestId,
+        stage: part.type,
+        bytes: part.type === 'tool-input-delta' ? part.delta.length : 0,
+      });
+  };
+}
+
+export function acceptSdkResponse(
+  request: ModelRequest,
+  protocol: SdkProtocol,
+  sdk: SdkResponse,
+  secrets: readonly string[],
+): ModelResponse {
+  const id = sdk.response.id;
+  checkSecrets(id, secrets);
+  checkSecrets(sdk.text, secrets);
+  const outputItems: ResponsesOutputItem[] = [];
+  for (const part of sdk.content) {
+    const itemId = id + ':' + outputItems.length;
+    const replay = replayOptions(protocol, 'providerMetadata' in part ? part.providerMetadata : undefined);
+    const metadata = replay ? { provider_options: replay } : {};
+    switch (part.type) {
+      case 'text':
+        outputItems.push({
+          kind: 'message',
+          value: {
+            type: 'message',
+            role: 'assistant',
+            id: itemId,
+            content: [{ type: 'output_text', text: part.text, ...metadata }],
+          },
+        });
+        break;
+      case 'reasoning':
+        outputItems.push({
+          kind: 'reasoning',
+          value: {
+            type: 'reasoning',
+            id: itemId,
+            summary: [{ type: 'summary_text', text: part.text }],
+            ...metadata,
+          },
+        });
+        break;
+      case 'tool-call':
+        outputItems.push({
+          kind: 'function_call',
+          value: {
+            type: 'function_call',
+            id: itemId,
+            call_id: part.toolCallId,
+            name: part.toolName,
+            arguments:
+              part.invalid && typeof part.input === 'string' ? part.input : JSON.stringify(part.input ?? {}),
+            ...metadata,
+          },
+        });
+        break;
+      case 'source':
+      case 'custom':
+        break;
+      default:
+        throw new GatewayError('unsupported_item');
+    }
+  }
+  JSON.stringify(outputItems, (key, value: unknown) => {
+    checkSecrets(key, secrets);
+    if (typeof value === 'string') checkSecrets(value, secrets);
+    return value;
+  });
+  if (sdk.finishReason === 'error' || sdk.finishReason === 'interrupted') throw new GatewayError('protocol');
+  const toolCalls = decodeToolCalls(request, outputItems);
+  if (sdk.finishReason === 'tool-calls' && !toolCalls.length) throw new GatewayError('invalid_output');
+  const finishReason =
+    sdk.finishReason === 'length'
+      ? 'length'
+      : sdk.finishReason === 'content-filter'
+        ? 'content_filter'
+        : toolCalls.length
+          ? 'tool_calls'
+          : 'stop';
+  const turnDisposition = toolCalls.length
+    ? 'tool_calls'
+    : sdk.finishReason === 'stop' && sdk.text.trim()
+      ? 'final'
+      : 'continue';
+  let structuredOutput: JsonValue | undefined;
+  if (request.output.kind === 'json' && turnDisposition === 'final') {
+    const parsed = z.json().safeParse(parseJson(sdk.text));
+    if (!parsed.success || !z.fromJSONSchema(request.output.schema).safeParse(parsed.data).success)
+      throw new GatewayError('invalid_output');
+    structuredOutput = parsed.data;
+  }
+  const usage = sdk.usage;
+  const tokenCount = z.number().int().nonnegative().safe();
+  const input = tokenCount.safeParse(usage.inputTokens).data;
+  const output = tokenCount.safeParse(usage.outputTokens).data;
+  const cached = tokenCount.safeParse(usage.inputTokenDetails.cacheReadTokens).data;
+  const reasoning = tokenCount.safeParse(usage.outputTokenDetails.reasoningTokens).data;
+  return {
+    requestId: request.id,
+    providerResponseId: id,
+    content: sdk.content.flatMap((part) =>
+      part.type === 'text' ? [{ type: 'text' as const, text: part.text }] : [],
+    ),
+    toolCalls,
+    ...(structuredOutput === undefined ? {} : { structuredOutput }),
+    turnDisposition,
+    finishReason,
+    usage: {
+      inputTokens: input ?? request.budget.estimatedInputTokens,
+      outputTokens: output ?? request.maxOutputTokens,
+      accuracy: input === undefined || output === undefined ? 'estimated' : 'reported',
+      ...(cached !== undefined && input !== undefined && cached <= input
+        ? { cachedInputTokens: cached }
+        : {}),
+      ...(reasoning !== undefined && output !== undefined && reasoning <= output
+        ? { reasoningTokens: reasoning }
+        : {}),
+    },
+    continuation: {
+      version: 1,
+      protocol,
+      binding: request.binding,
+      epochId: request.responses.epochId,
+      responseId: id,
+      sourceRequestId: request.id,
+      requestInputDigest: request.responses.fullInputDigest,
+      configurationDigest: request.responses.configurationDigest,
+      outputItems,
+      outputDigest: digest(outputItems.map((item) => item.value)),
+      providerMetadata: { responseId: id },
+      capture: { source: 'sdk', complete: true },
+    },
+  };
+}

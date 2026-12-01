@@ -1,0 +1,672 @@
+import { describe, expect, it } from 'vitest';
+import type { ModelCapabilities } from '@saturn-universe/core';
+import {
+  catalogRegistrations,
+  formatProviderCatalog,
+  hardLimits,
+  parseProviderCatalog,
+  parseProviderToml,
+  profileModel,
+  resolveRunDefaults,
+  selectProfile,
+} from './provider-catalog.js';
+import { defaultCapabilities } from './configuration.js';
+
+it.each([true, false])('rejects retired previousResponseId capability set to %s', (previousResponseId) => {
+  const current = formatProviderCatalog({
+    defaultProfile: 'fixture',
+    taskProfiles: {},
+    profiles: [
+      {
+        name: 'fixture',
+        providerId: 'fixture',
+        revision: '1',
+        codecVersion: 1,
+        baseURL: 'https://example.test/v1',
+        modelId: 'fixed',
+        credentialRef: 'env:FIXTURE_KEY',
+        capabilities: defaultCapabilities,
+      },
+    ],
+  });
+  expect(parseProviderToml(current).profiles[0]?.capabilities).toEqual(defaultCapabilities);
+  const retired = current.replace(/^(store = .+)$/m, `$1\npreviousResponseId = ${previousResponseId}`);
+  expect(retired).not.toBe(current);
+  expect(() => parseProviderToml(retired)).toThrow(expect.objectContaining({ code: 'INVALID_CONFIG' }));
+});
+
+describe('configured run budgets', () => {
+  const catalog = {
+    version: 1,
+    default_profile: 'fixture',
+    profiles: {
+      fixture: {
+        provider_id: 'fixture',
+        revision: '1',
+        codec_version: 1,
+        base_url: 'http://127.0.0.1:1',
+        model_id: 'fixed',
+        credential_ref: 'env:SATURN_BUDGET_TEST_KEY',
+      },
+    },
+  };
+  const modeRef = 'review@1';
+
+  it.each([
+    ['max_model_attempts', 'maxModelAttempts'],
+    ['max_tool_calls', 'maxToolCalls'],
+    ['max_steps', 'maxSteps'],
+    ['max_total_tokens', 'maxTotalTokens'],
+    ['subagent_max_model_attempts', 'subagentMaxModelAttempts'],
+    ['wall_time_ms', 'wallTimeMs'],
+    ['subagent_wall_time_ms', 'subagentWallTimeMs'],
+  ] as const)('preserves normalization and validation timing for %s', (rawField, field) => {
+    for (const input of [0, 'unlimited', null, hardLimits[field]]) {
+      const values = { [rawField]: input };
+      const expected = { [rawField]: typeof input === 'number' ? input : 0 };
+      const parsed = parseProviderCatalog({
+        ...catalog,
+        run_defaults: values,
+        modes: { [modeRef]: { limits: values } },
+      });
+      expect(parsed.runDefaults).toEqual(expected);
+      expect(parsed.modes?.[modeRef]?.limits).toEqual(expected);
+    }
+
+    const overLimit = { [rawField]: hardLimits[field] + 1 };
+    expect(() => parseProviderCatalog({ ...catalog, run_defaults: overLimit })).toThrow(
+      expect.objectContaining({ code: 'INVALID_CONFIG' }),
+    );
+    expect(
+      parseProviderCatalog({ ...catalog, modes: { [modeRef]: { limits: overLimit } } }).modes?.[modeRef]
+        ?.limits,
+    ).toEqual(overLimit);
+
+    for (const input of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, 'infinite']) {
+      const values = { [rawField]: input };
+      expect(() => parseProviderCatalog({ ...catalog, run_defaults: values })).toThrow(
+        expect.objectContaining({ code: 'INVALID_CONFIG' }),
+      );
+      expect(() => parseProviderCatalog({ ...catalog, modes: { [modeRef]: { limits: values } } })).toThrow(
+        expect.objectContaining({ code: 'INVALID_CONFIG' }),
+      );
+    }
+  });
+});
+
+describe('layered provider configuration', () => {
+  const base = `
+version = 1
+default_profile = "openai/gpt-5.4"
+[providers.openai]
+base_url = "https://api.openai.com/v1/"
+credential_ref = "env:SATURN_PROVIDER_OPENAI_API_KEY"
+models = ["gpt-5.4", "gpt-5-mini", "custom/model"]
+default_reasoning_effort = "high"
+[task_profiles]
+review = "openai/gpt-5-mini"
+`;
+
+  it.each([
+    { fields: 'allowed_tools = []', valid: true },
+    { fields: 'read_only_tools = []', valid: false },
+    { fields: 'allowed_tools = ["read"]\nread_only_tools = ["write"]', valid: false },
+    { fields: 'allowed_tools = ["read"]\nauto_approve_tools = ["write"]', valid: false },
+    { fields: 'allowed_tools = [" read ", "read"]', valid: true },
+    { fields: 'allowed_tools = [" "]', valid: true },
+    { fields: `allowed_tools = ["${'r'.repeat(129)}"]`, valid: false },
+    {
+      fields: `allowed_tools = ${JSON.stringify(Array.from({ length: 129 }, (_, i) => `tool_${i}`))}`,
+      valid: true,
+    },
+    {
+      fields:
+        'allowed_tools = [" read ", "write"]\nread_only_tools = [" read "]\nauto_approve_tools = ["write"]',
+      valid: true,
+    },
+  ])(
+    'validates mode-owned plugin grant $fields and rejects top-level [plugin_tools.*]',
+    ({ fields, valid }) => {
+      expect(() => parseProviderToml(`${base}\n[plugin_tools.fixture]\n${fields}`)).toThrow(
+        expect.objectContaining({ code: 'INVALID_CONFIG' }),
+      );
+      const config = `${base}\n[modes."review@1".plugins.fixture]\n${fields}`;
+      if (!valid) {
+        expect(() => parseProviderToml(config)).toThrow(expect.objectContaining({ code: 'INVALID_CONFIG' }));
+        return;
+      }
+      const catalog = parseProviderToml(config);
+      expect(parseProviderToml(formatProviderCatalog(catalog))).toEqual(catalog);
+    },
+  );
+
+  it('hydrates named models, keeps the custom fallback, and round-trips the layered format', () => {
+    const catalog = parseProviderToml(base);
+    const profile = selectProfile(catalog, {});
+    expect(profile).toMatchObject({
+      name: 'openai/gpt-5.4',
+      providerId: 'openai',
+      modelId: 'gpt-5.4',
+      revision: '1',
+      codecVersion: 1,
+      protocol: 'openai-responses',
+      baseURL: 'https://api.openai.com/v1',
+      pricing: { inputPerMillion: 2.5, cachedInputPerMillion: 0.25, outputPerMillion: 15 },
+      capabilities: {
+        contextWindow: 1050000,
+        maxOutputTokens: 128000,
+        tools: true,
+        parallelToolCalls: true,
+        streaming: true,
+        images: true,
+        responses: { reasoningModel: true, reasoningEfforts: expect.arrayContaining(['high']) },
+      },
+    });
+    expect(selectProfile(catalog, { taskProfile: 'review' }).modelId).toBe('gpt-5-mini');
+    expect(catalog.profiles[2]?.capabilities).toEqual(defaultCapabilities);
+    expect(catalog.profiles[2]?.pricing).toBeUndefined();
+    expect(catalogRegistrations(catalog)).toMatchObject([
+      {
+        models: {
+          'gpt-5.4': { tools: true },
+          'gpt-5-mini': { tools: true },
+          'custom/model': { tools: true },
+        },
+      },
+    ]);
+    expect(formatProviderCatalog(catalog)).toContain('[providers.openai]');
+    expect(parseProviderToml(formatProviderCatalog(catalog))).toEqual(catalog);
+  });
+
+  it('applies per-model fields and partial pricing on top of catalog defaults', () => {
+    const catalog = parseProviderToml(`${base}
+[providers.openai.model_overrides."gpt-5.4"]
+context_window = 272000
+max_output_tokens = 32768
+default_reasoning_effort = "medium"
+reasoning_efforts = ["medium", "high"]
+tools = false
+[providers.openai.model_overrides."gpt-5.4".pricing]
+cached_input_per_million = 0
+output_per_million = 17
+[providers.openai.model_overrides."custom/model".pricing]
+input_per_million = 1
+output_per_million = 2
+`);
+    expect(catalog.profiles[0]).toMatchObject({
+      defaultReasoningEffort: 'medium',
+      capabilities: {
+        contextWindow: 272000,
+        maxOutputTokens: 32768,
+        tools: false,
+        parallelToolCalls: false,
+        images: true,
+        responses: { reasoningEfforts: ['medium', 'high'] },
+      },
+      pricing: { inputPerMillion: 2.5, cachedInputPerMillion: 0, outputPerMillion: 17 },
+    });
+    expect(catalog.profiles[1]?.defaultReasoningEffort).toBe('high');
+    expect(catalog.profiles[2]?.pricing).toEqual({ inputPerMillion: 1, outputPerMillion: 2 });
+    expect(parseProviderToml(formatProviderCatalog(catalog))).toEqual(catalog);
+  });
+
+  it.each([
+    ['openai-chat', 'openai-chat'],
+    ['anthropic', 'anthropic'],
+    ['gemini', 'gemini'],
+    ['anthropic-messages', 'anthropic'],
+    ['google-gemini', 'gemini'],
+  ])('registers %s as %s alongside legacy Responses profiles', (configured, protocol) => {
+    const legacy = `
+[profiles.legacy]
+provider_id = "legacy"
+revision = "1"
+codec_version = 1
+base_url = "http://localhost/v1"
+credential_ref = "env:LEGACY_KEY"
+model_id = "gpt-5.4"
+`;
+    const catalog = parseProviderToml(
+      base.replace('[providers.openai]', `[providers.openai]\nprotocol = "${configured}"`) + legacy,
+    );
+    expect(catalog.profiles[0]).toEqual({
+      name: 'legacy',
+      providerId: 'legacy',
+      revision: '1',
+      codecVersion: 1,
+      baseURL: 'http://localhost/v1',
+      credentialRef: 'env:LEGACY_KEY',
+      modelId: 'gpt-5.4',
+    });
+    expect(catalog.profiles[1]?.protocol).toBe(protocol);
+    expect(catalogRegistrations(catalog)).toMatchObject([
+      { id: 'legacy', protocol: 'openai-responses' },
+      { id: 'openai', protocol, models: { 'gpt-5.4': { streaming: true } } },
+    ]);
+    expect(parseProviderToml(formatProviderCatalog(catalog))).toEqual(catalog);
+  });
+
+  it('rejects collisions with explicit profiles', () => {
+    expect(() =>
+      parseProviderToml(`${base}
+[profiles."openai/gpt-5.4"]
+provider_id = "legacy"
+revision = "1"
+codec_version = 1
+base_url = "https://legacy.example"
+credential_ref = "env:LEGACY_KEY"
+model_id = "legacy-model"
+`),
+    ).toThrow('Duplicate Provider profile name');
+  });
+
+  it.each([
+    base.replace('"gpt-5-mini", "custom/model"', '"gpt-5-mini", "gpt-5.4"'),
+    base.replace('[providers.openai]', '[providers.openai]\nprotocol = "invalid"'),
+    base.replace('[providers.openai]', '[providers.openai]\ncodec_version = 2'),
+    base.replace('review = "openai/gpt-5-mini"', 'review = "unconfigured"'),
+  ])('rejects invalid provider configurations', (value) => {
+    expect(() => parseProviderToml(value)).toThrow(expect.objectContaining({ code: 'INVALID_CONFIG' }));
+  });
+
+  it('accepts an empty configuration after logout', () => {
+    const catalog = parseProviderToml('version = 1\n[providers]\n[run_defaults]\nmax_total_tokens = 123');
+    expect(catalog).toMatchObject({ profiles: [], runDefaults: { max_total_tokens: 123 } });
+    expect(catalog.defaultProfile).toBeUndefined();
+    expect(parseProviderToml(formatProviderCatalog(catalog))).toEqual(catalog);
+  });
+});
+
+const reasoningCapabilities: ModelCapabilities = {
+  contextWindow: 1050000,
+  maxOutputTokens: 128000,
+  tools: true,
+  parallelToolCalls: true,
+  structuredOutput: false,
+  streaming: true,
+  images: true,
+  files: false,
+  responses: {
+    store: 'supported',
+    encryptedReasoning: 'required',
+    encryptedContentInclude: 'supported',
+    assistantPhase: 'supported',
+    reasoningModel: true,
+    reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+    reasoningSummary: true,
+    reasoningContexts: [],
+    instructionPlacement: 'instructions',
+    parallelToolCallsParameter: false,
+    truncation: 'explicit_disabled',
+    metadataParameter: false,
+  },
+};
+
+const nonReasoningCapabilities: ModelCapabilities = {
+  ...reasoningCapabilities,
+  responses: {
+    ...reasoningCapabilities.responses,
+    encryptedReasoning: 'not_emitted',
+    encryptedContentInclude: 'not_needed',
+    reasoningModel: false,
+    reasoningEfforts: [],
+    reasoningSummary: false,
+  },
+};
+
+describe('mode-owned external plugin configuration', () => {
+  const base = `
+version = 1
+default_profile = "fixture"
+[profiles.fixture]
+provider_id = "fixture"
+revision = "1"
+codec_version = 1
+base_url = "http://localhost/v1"
+model_id = "fixed"
+credential_ref = "env:FIXTURE_KEY"
+`;
+
+  it('round-trips a nested mode plugin config and preserves enabled omission', () => {
+    const catalog = parseProviderToml(`${base}
+[modes."review@1".plugins."fixture.read"]
+enabled = true
+entry = "./plugins/read.mjs"
+[modes."review@1".plugins."fixture.read".config]
+options = { levels = [1, 2], verbose = true }
+[modes."review@1".plugins.disabled]
+enabled = false
+entry = "./absent.mjs"
+`);
+    const plugins = catalog.modes?.['review@1']?.plugins;
+    expect(Array.isArray(plugins)).toBe(false);
+    expect(plugins).toEqual({
+      'fixture.read': {
+        enabled: true,
+        entry: './plugins/read.mjs',
+        config: { options: { levels: [1, 2], verbose: true } },
+      },
+      disabled: { enabled: false, entry: './absent.mjs' },
+    });
+    expect(parseProviderToml(formatProviderCatalog(catalog))).toEqual(catalog);
+  });
+
+  it('preserves nested tables and __proto__ plugin keys as data under modes', () => {
+    const catalog = parseProviderToml(`${base}
+[modes."review@1".plugins."fixture.read"]
+entry = "./plugins/read.mjs"
+[modes."review@1".plugins."fixture.read".config]
+options = [{ "__proto__" = "fixture", constructor = { enabled = true } }]
+`);
+    const modePlugins = catalog.modes?.['review@1']?.plugins;
+    expect(Array.isArray(modePlugins)).toBe(false);
+    const modePlugin = Array.isArray(modePlugins) ? undefined : modePlugins?.['fixture.read'];
+    expect(modePlugin?.enabled).toBeUndefined();
+    expect(modePlugin?.entry).toBe('./plugins/read.mjs');
+    const options = modePlugin?.config?.options;
+    expect(options).toEqual([{ ['__proto__']: 'fixture', constructor: { enabled: true } }]);
+    expect(parseProviderToml(formatProviderCatalog(catalog))).toEqual(catalog);
+  });
+
+  it('rejects retired top-level [plugins.*] and [plugin_tools.*] tables', () => {
+    expect(() =>
+      parseProviderToml(`${base}\n[plugins."fixture.read"]\nenabled = true\nentry = "./plugins/read.mjs"\n`),
+    ).toThrow(expect.objectContaining({ code: 'INVALID_CONFIG' }));
+    expect(() =>
+      parseProviderToml(`${base}\n[plugin_tools."fixture.read"]\nallowed_tools = ["read"]\n`),
+    ).toThrow(expect.objectContaining({ code: 'INVALID_CONFIG' }));
+  });
+
+  it.each(['entry = "  "', 'entry = "plugin.mjs"\nconfig = []', 'entry = "plugin.mjs"\nenabled = "true"'])(
+    'rejects malformed mode plugin declarations (%s)',
+    (declaration) => {
+      expect(() => parseProviderToml(`${base}\n[modes."review@1".plugins.fixture]\n${declaration}`)).toThrow(
+        expect.objectContaining({ code: 'INVALID_CONFIG' }),
+      );
+    },
+  );
+});
+
+describe('provider-catalog reasoning defaults', () => {
+  it('parses and round-trips reasoning_effort, reasoning_summary, and default_reasoning_effort', () => {
+    const toml = `
+version = 1
+default_profile = "reasoning"
+workspace_tools = true
+
+[run_defaults]
+reasoning_effort = "high"
+reasoning_summary = "concise"
+
+[profiles.reasoning]
+provider_id = "example-provider"
+revision = "v1"
+codec_version = 2
+base_url = "https://api.example.com/v1"
+model_id = "example-reasoning"
+credential_ref = "env:SATURN_PROVIDER_API_KEY"
+default_reasoning_effort = "medium"
+`;
+    const parsed = parseProviderToml(toml);
+    expect(parsed.runDefaults?.reasoning_effort).toBe('high');
+    expect(parsed.runDefaults?.reasoning_summary).toBe('concise');
+    expect(parsed.profiles[0]?.defaultReasoningEffort).toBe('medium');
+    expect(parseProviderToml(formatProviderCatalog(parsed))).toEqual(parsed);
+  });
+
+  it('applies explicit or automatic reasoning defaults only when the profile supports them', () => {
+    const model = profileModel({
+      name: 'reasoning',
+      providerId: 'example-provider',
+      revision: 'v1',
+      codecVersion: 2,
+      baseURL: 'https://api.example.com/v1',
+      modelId: 'example-reasoning',
+      credentialRef: 'env:SATURN_PROVIDER_API_KEY',
+    });
+
+    // Explicit run_defaults wins over profile default
+    expect(
+      resolveRunDefaults(
+        model,
+        { reasoning_effort: 'xhigh', reasoning_summary: 'concise' },
+        { capabilities: reasoningCapabilities, profileReasoningEffort: 'medium' },
+      ).responses,
+    ).toEqual({
+      storage: 'local_stateless',
+      reasoning: { effort: 'xhigh', summary: 'concise' },
+    });
+
+    // Profile default used when run_defaults omits reasoning_effort
+    expect(
+      resolveRunDefaults(model, undefined, {
+        capabilities: reasoningCapabilities,
+        profileReasoningEffort: 'medium',
+      }).responses,
+    ).toEqual({
+      storage: 'local_stateless',
+      reasoning: { effort: 'medium' },
+    });
+
+    // Automatic 'high' selected when reasoningModel=true and no explicit effort is given
+    expect(resolveRunDefaults(model, undefined, { capabilities: reasoningCapabilities }).responses).toEqual({
+      storage: 'local_stateless',
+      reasoning: { effort: 'high' },
+    });
+
+    // Safely omits reasoning on non-reasoning models even if run_defaults specifies reasoning_effort
+    expect(
+      resolveRunDefaults(
+        model,
+        { reasoning_effort: 'high', reasoning_summary: 'concise' },
+        { capabilities: nonReasoningCapabilities },
+      ).responses,
+    ).toEqual({
+      storage: 'local_stateless',
+    });
+  });
+
+  it('defaults main agent to unlimited wall time while keeping subagents time-limited', () => {
+    const model = profileModel({
+      name: 'reasoning',
+      providerId: 'example-provider',
+      revision: 'v1',
+      codecVersion: 2,
+      baseURL: 'https://api.example.com/v1',
+      modelId: 'example-reasoning',
+      credentialRef: 'env:SATURN_PROVIDER_API_KEY',
+    });
+
+    const defaults = resolveRunDefaults(model);
+    expect(defaults.limits.maxModelAttempts).toBe(0);
+    expect(defaults.limits.maxToolCalls).toBe(0);
+    expect(defaults.limits.maxSteps).toBe(0);
+    expect(defaults.limits.maxTotalTokens).toBe(0);
+    expect(defaults.limits.subagentMaxModelAttempts).toBe(25);
+    expect(defaults.limits.wallTimeMs).toBeUndefined();
+    expect(defaults.limits.subagentWallTimeMs).toBe(900000);
+    expect(defaults.limits).toMatchObject({ toolTimeoutMs: 30_000, shellTimeoutMs: 300_000 });
+    const toolLimits = resolveRunDefaults(model, { tool_timeout_ms: 15_000 }).limits;
+    expect(toolLimits.toolTimeoutMs).toBe(15_000);
+    expect(toolLimits.shellTimeoutMs).toBeUndefined();
+
+    const toml = `
+version = 1
+default_profile = "reasoning"
+
+[run_defaults]
+max_model_attempts = 0
+max_tool_calls = 0
+max_steps = 0
+max_total_tokens = 0
+subagent_max_model_attempts = 12
+subagent_wall_time_ms = 120000
+
+[modes."custom@1".plugins.custom]
+allowed_tools = ["read_info", "write_cache"]
+read_only_tools = ["read_info"]
+auto_approve_tools = ["write_cache"]
+
+[profiles.reasoning]
+provider_id = "example-provider"
+revision = "v1"
+codec_version = 2
+base_url = "https://api.example.com/v1"
+model_id = "example-reasoning"
+credential_ref = "env:SATURN_PROVIDER_API_KEY"
+`;
+    const parsed = parseProviderToml(toml);
+    expect(parsed.runDefaults?.wall_time_ms).toBeUndefined();
+    expect(parsed.runDefaults?.subagent_wall_time_ms).toBe(120000);
+    expect(parsed.runDefaults?.max_model_attempts).toBe(0);
+    expect(parsed.runDefaults?.subagent_max_model_attempts).toBe(12);
+    expect(parsed.modes?.['custom@1']?.plugins).toEqual({
+      custom: {
+        allowed_tools: ['read_info', 'write_cache'],
+        read_only_tools: ['read_info'],
+        auto_approve_tools: ['write_cache'],
+      },
+    });
+    expect(parseProviderToml(formatProviderCatalog(parsed))).toEqual(parsed);
+
+    const configured = resolveRunDefaults(model, parsed.runDefaults);
+    expect(configured.limits.modelTimeoutMs).toBe(300000);
+    expect(configured.limits.streamIdleTimeoutMs).toBeUndefined();
+    expect(configured.retry).toMatchObject({ modelMaxAttemptsPerCall: 3, baseDelayMs: 2000 });
+    expect(configured.limits.wallTimeMs).toBeUndefined();
+    expect(configured.limits.subagentWallTimeMs).toBe(120000);
+    expect(configured.limits.subagentMaxModelAttempts).toBe(12);
+
+    const explicit = resolveRunDefaults(model, {
+      max_model_attempts: 40,
+      max_tool_calls: 50,
+      max_steps: 100,
+      max_total_tokens: 500000,
+      subagent_max_model_attempts: 0,
+      wall_time_ms: 60000,
+      subagent_wall_time_ms: 30000,
+    });
+    expect(explicit.limits.maxModelAttempts).toBe(40);
+    expect(explicit.limits.maxToolCalls).toBe(50);
+    expect(explicit.limits.maxSteps).toBe(100);
+    expect(explicit.limits.maxTotalTokens).toBe(500000);
+    expect(explicit.limits.subagentMaxModelAttempts).toBe(0);
+    expect(explicit.limits.wallTimeMs).toBe(60000);
+    expect(explicit.limits.subagentWallTimeMs).toBe(30000);
+
+    // Rejects auto_approve_tools not listed in allowed_tools and top-level [plugin_tools.*]
+    expect(() =>
+      parseProviderToml(
+        `${toml}\n[modes."custom@1".plugins.bad]\nallowed_tools = ["a"]\nauto_approve_tools = ["b"]\n`,
+      ),
+    ).toThrow(expect.objectContaining({ code: 'INVALID_CONFIG' }));
+    expect(() => parseProviderToml(`${toml}\n[plugin_tools.bad]\nallowed_tools = ["a"]\n`)).toThrow(
+      expect.objectContaining({ code: 'INVALID_CONFIG' }),
+    );
+    // Rejects negative run_defaults limits
+    expect(() =>
+      parseProviderToml(toml.replace('max_model_attempts = 0', 'max_model_attempts = -1')),
+    ).toThrow(expect.objectContaining({ code: 'INVALID_CONFIG' }));
+
+    // Supports explicit 0 and 'unlimited' / null in run_defaults, while mode limits override defaults cleanly
+    const unlimitedToml = parseProviderToml(`
+version = 1
+default_profile = "reasoning"
+
+[run_defaults]
+max_model_attempts = "unlimited"
+max_steps = "unlimited"
+max_total_tokens = "unlimited"
+subagent_max_model_attempts = "unlimited"
+wall_time_ms = "unlimited"
+subagent_wall_time_ms = 0
+
+[profiles.reasoning]
+provider_id = "example-provider"
+revision = "v1"
+codec_version = 2
+base_url = "https://api.example.com/v1"
+model_id = "example-reasoning"
+credential_ref = "env:SATURN_PROVIDER_API_KEY"
+`);
+    expect(unlimitedToml.runDefaults).toMatchObject({
+      max_model_attempts: 0,
+      max_steps: 0,
+      max_total_tokens: 0,
+      subagent_max_model_attempts: 0,
+      wall_time_ms: 0,
+      subagent_wall_time_ms: 0,
+    });
+    const resolvedUnlimited = resolveRunDefaults(model, unlimitedToml.runDefaults);
+    expect(resolvedUnlimited.limits.maxModelAttempts).toBe(0);
+    expect(resolvedUnlimited.limits.subagentMaxModelAttempts).toBe(0);
+    expect(resolvedUnlimited.limits.wallTimeMs).toBeUndefined();
+    expect(resolvedUnlimited.limits.subagentWallTimeMs).toBe(0);
+  });
+
+  it('parses, round-trips, and validates optional profile [pricing] configuration', () => {
+    const toml = `
+version = 1
+default_profile = "priced"
+
+[profiles.priced]
+provider_id = "openai"
+revision = "2"
+codec_version = 2
+base_url = "https://api.openai.com/v1"
+model_id = "gpt-5"
+credential_ref = "env:OPENAI_API_KEY"
+
+[profiles.priced.pricing]
+input_per_million = 1.25
+cached_input_per_million = 0.125
+output_per_million = 10
+`;
+    const parsed = parseProviderToml(toml);
+    expect(parsed.profiles[0]?.pricing).toEqual({
+      inputPerMillion: 1.25,
+      cachedInputPerMillion: 0.125,
+      outputPerMillion: 10,
+    });
+    expect(parseProviderToml(formatProviderCatalog(parsed))).toEqual(parsed);
+
+    expect(() =>
+      parseProviderToml(toml.replace('output_per_million = 10', 'output_per_million = -2')),
+    ).toThrow(expect.objectContaining({ code: 'INVALID_CONFIG' }));
+  });
+
+  it('supports permission_mode, worker_reasoning_effort, reasoning_effort=off, and trusted_mcp_workspaces', () => {
+    const toml = `
+version = 1
+default_profile = "openai/gpt-5"
+trusted_mcp_workspaces = ["/tmp/trusted-repo"]
+
+[run_defaults]
+permission_mode = "strict"
+reasoning_effort = "off"
+worker_reasoning_effort = "low"
+mode_ref = "security@1"
+
+[providers.openai]
+base_url = "https://api.openai.com/v1"
+credential_ref = "env:OPENAI_API_KEY"
+models = ["gpt-5"]
+`;
+    const parsed = parseProviderToml(toml);
+    expect(parsed.runDefaults).toEqual({
+      permission_mode: 'strict',
+      reasoning_effort: 'off',
+      worker_reasoning_effort: 'low',
+      mode_ref: 'security@1',
+    });
+    expect(parsed.trustedMcpWorkspaces).toEqual(['/tmp/trusted-repo']);
+    expect(parseProviderToml(formatProviderCatalog(parsed))).toEqual(parsed);
+
+    const runCfg = resolveRunDefaults(profileModel(parsed.profiles[0]!), parsed.runDefaults, {
+      ...(parsed.profiles[0]!.capabilities ? { capabilities: parsed.profiles[0]!.capabilities } : {}),
+    });
+    expect(runCfg.modeRef).toBe('security@1');
+    expect(runCfg.workerReasoningEffort).toBe('low');
+    expect(runCfg.responses.reasoning).toBeUndefined();
+  });
+});

@@ -1,0 +1,425 @@
+import {
+  canonicalJson,
+  isAsyncCoordinatorConfig,
+  isTeamNotifyMessageId,
+  maxRunTeamWorkers,
+  resolveEffectiveTeamConcurrency,
+  RuntimeError,
+  teamConcurrency,
+  teamRootId,
+  validateTeamConfig,
+} from '@saturn-universe/core';
+import type {
+  RunAgent,
+  RunState,
+  RuntimeEvent,
+  TeamMemberState,
+  TeamPlanState,
+  TeamState,
+  Turn,
+} from '@saturn-universe/core';
+import type { ProjectionState } from './state.js';
+
+type MessageEvent = RuntimeEvent<'run.team.message.sent' | 'run.team.message.read'>;
+type TurnEvent = RuntimeEvent<
+  | 'turn.queued'
+  | 'turn.started'
+  | 'turn.paused'
+  | 'turn.resumed'
+  | 'turn.completed'
+  | 'turn.failed'
+  | 'turn.interrupted'
+>;
+
+export function planTeam(
+  s: ProjectionState,
+  e: RuntimeEvent<'run.team.planned'>,
+  run: RunState | undefined,
+): void {
+  const runId = e.scope.runId;
+  const current = s.teams[runId];
+  if (run?.status !== 'running' || !e.payload.reason.trim()) invalid('invalid team plan');
+  const plannerMembership = s.memberships[`${runId}:${e.payload.plannerAgentSessionId}`];
+  const mainAgentSessionId = s.indexes.mainMembershipByRun[runId];
+  const mainMembership = mainAgentSessionId ? s.memberships[`${runId}:${mainAgentSessionId}`] : undefined;
+  if (!mainMembership) invalid('missing main membership');
+  const isLegacyPlanner =
+    plannerMembership?.role === 'worker' && plannerMembership.teamMemberId === undefined;
+  const isMainPlanner =
+    plannerMembership?.role === 'main' && e.payload.plannerAgentSessionId === mainMembership.agentSessionId;
+  const isWorkerSubSpawner =
+    Boolean(current) &&
+    plannerMembership?.role === 'worker' &&
+    plannerMembership.teamMemberId !== undefined &&
+    e.payload.decision === 'team' &&
+    (plannerMembership.config.agentDepth ?? 1) < (plannerMembership.config.teamMaxDepth ?? 1);
+  if (!plannerMembership || (!isLegacyPlanner && !isMainPlanner && !isWorkerSubSpawner))
+    invalid('invalid planner membership');
+  const spawnerMember = isWorkerSubSpawner
+    ? current!.members.find((m) => m.agentSessionId === e.payload.plannerAgentSessionId)
+    : undefined;
+  if (isWorkerSubSpawner && spawnerMember?.status !== 'completed') invalid('spawner worker is not completed');
+  const asyncCoordinator = isAsyncCoordinatorConfig(mainMembership.config);
+  if (
+    current &&
+    !isWorkerSubSpawner &&
+    (!isMainPlanner ||
+      e.payload.decision !== 'team' ||
+      current.members[0]?.status !== 'completed' ||
+      (!asyncCoordinator &&
+        current.members
+          .slice(1)
+          .some(({ agentSessionId }) => s.agentSessions[agentSessionId]?.status !== 'archived')))
+  )
+    invalid('previous team wave is still active');
+  const mainTurnId = isLegacyPlanner
+    ? (s.indexes.turnIdsByAgentSession[mainMembership.agentSessionId] ?? []).find(
+        (turnId) => s.turns[turnId]?.runId === runId,
+      )
+    : undefined;
+  const mainTurn = mainTurnId ? s.turns[mainTurnId] : undefined;
+  const summary = e.payload.summary?.trim();
+  const evidence = normalizePlanList(e.payload.evidence);
+  const executionSteps = normalizePlanList(e.payload.executionSteps);
+  const verificationCriteria = normalizePlanList(e.payload.verificationCriteria);
+  if (e.payload.fallback && e.payload.decision !== 'single') invalid('fallback plan must be single');
+  const plan: TeamPlanState = {
+    plannerAgentSessionId: e.payload.plannerAgentSessionId,
+    decision: e.payload.decision,
+    reason: e.payload.reason,
+    ...(summary ? { summary } : {}),
+    ...(e.payload.fallback !== undefined ? { fallback: e.payload.fallback } : {}),
+    ...(evidence.length ? { evidence } : {}),
+    ...(executionSteps.length ? { executionSteps } : {}),
+    ...(verificationCriteria.length ? { verificationCriteria } : {}),
+    plannedAt: e.occurredAt,
+  };
+  const mainMember: TeamMemberState = {
+    id: teamRootId,
+    parent: null,
+    agentSessionId: mainMembership.agentSessionId,
+    ...(mainTurn ? { turnId: mainTurn.id, status: mainTurn.status } : { status: 'waiting' }),
+  };
+  if (e.payload.decision === 'team') {
+    const team = e.payload.team;
+    if (!team || team.members.length < 1) invalid('team decision requires at least one worker');
+    if (isWorkerSubSpawner && spawnerMember) {
+      const depth = plannerMembership.config.agentDepth ?? 1;
+      const maxDepth = plannerMembership.config.teamMaxDepth ?? 1;
+      validateTeamConfig(team, {
+        rootId: spawnerMember.id,
+        maxDepth: Math.max(1, maxDepth - depth),
+      });
+    } else {
+      validateTeamConfig(team);
+    }
+    const historicalTasks = current?.tasks ?? [];
+    const maxWorkers = maxRunTeamWorkers(mainMembership.config);
+    if (
+      historicalTasks.length + team.members.length > maxWorkers ||
+      team.members.some(({ id }) => historicalTasks.some(({ memberId }) => memberId === id))
+    )
+      invalid('team wave exceeds the Run member limit or reuses a member ID');
+    if (isWorkerSubSpawner && spawnerMember) {
+      s.teams[runId] = {
+        runId,
+        concurrency: current!.concurrency,
+        members: current!.members.map((m) =>
+          m.id === spawnerMember.id
+            ? { id: m.id, parent: m.parent, agentSessionId: m.agentSessionId, status: 'waiting' as const }
+            : m,
+        ),
+        tasks: [
+          ...historicalTasks.map((t) =>
+            t.memberId === spawnerMember.id
+              ? { memberId: t.memberId, task: t.task, status: 'waiting' as const }
+              : t,
+          ),
+          ...team.members.map(({ id, task }) => ({ memberId: id, task, status: 'waiting' as const })),
+        ],
+        inbox: current!.inbox,
+        plan,
+      };
+      return;
+    }
+    const incomingConcurrency =
+      team.concurrency !== undefined
+        ? teamConcurrency(team)
+        : (current?.concurrency ?? teamConcurrency(team));
+    const mergedConcurrency =
+      asyncCoordinator && current ? Math.max(current.concurrency, incomingConcurrency) : incomingConcurrency;
+    const cappedConcurrency =
+      mainMembership.config.teamMaxConcurrency !== undefined
+        ? Math.min(mergedConcurrency, mainMembership.config.teamMaxConcurrency)
+        : mergedConcurrency;
+    s.teams[runId] = {
+      runId,
+      concurrency: Math.max(1, cappedConcurrency),
+      members: [mainMember, ...(current?.members.slice(1) ?? [])],
+      tasks: [
+        ...historicalTasks,
+        ...team.members.map(({ id, task }) => ({ memberId: id, task, status: 'waiting' as const })),
+      ],
+      inbox: current?.inbox ?? [],
+      plan,
+    };
+    return;
+  }
+  if (e.payload.team !== undefined) invalid('single decision must not include team');
+  s.teams[runId] = {
+    runId,
+    concurrency: 1,
+    members: [mainMember],
+    tasks: [],
+    inbox: [],
+    plan,
+  };
+}
+
+export function attachTeamMember(s: ProjectionState, m: RunAgent): void {
+  if (m.searchBranchId !== undefined) return;
+  const config = m.config.team;
+  const current = s.teams[m.runId];
+  if (m.role === 'main' && config) {
+    validateTeamConfig(config);
+    if (m.teamMemberId !== teamRootId || current) invalid('invalid team root');
+    s.teams[m.runId] = {
+      runId: m.runId,
+      concurrency: teamConcurrency(config),
+      members: [{ id: teamRootId, parent: null, agentSessionId: m.agentSessionId, status: 'waiting' }],
+      tasks: config.members.map(({ id, task }) => ({ memberId: id, task, status: 'waiting' })),
+      inbox: [],
+    };
+    return;
+  }
+  if (!current) {
+    if (config || m.teamMemberId !== undefined) invalid('team member requires a team root');
+    return;
+  }
+  if (
+    !['created', 'running'].includes(s.runStates[m.runId]?.status ?? '') ||
+    m.role !== 'worker' ||
+    m.teamMemberId === undefined
+  )
+    invalid('invalid team worker membership');
+  if (current.plan) {
+    if (current.plan.decision !== 'team' || !config) invalid('invalid team worker membership');
+    if (config.rootId) {
+      const rootMember = current.members.find(({ id }) => id === config.rootId);
+      if (!rootMember || rootMember.agentSessionId !== current.plan.plannerAgentSessionId) {
+        invalid('invalid team worker membership');
+      }
+      validateTeamConfig(config, {
+        rootId: config.rootId,
+        maxDepth: Math.max(1, (m.config.teamMaxDepth ?? 2) - (m.config.agentDepth ?? 2) + 1),
+      });
+      const worker = config.members.find(({ id }) => id === m.teamMemberId);
+      if (
+        !worker ||
+        worker.parent !== config.rootId ||
+        !current.tasks.some((t) => t.memberId === worker.id && t.status === 'waiting') ||
+        current.members.some(({ id }) => id === worker.id) ||
+        s.agentSessions[m.agentSessionId]!.owner.scope !== 'run'
+      ) {
+        invalid('invalid team worker membership');
+      }
+      s.teams[m.runId] = {
+        ...current,
+        members: [
+          ...current.members,
+          { id: worker.id, parent: worker.parent, agentSessionId: m.agentSessionId, status: 'waiting' },
+        ],
+      };
+      return;
+    }
+    validateTeamConfig(config);
+    const worker = config.members.find(({ id }) => id === m.teamMemberId);
+    const rootConfig = s.memberships[`${m.runId}:${current.members[0]!.agentSessionId}`]!.config;
+    const asyncCoordinator = isAsyncCoordinatorConfig(rootConfig);
+    const expectedTasks = config.members.map(({ id, task }) => ({ memberId: id, task }));
+    const currentTasks = current.tasks
+      .filter(({ status }) => status === 'waiting')
+      .map(({ memberId, task }) => ({ memberId, task }));
+    const tasksMatch = asyncCoordinator
+      ? expectedTasks.every((expected) =>
+          currentTasks.some((cur) => cur.memberId === expected.memberId && cur.task === expected.task),
+        )
+      : canonicalJson(expectedTasks) === canonicalJson(currentTasks);
+    const concurrencyValid = asyncCoordinator
+      ? teamConcurrency(config) <= current.concurrency
+      : teamConcurrency(config) === current.concurrency;
+    if (
+      !worker ||
+      !concurrencyValid ||
+      !tasksMatch ||
+      current.members.some(({ id }) => id === worker.id) ||
+      s.agentSessions[m.agentSessionId]!.owner.scope !== 'run'
+    )
+      invalid('invalid team worker membership');
+    s.teams[m.runId] = {
+      ...current,
+      members: [
+        ...current.members,
+        { id: worker.id, parent: worker.parent, agentSessionId: m.agentSessionId, status: 'waiting' },
+      ],
+    };
+    return;
+  }
+  const root = current.members[0]!;
+  const rootConfig = s.memberships[`${m.runId}:${root.agentSessionId}`]!.config;
+  const worker = rootConfig.team?.members.find(({ id }) => id === m.teamMemberId);
+  if (
+    !worker ||
+    s.runStates[m.runId]?.status !== 'created' ||
+    current.members.some(({ id }) => id === worker.id) ||
+    s.agentSessions[m.agentSessionId]!.owner.scope !== 'run' ||
+    (config && canonicalJson(rootConfig.team) !== canonicalJson(config))
+  )
+    invalid('invalid team worker membership');
+  s.teams[m.runId] = {
+    ...current,
+    members: [
+      ...current.members,
+      { id: worker.id, parent: worker.parent, agentSessionId: m.agentSessionId, status: 'waiting' },
+    ],
+  };
+}
+
+export function projectTeamTurn(s: ProjectionState, turn: Turn, e: TurnEvent): void {
+  const team = s.teams[turn.runId];
+  if (!team) return;
+  const membership = s.memberships[`${turn.runId}:${turn.agentSessionId}`];
+  if (
+    team.plan?.plannerAgentSessionId === turn.agentSessionId &&
+    membership?.role === 'worker' &&
+    membership.teamMemberId === undefined
+  )
+    return;
+  if (s.memberships[`${turn.runId}:${turn.agentSessionId}`]?.searchBranchId !== undefined) return;
+  const member = team.members.find(({ agentSessionId }) => agentSessionId === turn.agentSessionId);
+  if (!member) invalid('turn requires team membership');
+  if (
+    e.type === 'turn.queued'
+      ? member.turnId !== undefined && !(member.id === teamRootId && member.status === 'completed')
+      : member.turnId !== turn.id
+  )
+    invalid('team member already owns a different turn');
+
+  const mainAgentSessionId = s.indexes.mainMembershipByRun[turn.runId];
+  const mainConfig = mainAgentSessionId
+    ? s.memberships[`${turn.runId}:${mainAgentSessionId}`]?.config
+    : undefined;
+  const asyncCoordinator = mainConfig ? isAsyncCoordinatorConfig(mainConfig) : false;
+
+  const effectiveConcurrency = resolveEffectiveTeamConcurrency(
+    team.concurrency,
+    mainConfig,
+    asyncCoordinator,
+  );
+  if (e.type === 'turn.started' || e.type === 'turn.resumed') {
+    if (asyncCoordinator) {
+      if (
+        member.id !== teamRootId &&
+        team.members.filter(({ id, status }) => id !== teamRootId && status === 'running').length >=
+          effectiveConcurrency
+      )
+        invalid('team concurrency exceeded');
+    } else if (team.members.filter(({ status }) => status === 'running').length >= effectiveConcurrency) {
+      invalid('team concurrency exceeded');
+    }
+  }
+  if (e.type === 'turn.started' && !(member.id === teamRootId && asyncCoordinator)) {
+    for (const child of team.members.filter(({ parent }) => parent === member.id)) {
+      const childFinished = child.status === 'completed' || isDegradedWorkerTurn(s, child.turnId);
+      if (
+        !childFinished ||
+        !team.inbox.some(
+          ({ messageId, from, to, readAt }) =>
+            from === child.id &&
+            to === member.id &&
+            readAt !== undefined &&
+            !isTeamNotifyMessageId(messageId),
+        )
+      )
+        invalid('team member is waiting for child reports');
+    }
+  }
+  const progress = { turnId: turn.id, status: turn.status };
+  s.teams[turn.runId] = {
+    ...team,
+    members: team.members.map((item) => (item === member ? { ...item, ...progress } : item)),
+    tasks: team.tasks.map((task) =>
+      task.memberId === member.id
+        ? {
+            ...task,
+            ...progress,
+            ...(e.type === 'turn.completed' ? { resultMessageId: e.payload.finalMessageId } : {}),
+          }
+        : task,
+    ),
+  };
+}
+
+export function projectTeamMessage(s: ProjectionState, e: MessageEvent, run: RunState | undefined): void {
+  const team = s.teams[e.scope.runId];
+  if (!team || run?.status !== 'running') invalid('team messages require a running team');
+  const p = e.payload;
+  const existing = team.inbox.find(({ messageId }) => messageId === p.messageId);
+  if (e.type === 'run.team.message.sent') {
+    const { messageId, from, to, text } = e.payload;
+    if (
+      existing ||
+      !messageId.trim() ||
+      !text.trim() ||
+      from === to ||
+      !team.members.some(({ id }) => id === from) ||
+      !team.members.some(({ id }) => id === to)
+    )
+      invalid('invalid team message');
+    s.teams[team.runId] = { ...team, inbox: [...team.inbox, { ...e.payload, sentAt: e.occurredAt }] };
+    return;
+  }
+  if (!existing || existing.to !== e.payload.memberId || existing.readAt !== undefined)
+    invalid('team message requires an unread recipient');
+  s.teams[team.runId] = {
+    ...team,
+    inbox: team.inbox.map((item) => (item === existing ? { ...item, readAt: e.occurredAt } : item)),
+  };
+}
+
+export function finishTeam(team: TeamState): TeamState {
+  return {
+    ...team,
+    members: team.members.map((member) =>
+      member.status === 'waiting' ? { ...member, status: 'interrupted' } : member,
+    ),
+    tasks: team.tasks.map((task) => (task.status === 'waiting' ? { ...task, status: 'interrupted' } : task)),
+  };
+}
+
+export function isDegradedWorkerTurn(s: ProjectionState, turnId: string | undefined): boolean {
+  if (!turnId) return false;
+  if (s.turns[turnId]?.status === 'failed') {
+    const { error } = s.terminal[turnId] as RuntimeEvent<'turn.failed'>['payload'];
+    return (
+      !error.budget &&
+      !['LIMIT', 'RUN_BUDGET_EXCEEDED'].includes(error.code) &&
+      !(s.indexes.pendingCallIdsByTurn[turnId] ?? []).some((id) => s.calls[id]?.status === 'outcome_unknown')
+    );
+  }
+  const terminal = s.terminal[turnId] as
+    | { readonly reason?: string; readonly unresolvedCallIds?: readonly string[] }
+    | undefined;
+  return (
+    (terminal?.reason === 'timeout' || terminal?.reason === 'limit') &&
+    (terminal.unresolvedCallIds?.length ?? 0) === 0
+  );
+}
+
+function normalizePlanList(values: readonly string[] | undefined): readonly string[] {
+  return (values ?? []).map((item) => item.trim()).filter(Boolean);
+}
+
+function invalid(message: string): never {
+  throw new RuntimeError('INVALID_TRANSITION', message);
+}

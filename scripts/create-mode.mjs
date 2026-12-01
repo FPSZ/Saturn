@@ -1,0 +1,111 @@
+#!/usr/bin/env node
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { parseArgs } from 'node:util';
+
+const { values, positionals } = parseArgs({
+  args: process.argv.slice(2),
+  allowPositionals: true,
+  strict: true,
+  options: {
+    output: { type: 'string', short: 'o' },
+    force: { type: 'boolean', short: 'f' },
+  },
+});
+
+const name = positionals[0];
+if (!name || !/^[a-z][a-z0-9-]{1,63}$/.test(name)) {
+  console.error('Usage: node scripts/create-mode.mjs <mode-name> [--output DIR] [--force]');
+  process.exit(2);
+}
+
+const target = path.resolve(values.output ?? path.join('modes', name));
+const files = {
+  'mode.toml': `[modes."${name}@1"]
+display_name = "${name} Mode"
+description = "A Saturn workflow for ${name}"
+
+[modes."${name}@1".prompts]
+instructions = "Describe the evidence, workflow, and completion criteria for this Mode."
+
+[modes."${name}@1".tools]
+builtin_agent_tools = false
+workspace_tools = false
+permission_mode = "strict"
+
+[modes."${name}@1".plugins."${name}"]
+enabled = true
+entry = "./modes/${name}/plugin/index.mjs"
+allowed_tools = ["${name}_status"]
+read_only_tools = ["${name}_status"]
+
+[modes."${name}@1".sandbox]
+backend = "host"
+scope = "none"
+fallback_policy = "fail_closed"
+`,
+  'plugin/index.mjs': `export default {
+  id: '${name}',
+  version: '0.1.0',
+  kind: 'saturn-registrar',
+  apiVersion: 1,
+  sdkVersion: '0.1.0',
+  async setup(api) {
+    api.registerTool(
+      {
+        name: '${name}_status',
+        version: '1',
+        source: { kind: 'plugin', sourceId: '${name}' },
+        description: 'Return the current ${name} Mode status.',
+        effects: 'read',
+        inputSchema: { type: 'object', additionalProperties: false },
+        supportsIdempotencyKey: true,
+        supportsReconcile: false,
+        concurrency: 'parallel',
+        timeoutMs: 1000,
+      },
+      {
+        async invoke() {
+          return {
+            effect: 'none',
+            outcome: {
+              status: 'success',
+              content: [{ type: 'text', text: '${name} Mode is ready.' }],
+            },
+          };
+        },
+      },
+      { scope: { kind: 'global' } },
+    );
+  },
+};
+`,
+  'README.md': `# ${name} Mode
+
+This directory contains one Mode and the Plugin owned by that Mode.
+
+1. Run saturn config init to find or create your user config.toml.
+2. Put this directory at modes/${name}, relative to that config.toml.
+3. Append the tables from mode.toml to the user config.toml, then run saturn config check.
+4. In a fresh workspace, run saturn host --mode ${name}@1.
+5. In a second terminal in the same workspace, run saturn status --json. Check that the active Mode is ${name}@1 and the ${name} Plugin is active, then run saturn shutdown.
+
+Keep the Plugin binding under [modes."${name}@1".plugins.${name}]. A Plugin becomes available when a Mode binds it and grants its tools.
+`,
+};
+
+await mkdir(path.join(target, 'plugin'), { recursive: true });
+for (const [relative, content] of Object.entries(files)) {
+  const filename = path.join(target, relative);
+  try {
+    await writeFile(filename, content, { encoding: 'utf8', flag: values.force ? 'w' : 'wx' });
+  } catch (error) {
+    if (error?.code !== 'EEXIST') throw error;
+    console.error(`File exists: ${filename}. Use --force to replace it.`);
+    process.exit(1);
+  }
+}
+console.log(`Created ${target}`);
+console.log(
+  `Add ${path.join(target, 'mode.toml')} to your trusted Saturn config, then run saturn --mode ${name}@1.`,
+);

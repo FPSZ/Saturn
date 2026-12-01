@@ -1,0 +1,1279 @@
+import path from 'node:path';
+import { expect, it, describe } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { stat, readFile } from 'node:fs/promises';
+import { eventPositionCodec, RuntimeError, slimModelRequest } from '@saturn-universe/core';
+import type { CommandId, SessionId, ToolBinding, ModelRequest, StepId } from '@saturn-universe/core';
+import { createRunLoop, createAgentLoop, recoverRuntime } from '@saturn-universe/runtime';
+import { createCounterTool, createToolExecutor, Registry } from '@saturn-universe/tools';
+import { runtimeHarness } from './fixtures/runtime-fixtures.js';
+import { toolHarness } from './fixtures/tool-fixtures.js';
+import { callItem, nativeResponse, textItem, reasoningItem } from './fixtures/responses-fixtures.js';
+import { config, hash } from './fixtures/event-fixtures.js';
+
+function gate() {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
+it('cancels concurrent team Turns and archives each worker stream without starting its waiting parent', async () => {
+  const entered = gate();
+  const blocked = gate();
+  const f = await runtimeHarness({
+    config: {
+      ...config,
+      team: {
+        concurrency: 2,
+        members: [
+          { id: 'lead', parent: 'main', task: 'Review the two results' },
+          { id: 'left', parent: 'lead', task: 'Left task' },
+          { id: 'right', parent: 'lead', task: 'Right task' },
+        ],
+      },
+    },
+    async model(_request, index) {
+      if (index === 1) entered.release();
+      await blocked.promise;
+      return { response: nativeResponse() };
+    },
+  });
+  const runId = f.task.runId;
+  const drive = f.runtime.loop.drive(runId, new AbortController().signal);
+  const reached = Promise.race([
+    entered.promise,
+    drive.then(() => {
+      throw new Error('Team stopped before both workers entered');
+    }),
+  ]);
+  try {
+    await reached;
+    await f.runtime.loop.cancel(runId, randomUUID() as CommandId, 'cancel both workers');
+    expect(await f.store.stateReader.run(runId)).toMatchObject({
+      status: 'cancelled',
+      activeTurnIds: [],
+      reservedTokens: 0,
+    });
+    expect(f.fixture.requests).toHaveLength(2);
+    const team = await f.store.stateReader.team!(runId);
+    expect(team?.members.map(({ id, status, turnId }) => [id, status, Boolean(turnId)])).toEqual([
+      ['main', 'interrupted', true],
+      ['lead', 'interrupted', false],
+      ['left', 'interrupted', true],
+      ['right', 'interrupted', true],
+    ]);
+    expect((await f.store.stateReader.ownedAgentSessions(runId)).map(({ status }) => status)).toEqual([
+      'archived',
+      'archived',
+      'archived',
+    ]);
+  } finally {
+    blocked.release();
+    await Promise.allSettled([drive]);
+    await f.close();
+  }
+});
+
+it('waits for a competing team model reservation and reuses its uncharged tokens', async () => {
+  const firstResponse = gate();
+  const waitingForBudget = gate();
+  const f = await runtimeHarness({
+    config: {
+      ...config,
+      limits: { ...config.limits, maxTotalTokens: 185 },
+      team: {
+        concurrency: 2,
+        members: [
+          { id: 'left', parent: 'main', task: 'Left task' },
+          { id: 'right', parent: 'main', task: 'Right task' },
+        ],
+      },
+    },
+    clock: {
+      now: () => new Date().toISOString(),
+      async delay(ms, signal) {
+        waitingForBudget.release();
+        await new Promise<void>((resolve) => setTimeout(resolve, ms));
+        signal.throwIfAborted();
+      },
+    },
+    async model(_request, index) {
+      if (!index) await firstResponse.promise;
+      return { response: nativeResponse() };
+    },
+  });
+  const runId = f.task.runId;
+  const drive = f.runtime.loop.drive(runId, new AbortController().signal);
+  try {
+    await Promise.race([
+      waitingForBudget.promise,
+      drive.then(() => {
+        throw new Error('Team stopped before the competing reservation');
+      }),
+    ]);
+    expect(await f.store.stateReader.run(runId)).toMatchObject({ modelAttempts: 1, reservedTokens: 120 });
+    firstResponse.release();
+    await drive;
+    expect(await f.store.stateReader.run(runId)).toMatchObject({
+      status: 'completed',
+      modelAttempts: 3,
+      reservedTokens: 0,
+      chargedUsage: { inputTokens: 60, outputTokens: 30 },
+    });
+  } finally {
+    firstResponse.release();
+    await Promise.allSettled([drive]);
+    await f.close();
+  }
+});
+
+it('converges an immediate cancellation that commits before a previously scheduled Run start', async () => {
+  const entered = gate(),
+    blocked = gate();
+  const f = await runtimeHarness();
+  const loop = createRunLoop({
+    ...f.runtime.deps,
+    state: f.store.stateReader,
+    environment: f.environment,
+    agent: f.runtime.agent,
+    tools: f.store.toolReader,
+    journal: {
+      ...f.runtime.journal,
+      async append(...args) {
+        if (args[0] === `run:${f.task.runId}:start`) {
+          entered.release();
+          await blocked.promise;
+        }
+        return f.runtime.journal.append(...args);
+      },
+    },
+  });
+  const drive = loop.drive(f.task.runId, new AbortController().signal);
+  let work: Promise<void> | undefined;
+  try {
+    await entered.promise;
+    ({ work } = await loop.requestCancel(f.task.runId, randomUUID() as CommandId, 'immediate cancel'));
+    blocked.release();
+    await Promise.all([work, drive]);
+    expect((await f.store.stateReader.run(f.task.runId)).status).toBe('cancelled');
+    expect((await f.store.stateReader.turn(f.task.turnId)).status).toBe('interrupted');
+    expect(f.fixture.requests).toHaveLength(0);
+  } finally {
+    blocked.release();
+    await Promise.allSettled([drive, ...(work ? [work] : [])]);
+    await f.close();
+  }
+});
+
+it('returns tracked cancellation work before a blocked driver finishes and converges concurrent cancellation commands', async () => {
+  const entered = gate(),
+    blocked = gate();
+  const f = await runtimeHarness({
+    model: () => ({ response: nativeResponse([callItem('counter', '{"delta":1}')]) }),
+    policy: {
+      async evaluate() {
+        entered.release();
+        await blocked.promise;
+        return { decision: 'ask', reason: 'audit' };
+      },
+    },
+  });
+  let drive: Promise<void> | undefined;
+  try {
+    drive = f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+    await entered.promise;
+    const commandId = randomUUID() as CommandId;
+    const requests = await Promise.all([
+      f.runtime.loop.requestCancel(f.task.runId, commandId, 'audit'),
+      f.runtime.loop.requestCancel(f.task.runId, randomUUID() as CommandId, 'other cancellation'),
+      f.runtime.loop.requestCancel(f.task.runId, commandId, 'audit'),
+    ]);
+    let settled = false;
+    void requests[0]!.work.then(() => {
+      settled = true;
+    });
+    expect((await f.store.stateReader.run(f.task.runId)).status).toBe('cancelling');
+    expect(await f.store.recoverableRuns()).toEqual([f.task.runId]);
+    expect(settled).toBe(false);
+    blocked.release();
+    await Promise.all(requests.map((request) => request.work));
+    await drive;
+    expect((await f.store.stateReader.run(f.task.runId)).status).toBe('cancelled');
+    expect(await f.store.recoverableRuns()).toEqual([]);
+    const facts = await f.store.readForRuns([f.task.runId], []);
+    expect(facts.filter((event) => event.type === 'run.cancel_requested')).toHaveLength(1);
+    expect(facts.filter((event) => event.type === 'run.cancelled')).toHaveLength(1);
+    const head = await f.store.head();
+    const timeline = await f.store.readRunTimeline(f.task.runId, eventPositionCodec.parse('0'), head, 32);
+    expect(timeline.map(({ type }) => type)).toEqual(['run.started', 'run.cancelled']);
+    await f.runtime.loop.cancel(f.task.runId, commandId, 'audit');
+    expect(await f.store.head()).toBe(head);
+  } finally {
+    blocked.release();
+    await drive;
+    await f.close();
+  }
+});
+
+it('converges cancellation that commits after the driver reads completion but before its terminal append', async () => {
+  const entered = gate(),
+    blocked = gate();
+  const f = await runtimeHarness();
+  let holdTerminal = true;
+  const loop = createRunLoop({
+    ...f.runtime.deps,
+    state: f.store.stateReader,
+    environment: f.environment,
+    agent: f.runtime.agent,
+    tools: f.store.toolReader,
+    journal: {
+      ...f.runtime.journal,
+      async append(...args) {
+        if (args[0] === `run:${f.task.runId}:terminal` && holdTerminal) {
+          holdTerminal = false;
+          entered.release();
+          await blocked.promise;
+        }
+        return f.runtime.journal.append(...args);
+      },
+    },
+  });
+  const drive = loop.drive(f.task.runId, new AbortController().signal);
+  let work: Promise<void> | undefined;
+  try {
+    await entered.promise;
+    ({ work } = await loop.requestCancel(
+      f.task.runId,
+      randomUUID() as CommandId,
+      'cancel at terminal boundary',
+    ));
+    blocked.release();
+    await work;
+    await drive;
+    expect((await f.store.stateReader.run(f.task.runId)).status).toBe('cancelled');
+    expect((await f.store.stateReader.turn(f.task.turnId)).status).toBe('completed');
+    const events = await f.store.readForRuns([f.task.runId], []);
+    expect(
+      events.filter((event) => ['run.completed', 'run.cancelled', 'run.failed'].includes(event.type)),
+    ).toHaveLength(1);
+  } finally {
+    blocked.release();
+    await Promise.allSettled([drive, ...(work ? [work] : [])]);
+    await f.close();
+  }
+});
+
+it('preserves a completed terminal Run when a stale cancel append loses the race', async () => {
+  const entered = gate(),
+    blocked = gate();
+  const f = await runtimeHarness({ model: () => ({ response: nativeResponse(), delayMs: 50 }) });
+  const commandId = randomUUID() as CommandId;
+  const loop = createRunLoop({
+    ...f.runtime.deps,
+    state: f.store.stateReader,
+    environment: f.environment,
+    agent: f.runtime.agent,
+    tools: f.store.toolReader,
+    journal: {
+      ...f.runtime.journal,
+      async append(...args) {
+        if (args[0] === commandId) {
+          entered.release();
+          await blocked.promise;
+        }
+        return f.runtime.journal.append(...args);
+      },
+    },
+  });
+  const drive = loop.drive(f.task.runId, new AbortController().signal);
+  const cancel = loop.cancel(f.task.runId, commandId, 'late cancel');
+  try {
+    await entered.promise;
+    await drive;
+    expect((await f.store.stateReader.run(f.task.runId)).status).toBe('completed');
+    blocked.release();
+    await cancel;
+    expect((await f.store.stateReader.run(f.task.runId)).status).toBe('completed');
+  } finally {
+    blocked.release();
+    await Promise.allSettled([drive, cancel]);
+    await f.close();
+  }
+});
+
+it('keeps background driver failure observable through requestCancel work and drain', async () => {
+  const f = await runtimeHarness();
+  const entered = gate(),
+    blocked = gate();
+  const failure = new Error('audit driver failure');
+  const loop = createRunLoop({
+    ...f.runtime.deps,
+    journal: f.runtime.journal,
+    state: f.store.stateReader,
+    environment: f.environment,
+    tools: f.store.toolReader,
+    agent: {
+      async execute() {
+        throw failure;
+      },
+      async resume() {
+        entered.release();
+        await blocked.promise;
+        throw failure;
+      },
+    },
+  });
+  try {
+    const { work } = await loop.requestCancel(f.task.runId, randomUUID() as CommandId, 'audit');
+    await entered.promise;
+    const drained = loop.drain();
+    const checkedWork = expect(work).rejects.toBe(failure);
+    const checkedDrain = expect(drained).rejects.toBe(failure);
+    blocked.release();
+    await Promise.all([checkedWork, checkedDrain]);
+  } finally {
+    blocked.release();
+    await f.close();
+  }
+});
+
+it('starts recovery for a second Run while the first driver remains pending', async () => {
+  const f = await runtimeHarness();
+  const blocked = gate();
+  let secondCompleted = false;
+  let work: Promise<void> | undefined;
+  try {
+    const { route } = await f.environment.load(f.task.runId);
+    const { sessionId } = (await f.runtime.handler.handle(randomUUID() as CommandId, {
+      type: 'session.create',
+      workspaceId: route.workspaceId,
+      title: 'second recovery',
+    })) as { sessionId: SessionId };
+    const second = await f.runtime.loop.submit({
+      commandId: randomUUID() as CommandId,
+      workspaceId: route.workspaceId,
+      sessionId,
+      content: [{ type: 'text', text: 'second' }],
+      config,
+    });
+    const controller = new AbortController();
+    work = recoverRuntime({
+      reader: f.store,
+      state: f.store.stateReader,
+      tools: f.store.toolReader,
+      executor: f.runtime.executor,
+      clock: f.clock,
+      hash,
+      signal: controller.signal,
+      loop: {
+        resume: f.runtime.loop.resume,
+        async drive(runId, signal) {
+          expect(signal).toBe(controller.signal);
+          if (runId === f.task.runId) await blocked.promise;
+          await f.runtime.loop.drive(runId, signal);
+          if (runId === second.runId) secondCompleted = true;
+        },
+      },
+    });
+    await expect.poll(() => secondCompleted, { timeout: 3000 }).toBe(true);
+    expect((await f.store.stateReader.run(f.task.runId)).status).toBe('created');
+    expect((await f.store.stateReader.run(second.runId)).status).toBe('completed');
+    blocked.release();
+    await work;
+    expect((await f.store.stateReader.run(f.task.runId)).status).toBe('completed');
+    const head = await f.store.head();
+    await recoverRuntime({
+      reader: f.store,
+      state: f.store.stateReader,
+      tools: f.store.toolReader,
+      executor: f.runtime.executor,
+      clock: f.clock,
+      hash,
+      loop: f.runtime.loop,
+    });
+    expect(await f.store.head()).toBe(head);
+  } finally {
+    blocked.release();
+    if (work) await work;
+    await f.close();
+  }
+});
+
+it('stops local recovery after abort without aborting a persistent Run tool', async () => {
+  const entered = gate();
+  const finished = gate();
+  let toolAborted = false,
+    drives = 0;
+  const definition: ToolBinding['definition'] = {
+    name: 'audit-signal',
+    version: '1',
+    description: 'signal audit',
+    inputSchema: { type: 'object' },
+    source: { kind: 'builtin' },
+    effects: 'idempotent_write',
+    supportsIdempotencyKey: true,
+    supportsReconcile: false,
+    concurrency: 'parallel',
+    timeoutMs: 5000,
+  };
+  const f = await toolHarness({
+    bindings: [
+      {
+        definition,
+        handler: {
+          async invoke(_value, context) {
+            entered.release();
+            context.signal.addEventListener(
+              'abort',
+              () => {
+                toolAborted = true;
+              },
+              { once: true },
+            );
+            await finished.promise;
+            return { effect: 'none', outcome: { status: 'success', content: [] } };
+          },
+        },
+      },
+    ],
+    calls: [{ name: 'audit-signal', args: '{}' }],
+    logger: { info() {}, error() {} },
+  });
+  const controller = new AbortController();
+  const work = recoverRuntime({
+    reader: f.store,
+    state: f.store.stateReader,
+    tools: f.store.toolReader,
+    clock: f.clock,
+    hash,
+    signal: controller.signal,
+    executor: {
+      executeBatch: f.executor.executeBatch,
+      async recover(input) {
+        expect(input.signal.aborted).toBe(false);
+        return f.executor.recover(input);
+      },
+    },
+    loop: {
+      async drive() {
+        drives++;
+      },
+      async resume() {
+        throw new Error('unexpected resume');
+      },
+    },
+  });
+  try {
+    await entered.promise;
+    controller.abort();
+    expect(toolAborted).toBe(false);
+    finished.release();
+    await work;
+    expect(toolAborted).toBe(false);
+    expect(drives).toBe(0);
+    expect((await f.store.toolReader.read(f.toolCalls[0]!.id)).result?.outcome.status).toBe('success');
+  } finally {
+    controller.abort();
+    finished.release();
+    await work;
+    await f.close();
+  }
+});
+
+for (const code of ['RUN_BUDGET_EXCEEDED', 'CONTEXT_BUDGET_EXCEEDED'])
+  it(`routes ${code} to the appropriate Turn result without invoking the gateway`, async () => {
+    const f = await runtimeHarness();
+    try {
+      const agent = createAgentLoop({
+        logger: { info() {}, error() {} },
+        environment: f.environment,
+        state: f.store.stateReader,
+        surface: f.store.surfaceReader,
+        journal: f.runtime.journal,
+        clock: f.clock,
+        composer: {
+          ...f.runtime.composer,
+          async assemble() {
+            throw new RuntimeError(code, 'controlled budget shortage');
+          },
+        },
+        gateway: f.fixture.gateway,
+        executor: f.runtime.executor,
+        registry: f.registry,
+        hash,
+        id: randomUUID,
+      });
+      const loop = createRunLoop({
+        ...f.runtime.deps,
+        journal: f.runtime.journal,
+        state: f.store.stateReader,
+        environment: f.environment,
+        agent,
+        tools: f.store.toolReader,
+      });
+      await loop.drive(f.task.runId, new AbortController().signal);
+      expect(await f.store.stateReader.turnResult(f.task.turnId)).toMatchObject(
+        code === 'RUN_BUDGET_EXCEEDED'
+          ? { status: 'interrupted', reason: 'limit' }
+          : { status: 'failed', error: { code } },
+      );
+      expect(f.fixture.requests).toHaveLength(0);
+    } finally {
+      await f.close();
+    }
+  });
+
+it('settles a tool from a length-limited response without invoking it', async () => {
+  const f = await runtimeHarness({
+    model: () => ({
+      response: nativeResponse([callItem('counter', '{"delta":1}')], {
+        status: 'incomplete',
+        incomplete_details: { reason: 'max_output_tokens' },
+      }),
+    }),
+  });
+  try {
+    await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+    const run = await f.store.runDetails(f.task.runId);
+    expect(run).toMatchObject({ status: 'failed', toolCallsStarted: 0, error: { code: 'LIMIT' } });
+    const timeline = await f.store.readRunTimeline(
+      f.task.runId,
+      eventPositionCodec.parse('0'),
+      await f.store.head(),
+      32,
+    );
+    expect(timeline.at(-1)?.type).toBe('run.failed');
+    expect(run.tools).toMatchObject([
+      { status: 'settled', attempts: [], result: { outcome: { status: 'error', error: { code: 'LIMIT' } } } },
+    ]);
+    await expect(stat(path.join(f.root, 'counter/effects.jsonl'))).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally {
+    await f.close();
+  }
+});
+
+it('finishes recovery initialization before a recovered tool settles and aborts that tool on Run cancellation', async () => {
+  const f = await runtimeHarness({
+    model: () => ({ response: nativeResponse([callItem('counter', '{"delta":1}')]) }),
+    config: { ...config, limits: { ...config.limits, toolTimeoutMs: 30000 } },
+    policy: {
+      async evaluate() {
+        return { decision: 'ask', reason: 'Approval' };
+      },
+    },
+  });
+  const stop = new AbortController();
+  let drive: Promise<void> | undefined;
+  try {
+    await f.runtime.loop.drive(f.task.runId, stop.signal);
+    const pending = (await f.store.toolReader.pending(f.task.turnId))[0]!;
+    await f.runtime.executor.resolveApproval(
+      {
+        approvalId: pending.approval!.request.approvalId,
+        toolCallId: pending.call.id,
+        decidedAt: f.clock.now(),
+        decidedBy: 'test',
+        approved: true,
+        reason: 'Approved',
+      },
+      randomUUID() as CommandId,
+    );
+    await f.reopen();
+    const registry = new Registry();
+    const holdDir = path.join(f.root, 'counter-hold');
+    const holdCounter = createCounterTool(holdDir, { holdAfterApply: true });
+    registry.register(holdCounter.definition, holdCounter.handler);
+    const executor = createToolExecutor({
+      logger: { info() {}, error() {} },
+      registry,
+      reader: f.store.toolReader,
+      artifactReader: f.store.artifactStore,
+      state: f.store.stateReader,
+      environment: f.environment,
+      journal: f.runtime.journal,
+      policy: {
+        async evaluate() {
+          return { decision: 'allow' };
+        },
+      },
+      clock: f.clock,
+      hash,
+      id: randomUUID,
+      epoch: f.store.epoch,
+      instanceId: 'hold-audit',
+    });
+    const agent = createAgentLoop({
+      logger: { info() {}, error() {} },
+      environment: f.environment,
+      state: f.store.stateReader,
+      surface: f.store.surfaceReader,
+      journal: f.runtime.journal,
+      clock: f.clock,
+      composer: f.runtime.composer,
+      gateway: f.fixture.gateway,
+      executor,
+      registry,
+      hash,
+      id: randomUUID,
+    });
+    const loop = createRunLoop({
+      ...f.runtime.deps,
+      journal: f.runtime.journal,
+      state: f.store.stateReader,
+      environment: f.environment,
+      agent,
+      tools: f.store.toolReader,
+    });
+    await recoverRuntime(
+      {
+        reader: f.store,
+        state: f.store.stateReader,
+        tools: f.store.toolReader,
+        executor,
+        clock: f.clock,
+        hash,
+        loop,
+      },
+      (runId, prepare) => {
+        drive = loop.drive(runId, stop.signal, prepare);
+      },
+    );
+    expect(drive).toBeDefined();
+    const ledger = path.join(holdDir, 'effects.jsonl');
+    await expect
+      .poll(
+        () =>
+          stat(ledger).then(
+            () => true,
+            () => false,
+          ),
+        { timeout: 3000 },
+      )
+      .toBe(true);
+    const startedAt = Date.now();
+    const { work } = await loop.requestCancel(f.task.runId, randomUUID() as CommandId, 'cancel live tool');
+    await Promise.all([work, drive]);
+    expect(Date.now() - startedAt).toBeLessThan(3000);
+    const state = await f.store.stateReader.run(f.task.runId);
+    expect(state.status).toBe('cancelled');
+    expect(state.unresolvedCallIds).toHaveLength(1);
+    expect((await f.store.stateReader.turn(f.task.turnId)).status).toBe('interrupted');
+  } finally {
+    stop.abort();
+    await drive?.catch(() => undefined);
+    await f.close();
+  }
+}, 10000);
+
+describe('Durable model and tool execution', () => {
+  it('commits model.requested before a real SDK POST and completes one Turn and Run exactly once', async () => {
+    let observed = false;
+    let readPending: () => Promise<boolean> = async () => false;
+    const f = await runtimeHarness({
+      model: async () => {
+        observed = await readPending();
+        return { response: nativeResponse() };
+      },
+    });
+    try {
+      readPending = async () =>
+        (await f.store.stateReader.modelAttempts(f.task.turnId)).some(
+          (attempt) => attempt.status === 'requested',
+        );
+      await Promise.all([
+        f.runtime.loop.drive(f.task.runId, new AbortController().signal),
+        f.runtime.loop.drive(f.task.runId, new AbortController().signal),
+      ]);
+      expect(observed).toBe(true);
+      expect(f.fixture.requests).toHaveLength(1);
+      expect(await f.store.stateReader.run(f.task.runId)).toMatchObject({
+        status: 'completed',
+        modelAttempts: 1,
+        stepsStarted: 1,
+        reservedTokens: 0,
+        chargedUsage: { inputTokens: 20, outputTokens: 10 },
+      });
+      const facts = await f.store.readGlobal(
+        '0' as import('@saturn-universe/core').EventPosition,
+        await f.store.head(),
+        1000,
+      );
+      expect(facts.findIndex((e) => e.type === 'model.requested')).toBeLessThan(
+        facts.findIndex((e) => e.type === 'model.responded'),
+      );
+      const head = await f.store.head();
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      expect(await f.store.head()).toBe(head);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('records direct execution causation and preserves it across projection rebuild', async () => {
+    const f = await runtimeHarness({
+      model: (_body, index) => ({
+        response: nativeResponse(index === 0 ? [callItem('counter', '{"delta":1}')] : [textItem()]),
+      }),
+      policy: {
+        async evaluate() {
+          return { decision: 'ask', reason: 'approve' };
+        },
+      },
+    });
+    try {
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      const firstCall = (await f.store.toolReader.pending(f.task.turnId))[0]!;
+      await f.runtime.executor.resolveApproval(
+        {
+          approvalId: firstCall.approval!.request.approvalId,
+          toolCallId: firstCall.call.id,
+          approved: true,
+          decidedBy: 'test',
+          decidedAt: f.clock.now(),
+          reason: 'approved',
+        },
+        randomUUID() as CommandId,
+      );
+      await f.runtime.loop.resume(f.task.runId, randomUUID() as CommandId);
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      const read = async () =>
+        await f.store.readGlobal(
+          '0' as import('@saturn-universe/core').EventPosition,
+          await f.store.head(),
+          1000,
+        );
+      const facts = await read();
+      const one = (type: string, predicate: (event: { type: string }) => boolean = () => true) =>
+        facts.find((event) => event.type === type && predicate(event))!;
+      const runCreated = one('run.created');
+      const turnQueued = one('turn.queued');
+      const runStarted = one('run.started');
+      const turnStarted = one('turn.started');
+      expect(runStarted.metadata.causationId).toBe(runCreated.id);
+      expect(turnStarted.metadata.causationId).toBe(turnQueued.id);
+      const user = one('message.user.added');
+      const requests = facts.filter((event) => event.type === 'model.requested');
+      const responses = facts.filter((event) => event.type === 'model.responded');
+      expect(requests).toHaveLength(2);
+      expect(requests[0]!.metadata.causationId).toBe(user.id);
+      expect(responses[0]!.metadata.causationId).toBe(requests[0]!.id);
+      expect(one('message.assistant.added').metadata.causationId).toBe(responses[0]!.id);
+      const requested = one('tool.call.requested');
+      const approvalRequested = one('tool.approval.requested');
+      const approvalResolved = one('tool.approval.resolved');
+      const started = one('tool.call.started');
+      const completed = one('tool.call.completed');
+      const settled = one('tool.call.settled');
+      expect(requested.metadata.causationId).toBe(one('message.assistant.added').id);
+      expect(approvalRequested.metadata.causationId).toBe(requested.id);
+      expect(one('turn.paused').metadata.causationId).toBe(approvalRequested.id);
+      expect(one('run.paused').metadata.causationId).toBe(one('turn.paused').id);
+      expect(approvalResolved.metadata.causationId).toBe(approvalRequested.id);
+      expect(started.metadata.causationId).toBe(approvalResolved.id);
+      expect(completed.metadata.causationId).toBe(started.id);
+      expect(settled.metadata.causationId).toBe(completed.id);
+      expect(requests[1]!.metadata.causationId).toBe(settled.id);
+      expect(responses[1]!.metadata.causationId).toBe(requests[1]!.id);
+      expect(one('run.completed').metadata.causationId).toBe(one('turn.completed').id);
+      const execution = facts.filter((event) => 'runId' in event.scope && event.scope.runId === f.task.runId);
+      const correlations = new Set(execution.map((event) => event.metadata.correlationId));
+      expect(correlations.size).toBe(1);
+      const positions = new Map(facts.map((event) => [event.id, BigInt(event.position)]));
+      for (const event of execution)
+        if (event.metadata.causationId)
+          expect(positions.get(event.metadata.causationId)!).toBeLessThan(positions.get(event.id)!);
+      const before = execution.map((event) => [
+        event.id,
+        event.metadata.causationId,
+        event.metadata.correlationId,
+      ]);
+      await f.store.rebuild();
+      const rebuilt = await read();
+      expect(
+        rebuilt
+          .filter((event) => execution.some((item) => item.id === event.id))
+          .map((event) => [event.id, event.metadata.causationId, event.metadata.correlationId]),
+      ).toEqual(before);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('rebuilds context_overflow only at a safe historical boundary and records the new epoch/reset', async () => {
+    const f = await runtimeHarness({
+      model: (_body, index) =>
+        index === 1
+          ? { status: 400, text: '{"error":{"code":"context_length_exceeded"}}' }
+          : { response: nativeResponse() },
+    });
+    try {
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      const second = await f.submit();
+      await f.runtime.loop.drive(second.runId, new AbortController().signal);
+      const attempts = await f.store.stateReader.modelAttempts(second.turnId);
+      expect(attempts.map((attempt) => attempt.status)).toEqual(['failed', 'responded']);
+      expect(attempts[1]!.request.responses.decision).toMatchObject({
+        kind: 'reset',
+        reason: 'history_trimmed',
+      });
+      expect(attempts[1]!.request.responses.epochId).not.toBe(attempts[0]!.request.responses.epochId);
+      expect(f.fixture.requests[2]!.body.input).toHaveLength(1);
+      expect(attempts[1]!.request.context.selectedMessageIds).toHaveLength(1);
+      expect(attempts[1]!.request.responses).not.toHaveProperty('fullInput');
+      expect((await f.store.stateReader.run(second.runId)).status).toBe('completed');
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('refuses implicit reset after tool continuation has started', async () => {
+    const f = await runtimeHarness({
+      model: (_body, index) =>
+        index === 0
+          ? { response: nativeResponse([reasoningItem(), callItem('counter', '{"delta":1}')]) }
+          : { status: 400, text: '{"error":{"code":"context_length_exceeded"}}' },
+    });
+    try {
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      expect(f.fixture.requests).toHaveLength(2);
+      expect((await f.store.stateReader.run(f.task.runId)).status).toBe('failed');
+      expect(
+        (await f.store.stateReader.modelAttempts(f.task.turnId)).every(
+          (attempt) => attempt.request.responses.decision.kind !== 'reset',
+        ),
+      ).toBe(true);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('handles two approval groups in the same Turn with distinct durable pause commands', async () => {
+    const f = await runtimeHarness({
+      model: (_body, index) => ({
+        response: nativeResponse(
+          index < 2 ? [callItem('counter', '{"delta":1}', `call_group_${index}`)] : [textItem()],
+        ),
+      }),
+      policy: {
+        async evaluate() {
+          return { decision: 'ask', reason: 'approve' };
+        },
+      },
+    });
+    try {
+      for (let group = 0; group < 2; group++) {
+        await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+        expect((await f.store.stateReader.run(f.task.runId)).status).toBe('paused');
+        const call = (await f.store.toolReader.pending(f.task.turnId))[0]!;
+        await f.runtime.executor.resolveApproval(
+          {
+            approvalId: call.approval!.request.approvalId,
+            toolCallId: call.call.id,
+            approved: true,
+            decidedBy: 'test',
+            decidedAt: f.clock.now(),
+            reason: 'approved',
+          },
+          randomUUID() as CommandId,
+        );
+        await f.runtime.loop.resume(f.task.runId, randomUUID() as CommandId);
+      }
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      expect((await f.store.stateReader.run(f.task.runId)).status).toBe('completed');
+      expect(f.fixture.requests).toHaveLength(3);
+      const ledger = (await readFile(path.join(f.root, 'counter/effects.jsonl'), 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as { executionKey: string });
+      expect(new Set(ledger.map((record) => record.executionKey)).size).toBe(2);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('archives run-owned Agent Sessions at the terminal Run boundary while retaining the main Session', async () => {
+    const f = await runtimeHarness();
+    try {
+      const { route } = await f.environment.load(f.task.runId);
+      const agentId = randomUUID() as import('@saturn-universe/core').AgentId;
+      const agentSessionId = randomUUID() as import('@saturn-universe/core').AgentSessionId;
+      await f.runtime.journal.append('attach-worker', [
+        f.runtime.journal.event(
+          'agent.created',
+          { kind: 'workspace', workspaceId: route.workspaceId },
+          {
+            agent: {
+              id: agentId,
+              workspaceId: route.workspaceId,
+              role: 'worker',
+              defaultScope: 'run',
+              modeRef: 'm2',
+              createdAt: f.clock.now(),
+            },
+          },
+        ),
+        f.runtime.journal.event(
+          'agent_session.created',
+          { ...route, agentId, agentSessionId },
+          {
+            agentSession: {
+              id: agentSessionId,
+              workspaceId: route.workspaceId,
+              agentId,
+              owner: { scope: 'run', sessionId: route.sessionId, runId: route.runId },
+              status: 'open',
+              createdAt: f.clock.now(),
+            },
+          },
+        ),
+        f.runtime.journal.event(
+          'run.agent.attached',
+          { kind: 'run', workspaceId: route.workspaceId, sessionId: route.sessionId, runId: route.runId },
+          { membership: { runId: route.runId, agentSessionId, agentId, role: 'worker', config } },
+        ),
+      ]);
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      const snapshot = await f.store.snapshot();
+      expect(snapshot.state.agentSessions[agentSessionId]!.status).toBe('archived');
+      expect(snapshot.state.agentSessions[route.agentSessionId]!.status).toBe('open');
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('cancels cleanly when approval preflight returns after the cancellation fact', async () => {
+    let entered: () => void = () => {};
+    let release: () => void = () => {};
+    const waiting = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const f = await runtimeHarness({
+      model: () => ({ response: nativeResponse([callItem('counter', '{"delta":1}')]) }),
+      policy: {
+        async evaluate() {
+          entered();
+          await gate;
+          return { decision: 'ask', reason: 'Approve' };
+        },
+      },
+    });
+    try {
+      const drive = f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      await waiting;
+      const cancel = f.runtime.loop.cancel(
+        f.task.runId,
+        randomUUID() as CommandId,
+        'Cancel during preflight',
+      );
+      while ((await f.store.stateReader.run(f.task.runId)).status !== 'cancelling')
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      release();
+      await cancel;
+      await drive;
+      expect(await f.store.stateReader.run(f.task.runId)).toMatchObject({
+        status: 'cancelled',
+        toolCallsStarted: 0,
+      });
+      expect(await f.store.toolReader.pending(f.task.turnId)).toHaveLength(0);
+    } finally {
+      release();
+      await f.close();
+    }
+  });
+
+  it('graceful stop records cancellation before aborting an active model driver', async () => {
+    const f = await runtimeHarness({ model: () => ({ response: nativeResponse(), delayMs: 100 }) });
+    try {
+      const drive = f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      while (!f.fixture.requests.length) await new Promise((resolve) => setTimeout(resolve, 1));
+      await f.runtime.loop.stop();
+      await drive;
+      expect((await f.store.stateReader.run(f.task.runId)).status).toBe('cancelled');
+      expect((await f.store.surfaceReader.read((await f.input()).agentSessionId)).items).toHaveLength(1);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('runs a tool/model cycle with ordered native replay and retains the main Session across Runs', async () => {
+    const f = await runtimeHarness({
+      model: (_body, index) => ({
+        response: nativeResponse(
+          index === 0 ? [reasoningItem(), callItem('counter', '{"delta":2}')] : [textItem()],
+        ),
+      }),
+    });
+    try {
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      expect(await f.store.stateReader.run(f.task.runId)).toMatchObject({
+        status: 'completed',
+        modelAttempts: 2,
+        toolCallsStarted: 1,
+        stepsStarted: 3,
+      });
+      const input = f.fixture.requests[1]!.body.input as {
+        type: string;
+        call_id?: string;
+        encrypted_content?: string;
+      }[];
+      expect(input.map((item) => item.type)).toEqual([
+        'message',
+        'reasoning',
+        'function_call',
+        'function_call_output',
+      ]);
+      expect(input[1]!.encrypted_content).toBe('opaque-encrypted-state');
+      expect(input[2]!.call_id).toBe(input[3]!.call_id);
+      expect(
+        (await readFile(path.join(f.root, 'counter/effects.jsonl'), 'utf8')).trim().split('\n'),
+      ).toHaveLength(1);
+      const main = (await f.input()).agentSessionId;
+      const second = await f.submit();
+      await f.runtime.loop.drive(second.runId, new AbortController().signal);
+      expect((await f.input(second.runId, second.turnId)).agentSessionId).toBe(main);
+      expect((await f.store.snapshot()).state.agentSessions[main]!.status).toBe('open');
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('pauses an approval, reopens SQLite, resumes the same Turn and sends the paired result only once', async () => {
+    const f = await runtimeHarness({
+      model: (_body, index) => ({
+        response: nativeResponse(index === 0 ? [callItem('counter', '{"delta":1}')] : [textItem()]),
+      }),
+      policy: {
+        async evaluate() {
+          return { decision: 'ask', reason: 'Approve local write' };
+        },
+      },
+    });
+    try {
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      expect((await f.store.stateReader.run(f.task.runId)).status).toBe('paused');
+      const call = (await f.store.toolReader.pending(f.task.turnId))[0]!;
+      const approval = call.approval!.request;
+      await f.reopen();
+      expect(await f.store.recoverableRuns()).toEqual([f.task.runId]);
+      expect((await f.store.runDependencies([])).configs).toHaveLength(1);
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      expect(f.fixture.requests).toHaveLength(1);
+      await f.runtime.executor.resolveApproval(
+        {
+          approvalId: approval.approvalId,
+          toolCallId: call.call.id,
+          approved: true,
+          decidedBy: 'test',
+          decidedAt: f.clock.now(),
+          reason: 'approved',
+        },
+        randomUUID() as CommandId,
+      );
+      await f.runtime.loop.resume(f.task.runId, randomUUID() as CommandId);
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      expect((await f.store.stateReader.run(f.task.runId)).status).toBe('completed');
+      expect(await f.store.recoverableRuns()).toEqual([]);
+      const timeline = await f.store.readRunTimeline(
+        f.task.runId,
+        eventPositionCodec.parse('0'),
+        await f.store.head(),
+        32,
+      );
+      expect(timeline.at(-1)?.type).toBe('run.completed');
+      expect((await f.store.runDependencies([])).configs).toEqual([]);
+      expect((await f.store.runDependencies([f.task.runId])).configs).toHaveLength(1);
+      expect(f.fixture.requests).toHaveLength(2);
+      expect((await f.store.toolReader.read(call.call.id)).attempts).toHaveLength(1);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('retries with new request IDs while preserving frozen messages/tools/native input', async () => {
+    const f = await runtimeHarness({
+      model: (_body, index) =>
+        index === 0 ? { status: 503, text: '{"error":{"code":"busy"}}' } : { response: nativeResponse() },
+    });
+    try {
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      const attempts = await f.store.stateReader.modelAttempts(f.task.turnId);
+      expect(attempts.map((a) => a.status)).toEqual(['failed', 'responded']);
+      expect(attempts[0]!.request.id).not.toBe(attempts[1]!.request.id);
+      expect(attempts[1]!.request.retryOf).toBe(attempts[0]!.request.id);
+      expect(attempts[1]!.request.responses).toEqual(attempts[0]!.request.responses);
+      expect(f.fixture.requests[1]!.body).toEqual(f.fixture.requests[0]!.body);
+      expect(await f.store.stateReader.run(f.task.runId)).toMatchObject({
+        status: 'completed',
+        chargedUsage: { inputTokens: 20, outputTokens: 10, accuracy: 'reported' },
+        reservedTokens: 0,
+        unknownUsageRequests: 1,
+        unknownUsageTokens: attempts[0]!.request.budget.reservedTotalTokens,
+      });
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('recovers an uncommitted model attempt conservatively, with one explicit retry and a stable recovery command', async () => {
+    const f = await runtimeHarness();
+    try {
+      const input = await f.input();
+      const { route } = await f.environment.load(f.task.runId);
+      const scope = {
+        kind: 'run' as const,
+        workspaceId: route.workspaceId,
+        sessionId: route.sessionId,
+        runId: route.runId,
+      };
+      await f.runtime.journal.append('start', [
+        f.runtime.journal.event('run.started', scope, { startedAt: f.clock.now() }),
+        f.runtime.journal.event('turn.started', route, { turnId: input.turnId, startedAt: f.clock.now() }),
+      ]);
+      const assembly = await f.runtime.composer.assemble({
+        ...input,
+        config,
+        signal: new AbortController().signal,
+      });
+      const id = randomUUID() as ModelRequest['id'];
+      const stepId = randomUUID() as StepId;
+      const request: ModelRequest = {
+        ...f.fixture.request,
+        id,
+        runId: input.runId,
+        turnId: input.turnId,
+        agentSessionId: input.agentSessionId,
+        callGroupId: id,
+        messages: assembly.messages,
+        responses: assembly.responses,
+        binding: assembly.binding,
+        tools: assembly.tools,
+        context: {
+          surfaceSeq: assembly.surfaceSeq,
+          selectedMessageIds: assembly.selectedMessageIds,
+          assemblyHash: assembly.assemblyHash,
+          providerVersions: assembly.providerVersions,
+        },
+      };
+      await f.runtime.journal.append(
+        'before-crash',
+        (ordinal) => [
+          f.runtime.journal.event('step.started', route, {
+            step: { id: stepId, turnId: input.turnId, ordinal, kind: 'model', status: 'running' },
+          }),
+          f.runtime.journal.event('model.requested', route, { stepId, request: slimModelRequest(request) }),
+        ],
+        input.turnId,
+      );
+      await f.reopen();
+      await f.runtime.loop.drive(input.runId, new AbortController().signal);
+      expect(f.fixture.requests).toHaveLength(1);
+      expect((await f.store.stateReader.modelAttempts(input.turnId)).map((a) => a.status)).toEqual([
+        'failed',
+        'responded',
+      ]);
+      const head = await f.store.head();
+      await f.reopen();
+      await f.runtime.loop.drive(input.runId, new AbortController().signal);
+      expect(await f.store.head()).toBe(head);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('continues commentary-only output and explicitly terminates length/content_filter responses', async () => {
+    const f = await runtimeHarness({
+      model: (_body, index) => ({
+        response: nativeResponse([
+          textItem(index === 0 ? 'Working' : 'Done', index === 0 ? 'commentary' : 'final_answer'),
+        ]),
+      }),
+    });
+    try {
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      expect(f.fixture.requests).toHaveLength(2);
+      expect((await f.store.stateReader.run(f.task.runId)).status).toBe('completed');
+    } finally {
+      await f.close();
+    }
+    for (const reason of ['max_output_tokens', 'content_filter']) {
+      const t = await runtimeHarness({
+        model: () => ({
+          response: nativeResponse([textItem()], { status: 'incomplete', incomplete_details: { reason } }),
+        }),
+      });
+      try {
+        await t.runtime.loop.drive(t.task.runId, new AbortController().signal);
+        expect((await t.store.stateReader.run(t.task.runId)).status).toBe('failed');
+        expect((await t.store.stateReader.turn(t.task.turnId)).status).toBe(
+          reason === 'content_filter' ? 'failed' : 'interrupted',
+        );
+      } finally {
+        await t.close();
+      }
+    }
+  });
+
+  it('rejects assistant/tool acceptance after cancellation commits before the model returns', async () => {
+    const f = await runtimeHarness({
+      model: () => ({ response: nativeResponse([callItem('counter', '{"delta":1}')]), delayMs: 100 }),
+    });
+    try {
+      const drive = f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      while (!f.fixture.requests.length) await new Promise((resolve) => setTimeout(resolve, 1));
+      await f.runtime.loop.cancel(f.task.runId, randomUUID() as CommandId, 'test cancellation');
+      await drive;
+      expect((await f.store.stateReader.run(f.task.runId)).status).toBe('cancelled');
+      expect(
+        (await f.store.surfaceReader.read((await f.input()).agentSessionId)).items.map(
+          (item) => item.message.role,
+        ),
+      ).toEqual(['user']);
+      expect(await f.store.toolReader.pending(f.task.turnId)).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('counts approval downtime against the absolute wall deadline and interrupts without tool execution', async () => {
+    const f = await runtimeHarness({
+      model: () => ({ response: nativeResponse([callItem('counter', '{"delta":1}')]) }),
+      policy: {
+        async evaluate() {
+          return { decision: 'ask', reason: 'approve' };
+        },
+      },
+    });
+    try {
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      f.advance(config.limits.wallTimeMs! + 1);
+      await f.reopen();
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      expect(await f.store.stateReader.run(f.task.runId)).toMatchObject({
+        status: 'failed',
+        toolCallsStarted: 0,
+      });
+      expect((await f.store.stateReader.turn(f.task.turnId)).status).toBe('interrupted');
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('exhausts bounded model retries and refuses to reset a live native/tool continuation', async () => {
+    const f = await runtimeHarness({ model: () => ({ status: 500, text: '{"error":{"code":"busy"}}' }) });
+    try {
+      await f.runtime.loop.drive(f.task.runId, new AbortController().signal);
+      expect(f.fixture.requests).toHaveLength(config.retry.modelMaxAttemptsPerCall);
+      expect((await f.store.stateReader.run(f.task.runId)).status).toBe('failed');
+      const state = await f.store.snapshot();
+      await f.store.rebuild();
+      expect(hash((await f.store.snapshot()).state)).toBe(hash(state.state));
+    } finally {
+      await f.close();
+    }
+  });
+});

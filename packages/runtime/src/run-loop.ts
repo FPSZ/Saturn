@@ -1,0 +1,927 @@
+import {
+  BACKGROUND_CONTEXT_PREFIX,
+  isAsyncCoordinatorConfig,
+  isTerminalRunStatus,
+  maxRunTeamWorkers,
+  RuntimeError,
+  validateStartedRun,
+  validateTeamConfig,
+} from '@saturn-universe/core';
+import type {
+  HostCommand,
+  AgentId,
+  AgentSessionId,
+  RunLoop,
+  RunId,
+  CommandId,
+  AgentLoop,
+  AgentInput,
+  AgentResult,
+  MessageId,
+  RuntimeJournal,
+  RuntimeStateReader,
+  ExecutionEnvironmentReader,
+  RunCompletionContext,
+  RunCompletionDecisionKind,
+  RunCompletionPolicy,
+  ToolExecutionReader,
+  EventIntent,
+  SurfaceReader,
+  RunConfig,
+  TeamConfig,
+  Turn,
+  TurnId,
+  RuntimeFailure,
+  RunCheckpoint,
+  WorkerSandboxProfile,
+} from '@saturn-universe/core';
+import type { CommandDependencies } from './command-dependencies.js';
+import { createCommandHandler } from './command-handler.js';
+import { approvalResumeDeadline, driveTeam, extractSpawnTeamCall, type TeamWake } from './team-loop.js';
+import {
+  driveSelectiveSearch,
+  formatSearchResultMessage,
+  hasSearchBudget,
+  searchTokenUsage,
+} from './search-loop.js';
+type PrepareRun = (signal: AbortSignal) => Promise<void>;
+export const defaultCompletionPolicy: RunCompletionPolicy = {
+  decide(state, result) {
+    if (state.status === 'cancelling') return 'cancel';
+    return result.status === 'completed'
+      ? 'complete'
+      : result.status === 'paused'
+        ? 'pause'
+        : result.status === 'interrupted' && result.reason === 'cancelled'
+          ? 'cancel'
+          : 'fail';
+  },
+};
+export function createRunLoop(
+  d: CommandDependencies & {
+    journal: RuntimeJournal;
+    state: RuntimeStateReader;
+    environment: ExecutionEnvironmentReader;
+    agent: AgentLoop &
+      Partial<Pick<ReturnType<typeof import('./agent-loop.js').createAgentLoop>, 'steer' | 'clearSteering'>>;
+    tools: ToolExecutionReader;
+    surface?: SurfaceReader;
+    freezeWorkerConfig?: (
+      mainConfig: RunConfig,
+      team: TeamConfig,
+      id: AgentSessionId,
+      options?: { readonly depth?: number },
+    ) => Promise<RunConfig>;
+    verifyPluginVersions?: (runId: RunId) => Promise<void>;
+    completionPolicy?: RunCompletionPolicy;
+    createCheckpoint?: (input: AgentInput, prior?: RunCheckpoint) => Promise<RunCheckpoint | undefined>;
+    onWorkerStart?: (input: {
+      readonly runId: RunId;
+      readonly memberId: string;
+      readonly agentSessionId: AgentSessionId;
+      readonly parentMemberId?: string;
+      readonly parentAgentSessionId?: AgentSessionId;
+      readonly sandboxProfile?: WorkerSandboxProfile;
+      readonly workSubpath?: string;
+    }) => Promise<void>;
+    onWorkerComplete?: (input: {
+      readonly runId: RunId;
+      readonly memberId: string;
+      readonly agentSessionId: AgentSessionId;
+      readonly parentMemberId?: string;
+      readonly workSubpath?: string;
+      readonly status: 'completed' | 'failed' | 'interrupted';
+    }) => Promise<void>;
+  },
+): RunLoop & {
+  drive(runId: RunId, signal: AbortSignal, prepare?: PrepareRun): Promise<void>;
+  checkPluginVersions(runId: RunId): Promise<void>;
+  resumeAutomatically(runId: RunId, commandId: CommandId): Promise<boolean>;
+  wakeTeam(runId: RunId): Promise<void> | undefined;
+  steer(commandId: CommandId, command: Extract<HostCommand, { type: 'run.steer' }>): Promise<void>;
+  requestCancel(runId: RunId, commandId: CommandId, reason: string): Promise<{ work: Promise<void> }>;
+  drain(): Promise<void>;
+  stop(): Promise<void>;
+} {
+  const handler = createCommandHandler(d);
+  const teamWakes = new Map<RunId, TeamWake>();
+  const pendingCoordinatorSteers = new Map<
+    RunId,
+    Map<CommandId, { readonly commandId: CommandId; readonly content: string }>
+  >();
+  const getPendingCoordinatorSteers = (runId: RunId) => {
+    let map = pendingCoordinatorSteers.get(runId);
+    if (!map) {
+      map = new Map();
+      pendingCoordinatorSteers.set(runId, map);
+    }
+    return map;
+  };
+  const active = new Map<
+    RunId,
+    {
+      work: Promise<void>;
+      controller: AbortController;
+    }
+  >();
+  const cancellations = new Set<Promise<void>>();
+  let stopping = false;
+  async function drive(runId: RunId, signal: AbortSignal, prepare?: PrepareRun): Promise<void> {
+    const existing = active.get(runId);
+    if (existing)
+      return existing.work.then(async () => {
+        const current = await d.state.run(runId);
+        if (current.status === 'running' && !current.pluginBlock && !stopping && !active.has(runId))
+          await drive(runId, new AbortController().signal);
+      });
+    if (stopping) return;
+    const controller = new AbortController();
+    const runSignal = AbortSignal.any([signal, controller.signal]);
+    const work = run(runId, runSignal, prepare)
+      .catch(async (error: unknown) => {
+        if (!(error instanceof RuntimeError) || error.code !== 'PLUGIN_VERSION_UNAVAILABLE') throw error;
+        await recordPluginAvailability(runId, error);
+      })
+      .finally(async () => {
+        active.delete(runId);
+        const state = await d.state.run(runId);
+        if (isTerminalRunStatus(state.status)) {
+          d.agent.clearSteering?.(runId);
+          pendingCoordinatorSteers.delete(runId);
+        }
+      });
+    active.set(runId, { work, controller });
+    return work;
+  }
+  async function recordPluginAvailability(runId: RunId, error?: RuntimeError) {
+    const state = await d.state.run(runId);
+    if (!['created', 'running', 'paused'].includes(state.status)) return;
+    if (state.pluginBlock?.message === error?.message) return;
+    const { route } = await d.environment.load(runId);
+    const scope = { kind: 'run' as const, workspaceId: route.workspaceId, sessionId: route.sessionId, runId };
+    try {
+      await d.journal.append(`run:${runId}:plugin-availability:${state.lastRunSeq}`, [
+        d.journal.event('run.plugin.availability', scope, {
+          block: error ? { code: 'PLUGIN_VERSION_UNAVAILABLE', message: error.message } : null,
+        }),
+      ]);
+    } catch (error) {
+      if (['created', 'running', 'paused'].includes((await d.state.run(runId)).status)) throw error;
+    }
+  }
+  async function checkPluginVersions(runId: RunId) {
+    if (!d.verifyPluginVersions) return;
+    const state = await d.state.run(runId);
+    if (!['created', 'running', 'paused'].includes(state.status)) return;
+    try {
+      await d.verifyPluginVersions(runId);
+    } catch (error) {
+      if (error instanceof RuntimeError && error.code === 'PLUGIN_VERSION_UNAVAILABLE')
+        await recordPluginAvailability(runId, error);
+      throw error;
+    }
+    if (state.pluginBlock) await recordPluginAvailability(runId);
+  }
+  async function run(runId: RunId, signal: AbortSignal, prepare?: PrepareRun): Promise<void> {
+    await checkPluginVersions(runId);
+    await prepare?.(signal);
+    const run = await d.state.run(runId);
+    if (isTerminalRunStatus(run.status)) return;
+    const env = await d.environment.load(runId);
+    if (run.status === 'running' || run.status === 'paused') validateStartedRun(run, env.config.limits);
+    const team = env.config.team;
+    const route = env.route;
+    const mainTurns = (await d.state.turns(runId)).filter(
+      (candidate) => candidate.agentSessionId === route.agentSessionId,
+    );
+    let currentTurn: Turn = mainTurns.at(-1)!;
+    let continuationTurnsUsed = Math.max(0, mainTurns.length - 1);
+    const scope = { kind: 'run' as const, workspaceId: route.workspaceId, sessionId: route.sessionId, runId };
+    if (run.status === 'created') {
+      try {
+        await d.journal.append(`run:${runId}:start`, [
+          d.journal.event('run.started', scope, { startedAt: d.now() }),
+          ...(!team
+            ? [d.journal.event('turn.started', route, { turnId: currentTurn.id, startedAt: d.now() })]
+            : []),
+        ]);
+      } catch (error) {
+        const latest = await d.state.run(runId);
+        if (isTerminalRunStatus(latest.status)) return;
+        if (
+          latest.status !== 'cancelling' ||
+          !(error instanceof RuntimeError) ||
+          !['INVALID_TRANSITION', 'VERSION_CONFLICT', 'PROJECTION_FAILED'].includes(error.code)
+        )
+          throw error;
+      }
+    }
+    let currentInput: AgentInput = {
+      workspaceId: route.workspaceId,
+      sessionId: route.sessionId,
+      runId,
+      agentId: route.agentId,
+      agentSessionId: route.agentSessionId,
+      turnId: currentTurn.id,
+      inputMessageId: currentTurn.inputMessageId,
+    };
+    let teamState = await d.state.team?.(runId);
+    let teamCompleted = false;
+
+    const completionPolicy = d.completionPolicy ?? defaultCompletionPolicy;
+    const maxContinuationTurns =
+      env.config.continuation?.enabled === false ? 0 : (env.config.continuation?.maxTurns ?? 5);
+    let decision: RunCompletionDecisionKind = 'fail';
+    let current = await d.state.run(runId);
+    let finalResult: AgentResult | undefined;
+
+    const admitFollowupTurn = async (key: string, text: string): Promise<boolean> => {
+      const nextOrdinal = currentTurn.ordinal + 1;
+      const nextTurnId = d.id() as TurnId;
+      const nextMessageId = d.id() as MessageId;
+      try {
+        const receipt = await d.journal.append(key, [
+          d.journal.event('turn.queued', route, {
+            turnId: nextTurnId,
+            ordinal: nextOrdinal,
+            inputMessageId: nextMessageId,
+          }),
+          d.journal.event('message.user.added', route, {
+            message: {
+              id: nextMessageId,
+              agentSessionId: route.agentSessionId,
+              runId,
+              turnId: nextTurnId,
+              role: 'user',
+              content: [{ type: 'text', text }],
+            },
+          }),
+        ]);
+        const queued = receipt.events.find((event) => event.type === 'turn.queued')!;
+        currentTurn = {
+          id: queued.payload.turnId,
+          runId,
+          agentSessionId: route.agentSessionId,
+          inputMessageId: queued.payload.inputMessageId,
+          ordinal: queued.payload.ordinal,
+          status: 'queued',
+        };
+        currentInput = {
+          workspaceId: route.workspaceId,
+          sessionId: route.sessionId,
+          runId,
+          agentId: route.agentId,
+          agentSessionId: route.agentSessionId,
+          turnId: currentTurn.id,
+          inputMessageId: currentTurn.inputMessageId,
+        };
+        return true;
+      } catch (error) {
+        const latest = await d.state.run(runId);
+        if (isTerminalRunStatus(latest.status)) return false;
+        if (
+          latest.status === 'cancelling' &&
+          error instanceof RuntimeError &&
+          ['INVALID_TRANSITION', 'VERSION_CONFLICT', 'PROJECTION_FAILED'].includes(error.code)
+        ) {
+          current = latest;
+          decision = 'cancel';
+          return false;
+        }
+        throw error;
+      }
+    };
+
+    const syncLatestMainTurn = async () => {
+      const latestMainTurn = (await d.state.turns(runId))
+        .filter((candidate) => candidate.agentSessionId === route.agentSessionId)
+        .at(-1);
+      if (latestMainTurn) {
+        currentTurn = latestMainTurn;
+        currentInput = {
+          workspaceId: route.workspaceId,
+          sessionId: route.sessionId,
+          runId,
+          agentId: route.agentId,
+          agentSessionId: route.agentSessionId,
+          turnId: currentTurn.id,
+          inputMessageId: currentTurn.inputMessageId,
+        };
+      }
+    };
+
+    while (true) {
+      const shouldDriveTeam = Boolean(teamState && teamState.members.length > 1 && !teamCompleted);
+      let stepResult: AgentResult | undefined;
+      if (shouldDriveTeam) {
+        const wake: TeamWake = { target: new EventTarget(), waiters: new Set() };
+        teamWakes.set(runId, wake);
+        try {
+          stepResult = await driveTeam(
+            {
+              ...d,
+              resumeAutomatically,
+              pendingSteers: getPendingCoordinatorSteers(runId),
+              ...(d.freezeWorkerConfig ? { freezeWorkerConfig: d.freezeWorkerConfig } : {}),
+              ...(d.onWorkerStart ? { onWorkerStart: d.onWorkerStart } : {}),
+              ...(d.onWorkerComplete ? { onWorkerComplete: d.onWorkerComplete } : {}),
+            },
+            scope,
+            signal,
+            wake,
+          );
+        } finally {
+          teamWakes.delete(runId);
+        }
+      } else stepResult = await d.agent.resume(currentInput, signal);
+      if (!stepResult) return;
+      if (shouldDriveTeam) {
+        await syncLatestMainTurn();
+        if (stepResult.status === 'completed') teamCompleted = true;
+      }
+      current = await d.state.run(runId);
+      if (isTerminalRunStatus(current.status)) return;
+
+      const surface =
+        d.surface && stepResult.status === 'completed'
+          ? await d.surface.read(route.agentSessionId)
+          : undefined;
+
+      const spawnReq =
+        (!teamState || teamCompleted || teamState.members.length === 1) &&
+        surface &&
+        stepResult.status === 'completed' &&
+        current.status === 'running' &&
+        !signal.aborted
+          ? extractSpawnTeamCall(surface, currentInput.turnId)
+          : undefined;
+
+      if (spawnReq) {
+        let spawnedTeam: TeamConfig | undefined;
+        let validationError: string | undefined;
+        try {
+          const byId = new Map(spawnReq.team.members.map((member) => [member.id, member]));
+          const normalizedMembers = spawnReq.team.members.map((member) => {
+            if (member.workSubpath !== undefined || member.parent === 'main') return member;
+            const parentSubpath = byId.get(member.parent)?.workSubpath;
+            return parentSubpath !== undefined ? { ...member, workSubpath: parentSubpath } : member;
+          });
+          if (env.config.modeRef === 'ctf@1' || env.config.modeRef.startsWith('ctf@')) {
+            for (const member of normalizedMembers) {
+              if (member.parent !== 'main') continue;
+              if (typeof member.workSubpath !== 'string' || !member.workSubpath.trim()) {
+                throw new RuntimeError(
+                  'INVALID_TEAM_CONFIG',
+                  `In ctf@1 mode, Depth-1 worker "${member.id}" must provide a non-empty workSubpath`,
+                );
+              }
+            }
+          }
+          const asyncCoordinator = isAsyncCoordinatorConfig(env.config);
+          const rawConcurrency =
+            spawnReq.team.concurrency ??
+            (teamState ? teamState.concurrency : env.config.teamHint?.concurrency);
+          const mergedConcurrency =
+            asyncCoordinator && teamState && rawConcurrency !== undefined
+              ? Math.max(teamState.concurrency, rawConcurrency)
+              : rawConcurrency;
+          const clampedConcurrency =
+            mergedConcurrency !== undefined && env.config.teamMaxConcurrency !== undefined
+              ? Math.min(mergedConcurrency, env.config.teamMaxConcurrency)
+              : mergedConcurrency;
+          const candidate: TeamConfig = {
+            members: normalizedMembers,
+            ...(clampedConcurrency !== undefined ? { concurrency: clampedConcurrency } : {}),
+          };
+          validateTeamConfig(candidate);
+          const historicalIds = new Set(teamState?.tasks.map(({ memberId }) => memberId));
+          const duplicate = candidate.members.find(({ id }) => historicalIds.has(id));
+          if (duplicate)
+            throw new RuntimeError('INVALID_TEAM_CONFIG', `spawn_team reused member ID "${duplicate.id}"`);
+          const maxWorkers = maxRunTeamWorkers(env.config);
+          if (historicalIds.size + candidate.members.length > maxWorkers) {
+            throw new RuntimeError(
+              'INVALID_TEAM_CONFIG',
+              `spawn_team exceeded the Run limit of ${maxWorkers} workers`,
+            );
+          }
+          spawnedTeam = candidate;
+        } catch (error) {
+          validationError = error instanceof Error ? error.message : 'Invalid team configuration';
+        }
+        if (!spawnedTeam) {
+          decision = 'fail';
+          finalResult = {
+            status: 'failed',
+            turnId: currentTurn.id,
+            error: {
+              code: 'INVALID_TEAM_CONFIG',
+              message: validationError ?? 'Invalid team configuration',
+              retryable: false,
+            },
+            usage: current.chargedUsage,
+          };
+          break;
+        }
+
+        const { planner: _planner, teamHint: _teamHint, ...baseConfig } = env.config;
+        const createdAt = d.now();
+        const spawnEvents: EventIntent[] = [
+          d.journal.event('run.team.planned', scope, {
+            plannerAgentSessionId: route.agentSessionId,
+            decision: 'team',
+            reason: spawnReq.reason,
+            team: spawnedTeam,
+          }),
+        ];
+        for (const member of spawnedTeam.members) {
+          const workerAgentId = d.id() as AgentId;
+          const workerAgentSessionId = d.id() as AgentSessionId;
+          const workerConfig = d.freezeWorkerConfig
+            ? await d.freezeWorkerConfig(env.config, spawnedTeam, workerAgentSessionId, { depth: 1 })
+            : { ...baseConfig, team: spawnedTeam, agentDepth: 1 };
+          spawnEvents.push(
+            d.journal.event(
+              'agent.created',
+              { kind: 'workspace', workspaceId: route.workspaceId },
+              {
+                agent: {
+                  id: workerAgentId,
+                  workspaceId: route.workspaceId,
+                  role: 'worker',
+                  defaultScope: 'run',
+                  modeRef: workerConfig.modeRef,
+                  createdAt,
+                },
+              },
+            ),
+            d.journal.event(
+              'agent_session.created',
+              {
+                kind: 'agent_session',
+                workspaceId: route.workspaceId,
+                sessionId: route.sessionId,
+                runId,
+                agentId: workerAgentId,
+                agentSessionId: workerAgentSessionId,
+              },
+              {
+                agentSession: {
+                  id: workerAgentSessionId,
+                  workspaceId: route.workspaceId,
+                  agentId: workerAgentId,
+                  owner: { scope: 'run', sessionId: route.sessionId, runId },
+                  status: 'open',
+                  createdAt,
+                },
+              },
+            ),
+            d.journal.event('run.agent.attached', scope, {
+              membership: {
+                runId,
+                agentId: workerAgentId,
+                agentSessionId: workerAgentSessionId,
+                role: 'worker',
+                teamMemberId: member.id,
+                config: workerConfig,
+              },
+            }),
+          );
+        }
+
+        try {
+          await d.journal.append(`team:${runId}:spawn:${currentTurn.ordinal}`, spawnEvents);
+        } catch (error) {
+          const latest = await d.state.run(runId);
+          if (isTerminalRunStatus(latest.status)) return;
+          if (
+            latest.status === 'cancelling' &&
+            error instanceof RuntimeError &&
+            ['INVALID_TRANSITION', 'VERSION_CONFLICT', 'PROJECTION_FAILED'].includes(error.code)
+          ) {
+            current = latest;
+            decision = 'cancel';
+            finalResult = stepResult;
+            break;
+          }
+          throw error;
+        }
+
+        teamState = await d.state.team?.(runId);
+        teamCompleted = false;
+        continue;
+      }
+
+      const searches =
+        env.config.search?.mode === 'selective' ? ((await d.state.searches?.(runId)) ?? []) : [];
+      const searchId = `execution-t${currentTurn.ordinal}`;
+      const priorSearch = searches.find((tree) => tree.searchId === searchId);
+      const searchesUsed = searches.filter(
+        (tree) => tree.searchId.startsWith('execution-') && tree !== priorSearch,
+      ).length;
+      const completionContext: RunCompletionContext = {
+        runId,
+        agentSessionId: route.agentSessionId,
+        turnId: currentInput.turnId,
+        continuationTurnsUsed,
+        maxContinuationTurns,
+        searchesUsed,
+        config: env.config,
+        ...(surface ? { surface } : {}),
+        ...(teamState?.plan ? { plan: teamState.plan } : {}),
+      };
+      const rawDecision =
+        priorSearch?.trigger === 'stagnation' || priorSearch?.trigger === 'consecutive_failures'
+          ? {
+              kind: 'branch' as const,
+              trigger: priorSearch.trigger,
+              goal: priorSearch.goal,
+              reason: 'Continue the recorded search.',
+            }
+          : await completionPolicy.decide(current, stepResult, completionContext);
+      if (typeof rawDecision === 'string') {
+        decision = rawDecision;
+        finalResult = stepResult;
+        break;
+      }
+      if (rawDecision.kind !== 'continue' && rawDecision.kind !== 'branch') {
+        decision = rawDecision.kind;
+        finalResult = stepResult;
+        break;
+      }
+      if (current.status !== 'running' || signal.aborted || stepResult.status !== 'completed') {
+        decision = current.status === 'cancelling' || signal.aborted ? 'cancel' : 'complete';
+        finalResult = stepResult;
+        break;
+      }
+      let nextInput = rawDecision.input;
+      if (rawDecision.kind === 'branch') {
+        const search = env.config.search;
+        const maxRollouts =
+          (search?.maxRollouts ?? 3) -
+          searches.reduce((count, tree) => count + (tree === priorSearch ? 0 : tree.branches.length), 0);
+        const triggers = search?.triggers ?? ['stagnation', 'consecutive_failures'];
+        const ratio = search?.maxBudgetRatio ?? 0.4;
+        if (
+          search?.mode === 'selective' &&
+          triggers.includes(rawDecision.trigger) &&
+          !searchesUsed &&
+          (priorSearch ||
+            (maxRollouts >= 2 &&
+              hasSearchBudget(current, searchTokenUsage(current), env.config, ratio, Date.parse(d.now()))))
+        ) {
+          try {
+            const result = await driveSelectiveSearch(
+              d,
+              scope,
+              {
+                searchId,
+                trigger: rawDecision.trigger,
+                phase: 'execution',
+                anchorAgentSessionId: route.agentSessionId,
+                anchorTurnId: currentTurn.id,
+                goal: rawDecision.goal,
+                isolation: 'readonly',
+                searchConfig: {
+                  ...search,
+                  maxRollouts,
+                  branchFactor: Math.min(3, Math.max(2, search.branchFactor ?? 2)),
+                },
+                baseConfig: env.config,
+                rootWorkingDirectory: env.workingDirectory,
+                rootWorkingDirectoryUri: d.rootUri,
+                initialHypotheses: rawDecision.hypotheses ?? [],
+              },
+              signal,
+            );
+            if (result.branchSummaries.length) {
+              nextInput = [
+                `${BACKGROUND_CONTEXT_PREFIX}${formatSearchResultMessage(result, 'execution')}`,
+                `Original user goal: ${rawDecision.goal}`,
+                'Use the findings as evidence. Continue working toward the user goal and verify the result.',
+              ].join('\n\n');
+            }
+          } catch (error) {
+            if (!signal.aborted && (await d.state.run(runId)).status !== 'cancelling') throw error;
+          }
+          current = await d.state.run(runId);
+          if (signal.aborted || current.status === 'cancelling') {
+            decision = 'cancel';
+            finalResult = stepResult;
+            break;
+          }
+        }
+        nextInput ??= 'Revisit the unresolved user goal and verify a different approach.';
+      }
+      const admitted = await admitFollowupTurn(
+        `run:${runId}:continue:${currentTurn.ordinal + 1}`,
+        nextInput!,
+      );
+      if (!admitted) {
+        if (isTerminalRunStatus((await d.state.run(runId)).status)) return;
+        finalResult = stepResult;
+        break;
+      }
+      continuationTurnsUsed += 1;
+    }
+
+    if (decision === 'pause' || !finalResult) return;
+    const events: EventIntent[] = [];
+    if (decision === 'complete' && finalResult.status === 'completed')
+      events.push(
+        d.journal.event('run.completed', scope, {
+          resultMessageId: finalResult.finalMessageId,
+          usage: current.chargedUsage,
+        }),
+      );
+    else if (decision === 'cancel') {
+      const searches = (await d.state.searches?.(runId)) ?? [];
+      const branchSessions = new Set(
+        searches
+          .filter(({ status }) => status === 'running')
+          .flatMap(({ branches }) => branches.map(({ agentSessionId }) => agentSessionId)),
+      );
+      if (branchSessions.size) {
+        for (const turn of await d.state.turns(runId)) {
+          if (
+            !branchSessions.has(turn.agentSessionId) ||
+            !['queued', 'running', 'paused'].includes(turn.status)
+          )
+            continue;
+          const { route: branchRoute } = await d.environment.load(runId, turn.agentSessionId);
+          await d.agent.resume(
+            { ...branchRoute, turnId: turn.id, inputMessageId: turn.inputMessageId },
+            AbortSignal.abort(),
+          );
+        }
+        current = await d.state.run(runId);
+      }
+      if (current.status !== 'cancelling')
+        events.push(d.journal.event('run.cancel_requested', scope, { reason: 'Driver cancelled' }));
+      events.push(
+        d.journal.event('run.cancelled', scope, {
+          reason: 'Cancelled',
+          unresolvedCallIds: current.unresolvedCallIds,
+        }),
+      );
+    } else {
+      const error: RuntimeFailure =
+        finalResult.status === 'failed'
+          ? finalResult.error
+          : {
+              code:
+                decision === 'continue'
+                  ? 'NEW_TURN_INPUT_REQUIRED'
+                  : finalResult.status === 'interrupted'
+                    ? finalResult.reason.toUpperCase()
+                    : 'COMPLETION_POLICY',
+              message:
+                decision === 'continue'
+                  ? 'Continuation requires explicit new Turn input'
+                  : 'Run did not complete',
+              retryable: false,
+              ...(finalResult.status === 'interrupted' && finalResult.budget
+                ? { budget: finalResult.budget }
+                : {}),
+            };
+      const checkpoint =
+        !team &&
+        !teamState &&
+        !current.unresolvedCallIds.length &&
+        (error.budget || error.code === 'context_overflow') &&
+        (await d.createCheckpoint?.(currentInput, env.config.checkpoint));
+      events.push(
+        d.journal.event('run.failed', scope, {
+          error: checkpoint ? { ...error, checkpoint } : error,
+          usage: current.chargedUsage,
+        }),
+      );
+    }
+    for (const agentSession of await d.state.ownedAgentSessions(runId))
+      if (
+        agentSession.owner.scope === 'run' &&
+        agentSession.owner.runId === runId &&
+        agentSession.status === 'open'
+      )
+        events.push(
+          d.journal.event(
+            'agent_session.archived',
+            { ...route, agentSessionId: agentSession.id, agentId: agentSession.agentId },
+            { reason: 'run_ended' },
+          ),
+        );
+    try {
+      await d.journal.append(`run:${runId}:terminal`, events);
+    } catch (error) {
+      const latest = await d.state.run(runId);
+      if (isTerminalRunStatus(latest.status)) return;
+      if (
+        latest.status !== 'cancelling' ||
+        !(error instanceof RuntimeError) ||
+        !['INVALID_TRANSITION', 'VERSION_CONFLICT', 'PROJECTION_FAILED'].includes(error.code)
+      )
+        throw error;
+      await d.journal.append(`run:${runId}:terminal`, [
+        d.journal.event('run.cancelled', scope, {
+          reason: 'Cancelled',
+          unresolvedCallIds: latest.unresolvedCallIds,
+        }),
+        ...events.filter((event) => event.type === 'agent_session.archived'),
+      ]);
+    }
+  }
+  async function requestCancel(
+    runId: RunId,
+    commandId: CommandId,
+    reason: string,
+  ): Promise<{ work: Promise<void> }> {
+    const command = { type: 'run.cancel', runId, reason };
+    const previous = await d.journal.receipt(commandId, command);
+    const state = await d.state.run(runId);
+    if (isTerminalRunStatus(state.status)) return { work: Promise.resolve() };
+    if (!previous && state.status !== 'cancelling') {
+      const { route } = await d.environment.load(runId);
+      try {
+        await d.journal.append(
+          commandId,
+          [
+            d.journal.event(
+              'run.cancel_requested',
+              { kind: 'run', workspaceId: route.workspaceId, sessionId: route.sessionId, runId },
+              { reason },
+            ),
+          ],
+          undefined,
+          command,
+        );
+      } catch (error) {
+        const latest = await d.state.run(runId);
+        if (
+          !(error instanceof RuntimeError) ||
+          !['INVALID_TRANSITION', 'VERSION_CONFLICT', 'PROJECTION_FAILED'].includes(error.code) ||
+          (latest.status !== 'cancelling' && !isTerminalRunStatus(latest.status))
+        )
+          throw error;
+      }
+    }
+    active.get(runId)?.controller.abort();
+    const work = drive(runId, new AbortController().signal).then(async () => {
+      // The active driver may have returned a pause just as cancellation committed.
+      if ((await d.state.run(runId)).status === 'cancelling')
+        await drive(runId, new AbortController().signal);
+    });
+    cancellations.add(work);
+    void work.then(
+      () => cancellations.delete(work),
+      () => cancellations.delete(work),
+    );
+    return { work };
+  }
+  async function resumeAutomatically(runId: RunId, commandId: CommandId): Promise<boolean> {
+    return resume(runId, commandId, true);
+  }
+  async function resume(runId: RunId, commandId: CommandId, automatic = false): Promise<boolean> {
+    const command = { type: 'run.resume', runId };
+    if (await d.journal.receipt(commandId, command)) return true;
+    const state = await d.state.run(runId);
+    if (state.status !== 'paused')
+      throw new RuntimeError('INVALID_TRANSITION', 'Only a paused Run can resume');
+    await checkPluginVersions(runId);
+    const { route } = await d.environment.load(runId);
+    const turns = await d.state.turns(runId);
+    const pending = await Promise.all(turns.map((turn) => d.tools.pending(turn.id)));
+    if (
+      pending
+        .flat()
+        .some(
+          (call) =>
+            call.status === 'outcome_unknown' ||
+            call.status === 'running' ||
+            call.approval?.status === 'pending',
+        )
+    )
+      throw new RuntimeError('RUN_BLOCKED', 'Run still has unresolved blockers');
+    if (automatic && (await d.state.resumePreference?.(runId)) !== 'automatic') return false;
+    const team = await d.state.team?.(runId);
+    const blocked = state.blockedTurnIds.slice(
+      0,
+      team && team.members.length > 1 ? team.concurrency : undefined,
+    );
+    const resumedTurns = await Promise.all(
+      blocked.map(async (turnId) => {
+        const blocked = turns.find((turn) => turn.id === turnId)!;
+        const { route } = await d.environment.load(runId, blocked.agentSessionId);
+        const result = team && (await d.state.turnResult(turnId));
+        const deadlineAt =
+          result && result.status === 'paused' && result.reason === 'approval'
+            ? approvalResumeDeadline(blocked, state, d.now())
+            : undefined;
+        return d.journal.event('turn.resumed', route, {
+          turnId,
+          reason: 'user',
+          ...(deadlineAt ? { deadlineAt } : {}),
+        });
+      }),
+    );
+    await d.journal.append(
+      commandId,
+      [
+        ...resumedTurns,
+        d.journal.event(
+          'run.resumed',
+          { kind: 'run', workspaceId: route.workspaceId, sessionId: route.sessionId, runId },
+          { reason: 'user' },
+        ),
+      ],
+      undefined,
+      command,
+    );
+    return true;
+  }
+  return {
+    async submit(input) {
+      const { commandId, ...task } = input;
+      return (await handler.handle(commandId, { type: 'run.submit', input: task })) as {
+        runId: RunId;
+        turnId: import('@saturn-universe/core').TurnId;
+      };
+    },
+    drive,
+    checkPluginVersions,
+    requestCancel,
+    async steer(commandId, command) {
+      const { runId, agentSessionId } = command;
+      const { route } = await d.environment.load(runId, agentSessionId);
+      if (!d.agent.steer)
+        throw new RuntimeError('STEER_UNAVAILABLE', 'Runtime agent does not support steering');
+      try {
+        await d.agent.steer(route.agentSessionId, commandId, command);
+      } catch (error) {
+        if (!(error instanceof RuntimeError) || error.code !== 'STEER_UNAVAILABLE') throw error;
+        const [runState, teamState, mainEnv] = await Promise.all([
+          d.state.run(runId),
+          d.state.team?.(runId) ?? Promise.resolve(null),
+          d.environment.load(runId),
+        ]);
+        const isIdleAsyncMain =
+          runState.status === 'running' &&
+          Boolean(teamState) &&
+          isAsyncCoordinatorConfig(mainEnv.config) &&
+          route.agentSessionId === mainEnv.route.agentSessionId;
+        if (!isIdleAsyncMain) throw error;
+        if (await d.journal.receipt(`steer:${commandId}`, command)) return;
+        const runSteers = getPendingCoordinatorSteers(runId);
+        const existing = runSteers.get(commandId);
+        if (existing && existing.content !== command.content) {
+          throw new RuntimeError('COMMAND_CONFLICT', 'Steering command ID is already in use');
+        }
+        runSteers.set(commandId, { commandId, content: command.content });
+        const wake = teamWakes.get(runId);
+        if (wake) {
+          wake.target.dispatchEvent(new Event('wake'));
+        }
+      }
+    },
+    async cancel(runId: RunId, commandId: CommandId, reason: string) {
+      const { work } = await requestCancel(runId, commandId, reason);
+      await work;
+    },
+    async resume(runId, commandId) {
+      await resume(runId, commandId);
+    },
+    resumeAutomatically,
+    wakeTeam(runId) {
+      const wake = teamWakes.get(runId);
+      if (!wake) return;
+      const checked = new Promise<void>((resolve) => wake.waiters.add(resolve));
+      wake.target.dispatchEvent(new Event('wake'));
+      return checked;
+    },
+    async drain() {
+      await Promise.all([...cancellations, ...[...active.values()].map((item) => item.work)]);
+    },
+    async stop() {
+      stopping = true;
+      for (const [runId, item] of active) {
+        const state = await d.state.run(runId);
+        if (!state.pluginBlock && state.status !== 'cancelling' && !isTerminalRunStatus(state.status)) {
+          const { route } = await d.environment.load(runId);
+          try {
+            await d.journal.append(`shutdown:${runId}:cancel`, [
+              d.journal.event(
+                'run.cancel_requested',
+                { kind: 'run', workspaceId: route.workspaceId, sessionId: route.sessionId, runId },
+                { reason: 'Host shutdown' },
+              ),
+            ]);
+          } catch (error) {
+            const { status } = await d.state.run(runId);
+            if (status !== 'cancelling' && !isTerminalRunStatus(status)) throw error;
+          }
+        }
+        item.controller.abort();
+      }
+      await Promise.all([...cancellations, ...[...active.values()].map((item) => item.work)]);
+    },
+  };
+}

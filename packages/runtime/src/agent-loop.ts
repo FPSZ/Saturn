@@ -1,0 +1,1361 @@
+import {
+  BudgetError,
+  defaultModelTotalTimeoutMs,
+  DEFAULT_SUBAGENT_WALL_TIME_MS,
+  earlierDeadline,
+  isLimited,
+  maxModelReasoningSummaryLength,
+  modelReasoningSummary,
+  modelTokenBudget,
+  reportDiagnostic,
+  resolveSubagentMaxModelAttempts,
+  resolveSubagentWallTimeMs,
+  rewriteModelRequest,
+  RuntimeError,
+  shouldTriggerCompaction,
+  slimModelRequest,
+  validateStartedRun,
+} from '@saturn-universe/core';
+import type {
+  AgentLoop,
+  ContextAssembly,
+  ExecutionEnvironment,
+  AgentExecutionScope,
+  RunConfig,
+  LoggerPort,
+  AgentInput,
+  AgentResult,
+  ExecutionEnvironmentReader,
+  RuntimeStateReader,
+  RuntimeJournal,
+  RuntimeClock,
+  ContextComposer,
+  ModelGateway,
+  ToolExecutor,
+  ToolRegistry,
+  SurfaceReader,
+  ModelRequest,
+  ModelResponse,
+  ModelInvocationOptions,
+  ModelStreamEvent,
+  ModelAttemptState,
+  ModelError,
+  ModelGatewayError,
+  ToolCall,
+  ToolBatchInput,
+  MessageId,
+  StepId,
+  RequestId,
+  Hash,
+  RuntimeFailure,
+  RuntimeHooks,
+  EventIntent,
+  EventId,
+  BudgetUsage,
+  LiveAgentTelemetry,
+  Usage,
+  HostCommand,
+  CommandId,
+  RunId,
+  AgentSessionId,
+} from '@saturn-universe/core';
+import {
+  autoCompactSurface,
+  resolveAutoCompactionOptions,
+  type AutoCompactionOptions,
+} from './compaction.js';
+type LiveAgentState = Omit<LiveAgentTelemetry, 'memberId' | 'agentSessionId' | 'reasoningSummary'>;
+export type LiveAgentUpdate = {
+  [K in keyof LiveAgentState]?: LiveAgentState[K] | undefined;
+} & { readonly reasoningDelta?: string; readonly resetReasoning?: boolean };
+
+export interface AgentLoopDependencies {
+  logger: LoggerPort;
+  environment: ExecutionEnvironmentReader;
+  state: RuntimeStateReader;
+  surface: SurfaceReader;
+  journal: RuntimeJournal;
+  clock: RuntimeClock;
+  composer: ContextComposer;
+  gateway: ModelGateway;
+  hooks?: (config: RunConfig, environment: ExecutionEnvironment) => RuntimeHooks;
+  executor: ToolExecutor;
+  registry: ToolRegistry;
+  hash: Hash;
+  id(): string;
+  random?: () => number;
+  checkpointOnContextPressure?: boolean;
+  autoCompaction?: boolean | AutoCompactionOptions;
+  liveText?: {
+    append(input: AgentInput, delta: Extract<ModelStreamEvent, { type: 'text_delta' }>): void;
+    clear(requestId: RequestId): void;
+  };
+  liveAgents?: {
+    update(input: AgentInput, patch: LiveAgentUpdate): void;
+    clearAgent(input: AgentInput): void;
+  };
+}
+
+export function modelRetryDelayMs(
+  retry: RunConfig['retry'],
+  attempt: number,
+  retryAfterMs: number | undefined,
+  random = Math.random,
+): number {
+  if (retryAfterMs !== undefined) return retryAfterMs;
+  const base = Math.min(retry.maxDelayMs, retry.baseDelayMs * 2 ** (attempt - 1));
+  const sample = Math.max(0, Math.min(1, random()));
+  return Math.min(retry.maxDelayMs, Math.round(base * (0.85 + 0.3 * sample)));
+}
+
+type SteeringCommand = Extract<HostCommand, { type: 'run.steer' }>;
+interface TurnSteering {
+  readonly input: AgentInput;
+  readonly pending: Map<CommandId, SteeringCommand>;
+  accepting: boolean;
+  attempt?: AbortController | undefined;
+}
+
+export function createAgentLoop(d: AgentLoopDependencies) {
+  const steering = new Map<AgentSessionId, TurnSteering>();
+
+  async function execute(input: AgentInput, signal: AbortSignal): Promise<AgentResult> {
+    const previous = steering.get(input.agentSessionId);
+    const turn: TurnSteering = {
+      input,
+      pending: previous?.input.turnId === input.turnId ? previous.pending : new Map(),
+      accepting: !signal.aborted,
+    };
+    steering.set(input.agentSessionId, turn);
+    let result: AgentResult | undefined;
+    try {
+      result = await executeTurn(input, signal, turn);
+      return result;
+    } finally {
+      turn.accepting = false;
+      if (steering.get(input.agentSessionId) === turn && (result?.status !== 'paused' || !turn.pending.size))
+        steering.delete(input.agentSessionId);
+      d.liveAgents?.clearAgent(input);
+    }
+  }
+
+  async function appendSteering(turn: TurnSteering, route: AgentExecutionScope): Promise<void> {
+    for (const [commandId, command] of [...turn.pending]) {
+      await d.journal.append(
+        `steer:${commandId}`,
+        [
+          d.journal.event('message.user.added', route, {
+            steering: true,
+            message: {
+              id: d.id() as MessageId,
+              agentSessionId: route.agentSessionId,
+              runId: route.runId,
+              turnId: turn.input.turnId,
+              role: 'user',
+              content: [{ type: 'text', text: command.content }],
+            },
+          }),
+        ],
+        undefined,
+        command,
+      );
+      turn.pending.delete(commandId);
+    }
+  }
+
+  async function executeTurn(
+    input: AgentInput,
+    signal: AbortSignal,
+    steering: TurnSteering,
+  ): Promise<AgentResult> {
+    const env = await d.environment.load(input.runId, input.agentSessionId);
+    const { route, config } = env;
+    const previous = await d.state.turnResult(input.turnId);
+    if (previous && previous.status !== 'paused') return previous;
+    const entry = await d.state.run(input.runId);
+    if (entry.status === 'cancelling' || signal.aborted) return interrupt(input, 'cancelled');
+    const hooks = d.hooks?.(config, env);
+    const startedRun = validateStartedRun(entry, config.limits);
+    let turn = await d.state.turn(input.turnId);
+    if (turn.status === 'queued' && (await d.state.run(input.runId)).status === 'running') {
+      await d.journal.append(`turn:${input.turnId}:start`, [
+        d.journal.event('turn.started', route, { turnId: input.turnId, startedAt: d.clock.now() }),
+      ]);
+      turn = await d.state.turn(input.turnId);
+    }
+    if (d.liveAgents)
+      d.liveAgents.update(input, {
+        phase: 'idle',
+        stepCount: (await d.state.steps(input.turnId)).at(-1)?.ordinal ?? 0,
+      });
+    const deadlineAt = earlierDeadline(startedRun.deadlineAt, turn.deadlineAt);
+    const subagentWall = resolveSubagentWallTimeMs(config.limits);
+    const limitWallTimeMs =
+      turn.deadlineAt && isLimited(subagentWall)
+        ? subagentWall
+        : isLimited(config.limits.wallTimeMs)
+          ? config.limits.wallTimeMs
+          : undefined;
+    let lastWireRequest: ModelRequest | undefined;
+    const turnStartedAtMs = Date.parse(d.clock.now());
+    let softCheckpointCount = 0;
+    while (true) {
+      const run = await d.state.run(input.runId);
+      if (run.status === 'cancelling' || signal.aborted) return interrupt(input, 'cancelled');
+      if (deadlineAt && Date.parse(d.clock.now()) >= Date.parse(deadlineAt))
+        return interrupt(input, 'timeout', elapsedBudget(limitWallTimeMs, deadlineAt));
+      turn = await d.state.turn(input.turnId);
+      if (turn.status === 'paused') {
+        const paused = await d.state.turnResult(turn.id);
+        if (paused?.status === 'paused') return paused;
+        continue;
+      }
+      const attempts = await d.state.modelAttempts(input.turnId);
+      const last = attempts.at(-1);
+      if (last?.status === 'requested') {
+        await failAttempt(input, last, {
+          code: 'response_not_committed',
+          message: 'Uncommitted model response after recovery',
+          retryable: true,
+          outcomeUnknown: true,
+        });
+        continue;
+      }
+      if (last?.status === 'responded') {
+        const result = await consumePreviousResponse(input, signal, last, route, steering);
+        if (result) return result;
+      }
+      if (steering.pending.size) {
+        if (signal.aborted || (await d.state.run(input.runId)).status === 'cancelling')
+          return interrupt(input, 'cancelled');
+        try {
+          await appendSteering(steering, route);
+        } catch (error) {
+          if (signal.aborted || (await d.state.run(input.runId)).status === 'cancelling')
+            return interrupt(input, 'cancelled');
+          throw error;
+        }
+        if (steering.pending.size) continue;
+      }
+      const state = await d.state.run(input.runId);
+      const isSubagentTurn = Boolean(
+        turn.deadlineAt || env.membership?.role === 'worker' || env.membership?.searchBranchId !== undefined,
+      );
+      const softCheckpointMs = config.workerSoftCheckpointMs;
+      if (
+        state.status === 'running' &&
+        turn.status === 'running' &&
+        isSubagentTurn &&
+        (config.agentDepth ?? 1) === 1 &&
+        softCheckpointMs !== undefined &&
+        softCheckpointMs > 0
+      ) {
+        const elapsedMs = Date.parse(d.clock.now()) - turnStartedAtMs;
+        if (elapsedMs >= softCheckpointMs * (softCheckpointCount + 1)) {
+          softCheckpointCount += 1;
+          const elapsedMin = Math.max(1, Math.round(elapsedMs / 60_000));
+          try {
+            await d.journal.append(`turn:${input.turnId}:soft-checkpoint:${softCheckpointCount}`, [
+              d.journal.event('message.user.added', route, {
+                steering: true,
+                message: {
+                  id: d.id() as MessageId,
+                  agentSessionId: route.agentSessionId,
+                  runId: route.runId,
+                  turnId: input.turnId,
+                  role: 'user',
+                  content: [
+                    {
+                      type: 'text',
+                      text: `[Soft Checkpoint · ${elapsedMin}m elapsed] Pause briefly to persist verified facts/hypotheses into the challenge ledger (\`ctf_record_fact\` / \`ctf_record_hypothesis\`). If you hit a heavy sub-problem you can isolate cleanly, consider spawning a focused Depth-2 Helper via \`spawn_team\`; if holding an unused remote container lease while analyzing offline, call \`ctf_platform_instance(action="stop")\`. If you have made no new verified progress (no new \`ctf_record_fact\` or distinct exploit primitive) since the previous checkpoint, do NOT continue open-ended trial-and-error: persist exact dead ends to the ledger, release any remote lease, mark the challenge \`blocked\` on the board, and return a concise summary immediately so the Coordinator can reallocate the slot.`,
+                    },
+                  ],
+                },
+              }),
+            ]);
+          } catch (error) {
+            d.logger.info(
+              {
+                runId: input.runId,
+                turnId: input.turnId,
+                code: error instanceof RuntimeError ? error.code : 'SOFT_CHECKPOINT_SKIPPED',
+                error: error instanceof Error ? error.message : String(error),
+              },
+              'Skipped non-fatal worker soft checkpoint reminder',
+            );
+          }
+        }
+      }
+      const subagentMaxAttempts = isSubagentTurn ? resolveSubagentMaxModelAttempts(config.limits) : 0;
+      const counters: BudgetUsage[] = [
+        ...(isLimited(config.limits.maxModelAttempts)
+          ? [
+              {
+                resource: 'modelAttempts' as const,
+                used: state.modelAttempts,
+                max: config.limits.maxModelAttempts,
+              },
+            ]
+          : []),
+        ...(isLimited(subagentMaxAttempts)
+          ? [{ resource: 'modelAttempts' as const, used: attempts.length, max: subagentMaxAttempts }]
+          : []),
+        ...(isLimited(config.limits.maxSteps)
+          ? [{ resource: 'steps' as const, used: state.stepsStarted, max: config.limits.maxSteps }]
+          : []),
+        ...(isLimited(config.limits.maxTotalTokens)
+          ? [modelTokenBudget(state, config.limits.maxTotalTokens)]
+          : []),
+      ];
+      const exhausted = counters.find(({ used, max }) => used >= max);
+      if (exhausted) return interrupt(input, 'limit', exhausted);
+      const planned = await planRequest(
+        input,
+        signal,
+        route,
+        config,
+        attempts,
+        deadlineAt,
+        limitWallTimeMs,
+        state.reservedTokens,
+        hooks,
+        lastWireRequest,
+      );
+      if (!planned) continue;
+      if ('status' in planned) return planned;
+      if (deadlineAt && Date.parse(d.clock.now()) >= Date.parse(deadlineAt))
+        return interrupt(input, 'timeout', elapsedBudget(limitWallTimeMs, deadlineAt));
+      const request = planned;
+      lastWireRequest = request;
+      if (isLimited(config.limits.maxTotalTokens)) {
+        const budget = modelTokenBudget(
+          state,
+          config.limits.maxTotalTokens,
+          request.budget.reservedTotalTokens,
+        );
+        if (budget.required! > budget.max) return interrupt(input, 'limit', budget);
+      }
+      try {
+        if (steering.pending.size) continue;
+        const result = await runModelAttempt(
+          input,
+          signal,
+          env,
+          request,
+          deadlineAt,
+          limitWallTimeMs,
+          steering,
+        );
+        if (result) return result;
+      } finally {
+        steering.attempt = undefined;
+        if (config.streamText) d.liveText?.clear(request.id);
+      }
+    }
+  }
+
+  async function consumePreviousResponse(
+    input: AgentInput,
+    signal: AbortSignal,
+    last: Extract<ModelAttemptState, { status: 'responded' }>,
+    route: AgentExecutionScope,
+    steering: TurnSteering,
+  ): Promise<AgentResult | undefined> {
+    if (last.response.finishReason === 'length')
+      return interrupt(input, 'limit', {
+        resource: 'modelOutput',
+        used: last.response.usage.outputTokens,
+        max: last.request.maxOutputTokens,
+      });
+    if (last.response.finishReason === 'content_filter')
+      return failTurn(input, {
+        code: 'CONTENT_FILTER',
+        message: 'Model output was filtered',
+        retryable: false,
+      });
+    if (last.response.toolCalls.length) {
+      const group: ToolBatchInput = {
+        runId: input.runId,
+        turnId: input.turnId,
+        agentSessionId: input.agentSessionId,
+        assistantMessageId: last.assistant.id,
+        signal,
+        ...(d.liveAgents && {
+          onToolWaiting(currentTool: string, lastActivityAt: string) {
+            d.liveAgents?.update(input, {
+              phase: 'tool',
+              currentTool: `${currentTool} (queued)`,
+              lastActivityAt,
+            });
+          },
+          onToolStarted(currentTool: string, stepCount: number, lastActivityAt: string) {
+            d.liveAgents?.update(input, { phase: 'tool', currentTool, stepCount, lastActivityAt });
+          },
+        }),
+      };
+      const result = await d.executor.executeBatch(group);
+      d.liveAgents?.update(input, { phase: 'idle', lastActivityAt: d.clock.now() });
+      if (signal.aborted || (await d.state.run(input.runId)).status === 'cancelling')
+        return interrupt(input, 'cancelled');
+      if (result.status === 'paused')
+        return { status: 'paused', turnId: input.turnId, reason: result.reason };
+      if (result.status === 'cancelled') return interrupt(input, 'cancelled');
+      if (result.status === 'interrupted') return interrupt(input, result.reason, result.budget);
+      const spawnCallIds = new Set(
+        last.assistant.toolCalls.filter((call) => call.toolName === 'spawn_team').map((call) => call.id),
+      );
+      if (spawnCallIds.size > 0 && !steering.pending.size) {
+        const surface = await d.surface.read(input.agentSessionId);
+        const settledSpawnTeam = surface.items.some((item) => {
+          if (
+            !item.active ||
+            item.message.role !== 'tool' ||
+            item.message.turnId !== input.turnId ||
+            !spawnCallIds.has(item.message.result.toolCallId)
+          )
+            return false;
+          const outcome = item.message.result.outcome;
+          return (
+            outcome.status === 'success' &&
+            Boolean(outcome.data) &&
+            typeof outcome.data === 'object' &&
+            !Array.isArray(outcome.data) &&
+            (outcome.data as Record<string, unknown>).kind === 'spawn_team'
+          );
+        });
+        if (settledSpawnTeam) {
+          const usage = (await d.state.run(input.runId)).chargedUsage;
+          if (steering.pending.size) return;
+          steering.accepting = false;
+          const completed: AgentResult = {
+            status: 'completed',
+            turnId: input.turnId,
+            finalMessageId: last.assistant.id,
+            usage,
+          };
+          await d.journal.append(`turn:${input.turnId}:completed`, [
+            d.journal.event('turn.completed', route, {
+              turnId: input.turnId,
+              finalMessageId: last.assistant.id,
+              usage,
+            }),
+          ]);
+          return completed;
+        }
+      }
+    } else if (last.response.turnDisposition === 'final') {
+      const usage = (await d.state.run(input.runId)).chargedUsage;
+      if (steering.pending.size) return;
+      steering.accepting = false;
+      const result: AgentResult = {
+        status: 'completed',
+        turnId: input.turnId,
+        finalMessageId: last.assistant.id,
+        usage,
+      };
+      await d.journal.append(`turn:${input.turnId}:completed`, [
+        d.journal.event('turn.completed', route, {
+          turnId: input.turnId,
+          finalMessageId: last.assistant.id,
+          usage,
+        }),
+      ]);
+      return result;
+    }
+  }
+
+  async function planRequest(
+    input: AgentInput,
+    signal: AbortSignal,
+    route: AgentExecutionScope,
+    config: RunConfig,
+    attempts: readonly ModelAttemptState[],
+    deadlineAt: string | undefined,
+    limitWallTimeMs: number | undefined,
+    reservedTokens: number,
+    hooks: RuntimeHooks | undefined,
+    previousWireRequest: ModelRequest | undefined,
+  ): Promise<ModelRequest | AgentResult | undefined> {
+    const last = attempts.at(-1);
+    const autoCompactOpts = resolveAutoCompactionOptions(d.autoCompaction);
+    const maxOverflowCompactionRecoveries = 2;
+    let request: ModelRequest;
+    try {
+      const retryPrevious =
+        last?.status === 'failed' &&
+        last.error.code !== 'steered' &&
+        !(await d.surface.read(input.agentSessionId)).items.some(
+          (item) =>
+            item.orderSeq > last.request.context.surfaceSeq &&
+            item.message.turnId === input.turnId &&
+            item.message.role === 'user',
+        );
+      if (retryPrevious) {
+        if (!last.error.retryable || last.request.attempt >= config.retry.modelMaxAttemptsPerCall)
+          return failTurn(input, { code: last.error.code, message: last.error.message, retryable: false });
+        const safeOverflow =
+          last.error.code === 'context_overflow' &&
+          last.request.attempt === 1 &&
+          !attempts.some((attempt) => attempt.status === 'responded');
+        const callGroupOverflowCount =
+          last.error.code === 'context_overflow'
+            ? attempts.filter(
+                (attempt) =>
+                  attempt.request.callGroupId === last.request.callGroupId &&
+                  attempt.status === 'failed' &&
+                  attempt.error.code === 'context_overflow',
+              ).length
+            : 0;
+        const canRecoverOverflowByCompaction =
+          last.error.code === 'context_overflow' &&
+          !safeOverflow &&
+          autoCompactOpts.enabled &&
+          callGroupOverflowCount <= maxOverflowCompactionRecoveries;
+        if (last.error.code === 'context_overflow' && !safeOverflow && !canRecoverOverflowByCompaction)
+          return failTurn(input, { code: last.error.code, message: last.error.message, retryable: false });
+
+        const retryDelay = () =>
+          Math.max(0, Date.parse(last.retryAt ?? d.clock.now()) - Date.parse(d.clock.now()));
+        const retryExceedsDeadline = (delayMs: number) => {
+          if (!deadlineAt) return false;
+          const remainingMs = Date.parse(deadlineAt) - Date.parse(d.clock.now());
+          if (delayMs < remainingMs) return false;
+          d.logger.info(
+            {
+              runId: input.runId,
+              turnId: input.turnId,
+              requestId: last.request.id,
+              phase: last.error.details?.phase ?? null,
+              reason: 'retry_delay_reaches_deadline',
+              delayMs,
+              remainingMs,
+              deadlineAt,
+              retryAfterMs: last.error.retryAfterMs ?? null,
+            },
+            'Model retry stopped because the required delay reaches the Run or Turn deadline',
+          );
+          return true;
+        };
+        const initialDelay = retryDelay();
+        if (deadlineAt && retryExceedsDeadline(initialDelay))
+          return interrupt(input, 'timeout', elapsedBudget(limitWallTimeMs, deadlineAt, initialDelay));
+
+        let compactedForOverflow = false;
+        if (canRecoverOverflowByCompaction) {
+          const contextWindow = await d.gateway
+            .describe(config.model)
+            .then((info) => info.capabilities.contextWindow)
+            .catch(() => undefined);
+          if (contextWindow !== undefined) {
+            const outcome = await autoCompactSurface(
+              {
+                surface: d.surface,
+                state: d.state,
+                journal: d.journal,
+                gateway: d.gateway,
+                hash: d.hash,
+                id: d.id,
+                logger: d.logger,
+              },
+              {
+                route,
+                turnId: input.turnId,
+                config,
+                contextWindow,
+                signal,
+                options: autoCompactOpts,
+              },
+            );
+            compactedForOverflow = outcome.compacted;
+          }
+          if (!compactedForOverflow)
+            return failTurn(input, { code: last.error.code, message: last.error.message, retryable: false });
+        }
+
+        const delay = retryDelay();
+        if (deadlineAt && retryExceedsDeadline(delay))
+          return interrupt(input, 'timeout', elapsedBudget(limitWallTimeMs, deadlineAt, delay));
+        const now = d.clock.now();
+        d.liveAgents?.update(input, {
+          phase: 'retrying',
+          requestStartedAt: now,
+          lastActivityAt: now,
+          retryAttempt: last.request.attempt + 1,
+          retryMaxAttempts: config.retry.modelMaxAttemptsPerCall,
+        });
+        try {
+          let remaining = delay;
+          while (remaining > 0) {
+            // Node timers overflow above the signed 32-bit limit.
+            const interval = Math.min(remaining, 2_147_483_647);
+            await d.clock.delay(interval, signal);
+            remaining -= interval;
+          }
+        } catch {
+          return interrupt(input, 'cancelled');
+        }
+        const surface = await d.surface.read(input.agentSessionId);
+        const fullPrevious = previousWireRequest?.id === last.request.id ? previousWireRequest : undefined;
+        const surfaceWasCompacted =
+          compactedForOverflow || (surface.lastCompactionSeq ?? 0) > last.request.context.surfaceSeq;
+        if (safeOverflow || surfaceWasCompacted) {
+          const assembly = surfaceWasCompacted
+            ? await d.composer.assemble({ ...input, config, signal })
+            : await d.composer.rebuildAfterOverflow(
+                { ...input, config, signal },
+                fullPrevious ?? last.request,
+              );
+          request = {
+            ...last.request,
+            id: d.id() as RequestId,
+            attempt: last.request.attempt + 1,
+            retryOf: last.request.id,
+            binding: assembly.binding,
+            messages: assembly.messages,
+            responses: assembly.responses,
+            tools: assembly.tools,
+            maxOutputTokens: assembly.outputReserve,
+            budget: {
+              estimatedInputTokens: assembly.estimate.inputTokens,
+              reservedTotalTokens: assembly.estimate.inputTokens + assembly.outputReserve,
+              accuracy: assembly.estimate.accuracy,
+            },
+            context: {
+              surfaceSeq: assembly.surfaceSeq,
+              selectedMessageIds: assembly.selectedMessageIds,
+              assemblyHash: assembly.assemblyHash,
+              providerVersions: assembly.providerVersions,
+            },
+          };
+        } else if (fullPrevious) {
+          request = {
+            ...fullPrevious,
+            id: d.id() as RequestId,
+            attempt: last.request.attempt + 1,
+            retryOf: last.request.id,
+            context: { ...last.request.context, surfaceSeq: surface.lastStreamSeq },
+          };
+        } else {
+          const assembly = await d.composer.assemble({ ...input, config, signal });
+          request = {
+            ...last.request,
+            id: d.id() as RequestId,
+            attempt: last.request.attempt + 1,
+            retryOf: last.request.id,
+            binding: assembly.binding,
+            messages: assembly.messages,
+            responses: assembly.responses,
+            tools: assembly.tools,
+            context: { ...last.request.context, surfaceSeq: surface.lastStreamSeq },
+          };
+        }
+      } else {
+        const lastResponded = [...attempts]
+          .reverse()
+          .find(
+            (attempt): attempt is Extract<ModelAttemptState, { status: 'responded' }> =>
+              attempt.status === 'responded',
+          );
+        const lastReportedInput = lastResponded?.response.usage.inputTokens;
+
+        let assembly: ContextAssembly | undefined;
+        let initialContextError: unknown;
+        try {
+          assembly = await d.composer.assemble({ ...input, config, signal });
+        } catch (error) {
+          if (
+            autoCompactOpts.enabled &&
+            error instanceof BudgetError &&
+            ['CONTEXT_BUDGET_EXCEEDED', 'CONTINUATION_BUDGET_EXCEEDED'].includes(error.code)
+          ) {
+            initialContextError = error;
+          } else {
+            throw error;
+          }
+        }
+
+        const initialEstimatedInput = assembly?.estimate.inputTokens;
+        const contextWindow =
+          assembly?.contextWindow ??
+          (await d.gateway
+            .describe(config.model)
+            .then((info) => info.capabilities.contextWindow)
+            .catch(() => undefined));
+
+        const needsCompaction =
+          autoCompactOpts.enabled &&
+          contextWindow !== undefined &&
+          (assembly === undefined ||
+            shouldTriggerCompaction(
+              Math.max(assembly.estimate.inputTokens, lastReportedInput ?? 0),
+              contextWindow,
+              autoCompactOpts,
+            ));
+
+        if (needsCompaction && contextWindow !== undefined) {
+          // Stage 1: Model-free Tool Result Pruner
+          let prunedAssembly: ContextAssembly | undefined;
+          try {
+            prunedAssembly = await d.composer.assemble({ ...input, config, signal, pruneToolResults: true });
+            if (!assembly || prunedAssembly.estimate.inputTokens < assembly.estimate.inputTokens) {
+              assembly = prunedAssembly;
+            }
+          } catch (error) {
+            if (
+              !(
+                error instanceof BudgetError &&
+                ['CONTEXT_BUDGET_EXCEEDED', 'CONTINUATION_BUDGET_EXCEEDED'].includes(error.code)
+              )
+            ) {
+              throw error;
+            }
+          }
+
+          const prunedSavings =
+            initialEstimatedInput !== undefined && assembly !== undefined
+              ? Math.max(0, initialEstimatedInput - assembly.estimate.inputTokens)
+              : 0;
+          const effectivePostPruneTokens =
+            assembly === undefined
+              ? undefined
+              : Math.max(assembly.estimate.inputTokens, (lastReportedInput ?? 0) - prunedSavings);
+
+          // Re-measure pressure after Stage 1 Pruner; only run Stage 2 if still over threshold.
+          const stillOverThreshold =
+            effectivePostPruneTokens === undefined ||
+            shouldTriggerCompaction(effectivePostPruneTokens, contextWindow, autoCompactOpts);
+          if (stillOverThreshold) {
+            // Stage 2: Threshold-triggered auto-compaction (supports active turn closed step prefix).
+            const outcome = await autoCompactSurface(
+              {
+                surface: d.surface,
+                state: d.state,
+                journal: d.journal,
+                gateway: d.gateway,
+                hash: d.hash,
+                id: d.id,
+                logger: d.logger,
+              },
+              {
+                route,
+                turnId: input.turnId,
+                config,
+                contextWindow,
+                signal,
+                options: autoCompactOpts,
+              },
+            );
+            if (outcome.compacted) {
+              assembly = await d.composer.assemble({ ...input, config, signal });
+            }
+          }
+        }
+
+        if (!assembly)
+          throw initialContextError ?? new RuntimeError('CONTEXT_FAILED', 'Context could not be assembled');
+
+        if (
+          d.checkpointOnContextPressure &&
+          !config.team &&
+          !config.planner &&
+          assembly.windowInputTokens !== undefined &&
+          assembly.responses.decision.kind === 'append' &&
+          attempts.filter((attempt) => attempt.status === 'responded' && attempt.response.toolCalls.length)
+            .length >= 2 &&
+          assembly.estimate.inputTokens >= Math.ceil(assembly.windowInputTokens * 0.8)
+        )
+          throw new BudgetError('CONTEXT_CHECKPOINT', {
+            resource: 'context',
+            used: assembly.estimate.inputTokens,
+            max: assembly.windowInputTokens,
+          });
+        const id = d.id() as RequestId;
+        request = {
+          id,
+          callGroupId: id,
+          attempt: 1,
+          agentSessionId: input.agentSessionId,
+          runId: input.runId,
+          turnId: input.turnId,
+          model: assembly.model,
+          binding: assembly.binding,
+          messages: assembly.messages,
+          responses: assembly.responses,
+          responsesOptions: config.responses,
+          tools: assembly.tools,
+          output: { kind: 'text' },
+          maxOutputTokens: assembly.outputReserve,
+          budget: {
+            estimatedInputTokens: assembly.estimate.inputTokens,
+            reservedTotalTokens: assembly.estimate.inputTokens + assembly.outputReserve,
+            accuracy: assembly.estimate.accuracy,
+          },
+          context: {
+            surfaceSeq: assembly.surfaceSeq,
+            selectedMessageIds: assembly.selectedMessageIds,
+            assemblyHash: assembly.assemblyHash,
+            providerVersions: assembly.providerVersions,
+          },
+        };
+      }
+      if (hooks?.beforeModelRequest) {
+        const rewritten = await rewriteModelRequest(request, hooks.beforeModelRequest);
+        if (rewritten !== request) {
+          if (!d.gateway.validateRequest)
+            throw new RuntimeError(
+              'MODEL_REQUEST_VALIDATOR_REQUIRED',
+              'Rewritten request requires validation',
+            );
+          await d.gateway.validateRequest(rewritten);
+          request = rewritten;
+        }
+        if (signal.aborted) return interrupt(input, 'cancelled');
+      }
+    } catch (error) {
+      if (signal.aborted) return interrupt(input, 'cancelled');
+      if (error instanceof RuntimeError && error.code === 'PLUGIN_VERSION_UNAVAILABLE') throw error;
+      if (error instanceof RuntimeError && error.code === 'RUN_BUDGET_EXCEEDED') {
+        if (config.team && (reservedTokens || (await d.state.run(input.runId)).reservedTokens)) {
+          await waitForBudget(signal);
+          return;
+        }
+        return interrupt(input, 'limit', error instanceof BudgetError ? error.budget : undefined);
+      }
+      reportDiagnostic(d.logger, error, d.id(), 'CONTEXT_FAILED', {
+        runId: input.runId,
+        turnId: input.turnId,
+      });
+      const modelError = (error as ModelGatewayError)?.error;
+      return failTurn(input, {
+        code: modelError?.code ?? (error instanceof RuntimeError ? error.code : 'CONTEXT_FAILED'),
+        message:
+          modelError?.message ??
+          (error instanceof RuntimeError ? error.message : 'Context could not be assembled'),
+        retryable: false,
+        ...(error instanceof BudgetError ? { budget: error.budget } : {}),
+      });
+    }
+    return request;
+  }
+
+  async function runModelAttempt(
+    input: AgentInput,
+    signal: AbortSignal,
+    env: ExecutionEnvironment,
+    request: ModelRequest,
+    deadlineAt: string | undefined,
+    limitWallTimeMs: number | undefined,
+    steering: TurnSteering,
+  ): Promise<AgentResult | undefined> {
+    const { route, config } = env;
+    const stepId = d.id() as StepId;
+    let requestedEventId: EventId;
+    let stepCount: number | undefined;
+    try {
+      const started = await d.journal.append(
+        `request:${request.id}:start`,
+        (ordinal) => [
+          d.journal.event('step.started', route, {
+            step: { id: stepId, turnId: input.turnId, ordinal, kind: 'model', status: 'running' },
+          }),
+          d.journal.event('model.requested', route, { stepId, request: slimModelRequest(request) }),
+        ],
+        input.turnId,
+      );
+      requestedEventId = started.events[1]!.id;
+      const step = started.events[0];
+      if (step?.type === 'step.started') stepCount = step.payload.step.ordinal;
+    } catch (error) {
+      const current = await d.state.run(input.runId);
+      if (current.status === 'cancelling' || signal.aborted) return interrupt(input, 'cancelled');
+      if (deadlineAt && Date.parse(d.clock.now()) >= Date.parse(deadlineAt))
+        return interrupt(input, 'timeout', elapsedBudget(limitWallTimeMs, deadlineAt));
+      if (
+        (config.team || env.membership?.searchBranchId !== undefined) &&
+        error instanceof RuntimeError &&
+        error.code === 'RUN_BUDGET_EXCEEDED'
+      ) {
+        if (
+          (isLimited(config.limits.maxModelAttempts) &&
+            current.modelAttempts >= config.limits.maxModelAttempts) ||
+          (isLimited(config.limits.maxSteps) && current.stepsStarted >= config.limits.maxSteps)
+        )
+          return interrupt(input, 'limit');
+        if (isLimited(config.limits.maxTotalTokens)) {
+          const budget = modelTokenBudget(current, config.limits.maxTotalTokens);
+          if (budget.used >= budget.max) return interrupt(input, 'limit', budget);
+        }
+        // Another member reserved or charged tokens after this request was composed.
+        // Rebuild against current usage or let the competing reservation settle first.
+        if (current.reservedTokens) await waitForBudget(signal);
+        return;
+      }
+      if (
+        error instanceof RuntimeError &&
+        ['VERSION_CONFLICT', 'INVALID_TRANSITION'].includes(error.code) &&
+        ((await d.surface.read(input.agentSessionId)).lastCompactionSeq ?? 0) > request.context.surfaceSeq
+      )
+        return; // A concurrent compaction won admission. The loop rebuilds from the new Surface.
+      throw error;
+    }
+    let response: ModelResponse;
+    let modelContextWindow: number | undefined;
+    let firstTokenMs: number | undefined;
+    const observation: { reasoningSummary?: string; usage?: Usage } = {};
+    const attemptStartMs = performance.now();
+    const attempt = new AbortController();
+    steering.attempt = attempt;
+    if (steering.pending.size) attempt.abort();
+    const settleSteeredAttempt = () =>
+      failAttempt(
+        input,
+        { request, stepId, status: 'requested' },
+        {
+          code: 'steered',
+          message: 'Superseded by user steering',
+          retryable: false,
+          outcomeUnknown: false,
+        },
+        observation.usage ? { usage: observation.usage } : undefined,
+        attemptStartMs,
+      );
+    try {
+      attempt.signal.throwIfAborted();
+      const modelInfo = await d.gateway.describe(request.model);
+      attempt.signal.throwIfAborted();
+      modelContextWindow = modelInfo.capabilities.contextWindow;
+      const streaming = config.streamText && modelInfo.capabilities.streaming;
+      const now = d.clock.now();
+      const remainingMs = deadlineAt ? Date.parse(deadlineAt) - Date.parse(now) : Infinity;
+      if (deadlineAt && remainingMs <= 0)
+        return interrupt(input, 'timeout', elapsedBudget(limitWallTimeMs, deadlineAt));
+      const { limits } = config;
+      const idleMs = limits.streamIdleTimeoutMs ?? limits.modelTimeoutMs;
+      const totalMs =
+        limits.requestTotalTimeoutMs ??
+        defaultModelTotalTimeoutMs(
+          Math.max(idleMs, limits.modelTimeoutMs),
+          request.responsesOptions.reasoning?.effort,
+        );
+      const invocation: ModelInvocationOptions = {
+        signal: AbortSignal.any([signal, attempt.signal]),
+        timeoutMs: limits.modelTimeoutMs,
+        streamIdleTimeoutMs: idleMs,
+        requestTotalTimeoutMs: totalMs,
+        ...(deadlineAt ? { deadlineTimeoutMs: remainingMs } : {}),
+      };
+      d.liveAgents?.update(input, {
+        phase: 'thinking',
+        ...(stepCount !== undefined ? { stepCount } : {}),
+        requestStartedAt: now,
+        lastActivityAt: now,
+        resetReasoning: true,
+        requestId: request.id,
+        contextWindow: modelContextWindow,
+        retryAttempt: request.attempt > 1 ? request.attempt : undefined,
+        retryMaxAttempts: request.attempt > 1 ? config.retry.modelMaxAttemptsPerCall : undefined,
+      });
+      if (streaming) {
+        const streamed = await streamResponse(input, request, invocation, observation, modelContextWindow);
+        response = streamed.response;
+        firstTokenMs = streamed.firstTokenMs;
+      } else {
+        response = await d.gateway.execute(request, invocation);
+      }
+    } catch (error) {
+      if (attempt.signal.aborted && !signal.aborted) {
+        await settleSteeredAttempt();
+        return;
+      }
+      const failure =
+        (error as ModelGatewayError)?.error ??
+        ({
+          code: 'protocol',
+          message: 'Model request failed',
+          retryable: false,
+          outcomeUnknown: true,
+        } as ModelError);
+      await failAttempt(
+        input,
+        { request, stepId, status: 'requested' },
+        failure,
+        observation,
+        attemptStartMs,
+      );
+      if (deadlineAt && failure.details?.timeoutKind === 'deadline')
+        return interrupt(input, 'timeout', elapsedBudget(limitWallTimeMs, deadlineAt));
+      return;
+    }
+    observation.usage = response.usage;
+    const finishedMs = performance.now();
+    const rateStartMs = firstTokenMs ?? attemptStartMs;
+    const rateElapsedSec = Math.max(0.05, (finishedMs - rateStartMs) / 1000);
+    const outputTokensPerSec =
+      response.usage.outputTokens > 0
+        ? Number((response.usage.outputTokens / rateElapsedSec).toFixed(1))
+        : undefined;
+    d.liveAgents?.update(input, {
+      phase: 'idle',
+      requestStartedAt: undefined,
+      requestId: undefined,
+      retryAttempt: undefined,
+      retryMaxAttempts: undefined,
+      lastActivityAt: d.clock.now(),
+      ...(modelContextWindow !== undefined ? { contextWindow: modelContextWindow } : {}),
+      lastInputTokens: response.usage.inputTokens,
+      lastOutputTokens: response.usage.outputTokens,
+      lastCachedInputTokens: response.usage.cachedInputTokens ?? 0,
+      ...(outputTokensPerSec !== undefined ? { outputTokensPerSec } : {}),
+    });
+    if (signal.aborted || (await d.state.run(input.runId)).status === 'cancelling') {
+      await failAttempt(
+        input,
+        { request, stepId, status: 'requested' },
+        {
+          code: 'cancelled',
+          message: 'Response rejected after cancellation',
+          retryable: false,
+          outcomeUnknown: false,
+        },
+        observation,
+        attemptStartMs,
+      );
+      return;
+    }
+    if (deadlineAt && Date.parse(d.clock.now()) >= Date.parse(deadlineAt)) {
+      await failAttempt(
+        input,
+        { request, stepId, status: 'requested' },
+        {
+          code: 'timeout',
+          message: 'Run or Turn deadline reached before committing model response',
+          retryable: false,
+          outcomeUnknown: false,
+        },
+        observation,
+        attemptStartMs,
+      );
+      return interrupt(input, 'timeout', elapsedBudget(limitWallTimeMs, deadlineAt));
+    }
+    const assistantId = d.id() as MessageId;
+    const definitions = (await d.registry.snapshot(config)).definitions;
+    if (attempt.signal.aborted && !signal.aborted) {
+      await settleSteeredAttempt();
+      return;
+    }
+    steering.attempt = undefined;
+    if (response.turnDisposition === 'final' || ['length', 'content_filter'].includes(response.finishReason))
+      steering.accepting = false;
+    const toolCalls: ToolCall[] = response.toolCalls.map((call, callIndex) => ({
+      id: d.id() as ToolCall['id'],
+      assistantMessageId: assistantId,
+      providerCallId: call.providerCallId,
+      callIndex,
+      toolName: call.toolName,
+      toolVersion:
+        definitions.find(
+          (definition) =>
+            definition.name === call.toolName &&
+            request.tools.some(
+              (tool) => tool.canonicalName === definition.name && tool.version === definition.version,
+            ),
+        )?.version ?? 'unresolved',
+      arguments: call.arguments,
+    }));
+    const reasoningSummary =
+      observation.reasoningSummary && !modelReasoningSummary(response).trim()
+        ? observation.reasoningSummary
+        : undefined;
+    try {
+      await d.journal.append(`request:${request.id}:response`, [
+        d.journal.event(
+          'model.responded',
+          route,
+          {
+            stepId,
+            response,
+            ...(reasoningSummary ? { reasoningSummary } : {}),
+          },
+          requestedEventId,
+        ),
+        d.journal.event('message.assistant.added', route, {
+          requestId: request.id,
+          message: {
+            id: assistantId,
+            agentSessionId: input.agentSessionId,
+            runId: input.runId,
+            turnId: input.turnId,
+            role: 'assistant',
+            content: response.content,
+            toolCalls,
+            ...(response.structuredOutput === undefined
+              ? {}
+              : { structuredOutput: response.structuredOutput }),
+          },
+        }),
+        ...toolCalls.map((call) =>
+          d.journal.event('tool.call.requested', route, {
+            turnId: input.turnId,
+            call,
+            executionKey: `saturn:${input.workspaceId}:${call.id}`,
+            policyVersion: config.policyVersion,
+            definition:
+              call.toolVersion === 'unresolved'
+                ? null
+                : definitions.find(
+                    (definition) =>
+                      definition.name === call.toolName && definition.version === call.toolVersion,
+                  )!,
+          }),
+        ),
+        d.journal.event('step.completed', route, { stepId }),
+      ]);
+    } catch (error) {
+      if ((await d.state.run(input.runId)).status === 'cancelling') {
+        await failAttempt(
+          input,
+          { request, stepId, status: 'requested' },
+          {
+            code: 'cancelled',
+            message: 'Response rejected after cancellation',
+            retryable: false,
+            outcomeUnknown: false,
+          },
+          observation,
+          attemptStartMs,
+        );
+        return;
+      }
+      throw error;
+    }
+  }
+
+  async function streamResponse(
+    input: AgentInput,
+    request: ModelRequest,
+    invocation: ModelInvocationOptions,
+    observation: { reasoningSummary?: string; usage?: Usage },
+    contextWindow?: number,
+  ): Promise<{ readonly response: ModelResponse; readonly firstTokenMs?: number }> {
+    let firstTokenMs: number | undefined;
+    let streamedChars = 0;
+    const estimateRate = (): number | undefined => {
+      if (firstTokenMs === undefined || streamedChars <= 0) return undefined;
+      const elapsedSec = (performance.now() - firstTokenMs) / 1000;
+      if (elapsedSec < 0.05) return undefined;
+      return Number((Math.max(1, streamedChars / 4) / elapsedSec).toFixed(1));
+    };
+    for await (const part of d.gateway.stream(request, invocation)) {
+      switch (part.type) {
+        case 'text_delta': {
+          if (part.text.length > 0) {
+            if (firstTokenMs === undefined) firstTokenMs = performance.now();
+            streamedChars += part.text.length;
+          }
+          d.liveText?.append(input, part);
+          const rate = estimateRate();
+          d.liveAgents?.update(input, {
+            phase: 'streaming',
+            lastActivityAt: d.clock.now(),
+            ...(contextWindow !== undefined ? { contextWindow } : {}),
+            ...(rate !== undefined ? { outputTokensPerSec: rate } : {}),
+          });
+          break;
+        }
+        case 'reasoning_summary_delta': {
+          observation.reasoningSummary = ((observation.reasoningSummary ?? '') + part.text).slice(
+            0,
+            maxModelReasoningSummaryLength,
+          );
+          if (part.text.length > 0) {
+            if (firstTokenMs === undefined) firstTokenMs = performance.now();
+            streamedChars += part.text.length;
+          }
+          const rate = estimateRate();
+          d.liveAgents?.update(input, {
+            reasoningDelta: part.text,
+            lastActivityAt: d.clock.now(),
+            ...(contextWindow !== undefined ? { contextWindow } : {}),
+            ...(rate !== undefined ? { outputTokensPerSec: rate } : {}),
+          });
+          break;
+        }
+        case 'tool_delta': {
+          if (part.fragment.length > 0) {
+            if (firstTokenMs === undefined) firstTokenMs = performance.now();
+            streamedChars += part.fragment.length;
+          }
+          const rate = estimateRate();
+          d.liveAgents?.update(input, {
+            lastActivityAt: d.clock.now(),
+            ...(contextWindow !== undefined ? { contextWindow } : {}),
+            ...(rate !== undefined ? { outputTokensPerSec: rate } : {}),
+          });
+          break;
+        }
+        case 'activity':
+          d.liveAgents?.update(input, { lastActivityAt: d.clock.now() });
+          break;
+        case 'usage':
+          observation.usage = part.usage;
+          break;
+        case 'finished':
+          return { response: part.response, ...(firstTokenMs !== undefined ? { firstTokenMs } : {}) };
+        case 'failed':
+          throw Object.assign(new Error(part.error.message), { error: part.error });
+      }
+    }
+    throw new RuntimeError('MODEL_STREAM_INCOMPLETE', 'Model stream ended without a final response');
+  }
+
+  async function failAttempt(
+    input: AgentInput,
+    attempt: ModelAttemptState,
+    error: ModelError,
+    observation?: { reasoningSummary?: string; usage?: Usage },
+    startedAt?: number,
+  ): Promise<void> {
+    const { route, config } = await d.environment.load(input.runId, input.agentSessionId);
+    const { usage: errorUsage, ...failure } = error;
+    const usage = errorUsage ?? observation?.usage;
+    let retryAt: string | undefined;
+    if (error.retryable && attempt.request.attempt < config.retry.modelMaxAttemptsPerCall) {
+      const delay = modelRetryDelayMs(config.retry, attempt.request.attempt, error.retryAfterMs, d.random);
+      const retryTime = Date.parse(d.clock.now()) + delay;
+      retryAt = new Date(Math.min(8.64e15, retryTime)).toISOString();
+    }
+    const settlement = await d.journal.append(`recover:${attempt.request.id}:model-failed`, [
+      d.journal.event('model.failed', route, {
+        stepId: attempt.stepId,
+        requestId: attempt.request.id,
+        error: failure,
+        ...(usage?.accuracy === 'reported' ? { chargedUsage: usage } : {}),
+        ...(observation?.reasoningSummary ? { reasoningSummary: observation.reasoningSummary } : {}),
+        ...(retryAt ? { retryAt } : {}),
+      }),
+      d.journal.event('step.failed', route, {
+        stepId: attempt.stepId,
+        error: { code: error.code, message: error.message, retryable: error.retryable },
+      }),
+    ]);
+    d.liveAgents?.update(input, { phase: 'idle', requestId: undefined, requestStartedAt: undefined });
+    const details = failure.details;
+    if (error.code === 'steered') return;
+    d.logger.error(
+      {
+        runId: input.runId,
+        turnId: input.turnId,
+        requestId: attempt.request.id,
+        diagnosticId: settlement.events[0]!.id,
+        attempt: attempt.request.attempt,
+        code: error.code,
+        retryable: error.retryable,
+        ...(retryAt ? { retryAt } : {}),
+        ...(details
+          ? {
+              ...details,
+              ...(details.causes ? { causes: details.causes.map((cause) => ({ ...cause })) } : {}),
+            }
+          : startedAt === undefined
+            ? {}
+            : { elapsedMs: Math.round(performance.now() - startedAt) }),
+      },
+      'Model attempt failed',
+    );
+  }
+  async function cleanup(input: AgentInput, reason: 'cancelled' | 'timeout' | 'limit'): Promise<void> {
+    const pending = await d.state.pendingTools(input.turnId);
+    const assistants = [...new Set(pending.map((call) => call.call.assistantMessageId))];
+    const signal = reason === 'cancelled' ? AbortSignal.abort() : new AbortController().signal;
+    for (const assistantMessageId of assistants) {
+      await d.executor.executeBatch(
+        { ...input, assistantMessageId, signal },
+        reason === 'cancelled' ? undefined : reason,
+      );
+    }
+  }
+  async function interrupt(
+    input: AgentInput,
+    reason: 'cancelled' | 'timeout' | 'limit',
+    budget?: BudgetUsage,
+  ): Promise<AgentResult> {
+    await cleanup(input, reason);
+    const state = await d.state.run(input.runId);
+    const { route } = await d.environment.load(input.runId, input.agentSessionId);
+    const attempts = await d.state.modelAttempts(input.turnId);
+    for (const attempt of attempts.filter((attempt) => attempt.status === 'requested'))
+      await failAttempt(input, attempt, {
+        code: reason === 'timeout' ? 'timeout' : 'cancelled',
+        message: 'Model attempt interrupted',
+        retryable: false,
+        outcomeUnknown: true,
+      });
+    const current = await d.state.run(input.runId);
+    const result: AgentResult = {
+      status: 'interrupted',
+      turnId: input.turnId,
+      reason,
+      unresolvedCallIds: state.unresolvedCallIds,
+      usage: current.chargedUsage,
+      ...(budget ? { budget } : {}),
+    };
+    await d.journal.append(`turn:${input.turnId}:interrupted`, [
+      d.journal.event('turn.interrupted', route, {
+        turnId: input.turnId,
+        reason,
+        usage: current.chargedUsage,
+        unresolvedCallIds: state.unresolvedCallIds,
+        ...(budget ? { budget } : {}),
+      }),
+    ]);
+    return result;
+  }
+  async function failTurn(input: AgentInput, error: RuntimeFailure): Promise<AgentResult> {
+    await cleanup(input, 'cancelled');
+    const { route } = await d.environment.load(input.runId, input.agentSessionId);
+    const { chargedUsage: usage } = await d.state.run(input.runId);
+    const events: EventIntent[] = [
+      d.journal.event('turn.failed', route, { turnId: input.turnId, error, usage }),
+    ];
+    await d.journal.append(`turn:${input.turnId}:failed`, events);
+    return { status: 'failed', turnId: input.turnId, error, usage };
+  }
+  return {
+    execute,
+    resume: execute,
+    async steer(agentSessionId: AgentSessionId, commandId: CommandId, command: SteeringCommand) {
+      if (await d.journal.receipt(`steer:${commandId}`, command)) return;
+      const turn = steering.get(agentSessionId);
+      if (!turn?.accepting || turn.input.runId !== command.runId)
+        throw new RuntimeError('STEER_UNAVAILABLE', 'The target agent has no active turn accepting steering');
+      const pending = turn.pending.get(commandId);
+      if (pending && pending.content !== command.content)
+        throw new RuntimeError('COMMAND_CONFLICT', 'Steering command ID is already in use');
+      turn.pending.set(commandId, command);
+      turn.attempt?.abort();
+    },
+    clearSteering(runId: RunId) {
+      for (const [agentSessionId, turn] of steering) {
+        if (turn.input.runId === runId) steering.delete(agentSessionId);
+      }
+    },
+  } satisfies AgentLoop & Record<'steer' | 'clearSteering', unknown>;
+
+  function elapsedBudget(
+    maxWallTimeMs: number | undefined,
+    deadlineAt: string,
+    pendingDelay = 0,
+  ): BudgetUsage {
+    const max = maxWallTimeMs ?? DEFAULT_SUBAGENT_WALL_TIME_MS;
+    const used = Math.max(0, max + Date.parse(d.clock.now()) - Date.parse(deadlineAt));
+    return { resource: 'timeMs', used, max, ...(pendingDelay ? { required: used + pendingDelay } : {}) };
+  }
+
+  async function waitForBudget(signal: AbortSignal): Promise<void> {
+    try {
+      await d.clock.delay(20, signal);
+    } catch (error) {
+      if (!signal.aborted) throw error;
+    }
+  }
+}

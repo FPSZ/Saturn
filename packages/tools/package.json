@@ -1,0 +1,19 @@
+{
+  "name": "@saturn-universe/tools",
+  "version": "0.1.0",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@saturn-universe/core": "workspace:*",
+    "zod": "4.6.0"
+  }
+}

@@ -1,0 +1,586 @@
+import { spawn } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import net from 'node:net';
+import { createHash } from 'node:crypto';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CONTAINER_PROCESS_LAUNCH_SCRIPT, CONTAINER_PROCESS_STOP_SCRIPT } from '../src/container-sandbox.js';
+import { createProcessManager } from '../src/process-manager.js';
+import type { ProcessManager, ProcessScope, ProcessSnapshot } from '../src/process-manager.js';
+
+const managers: ProcessManager[] = [];
+const directories: string[] = [];
+const scope: ProcessScope = { workspaceId: 'workspace', runId: 'run', agentId: 'main' };
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  while (managers.length) await managers.pop()!.close();
+  while (directories.length) {
+    const directory = directories.pop()!;
+    const relative = path.relative(path.resolve('.tmp'), path.resolve(directory));
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative))
+      throw new Error('Unsafe fixture cleanup');
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+async function fixture() {
+  await mkdir(path.resolve('.tmp'), { recursive: true });
+  const root = await mkdtemp(path.resolve('.tmp/process-manager-'));
+  directories.push(root);
+  const directory = path.join(root, 'processes');
+  const manager = createProcessManager({ directory });
+  managers.push(manager);
+  return { root, directory, manager };
+}
+
+async function poll(
+  manager: ProcessManager,
+  id: string,
+  predicate: (snapshot: ProcessSnapshot) => boolean,
+  owner = scope,
+  timeoutMs = 4000,
+) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await manager.read(id, owner, { maxBytes: 65536 });
+    if (predicate(value)) return value;
+    if (Date.now() >= deadline)
+      throw new Error(
+        `Process did not reach expected state: ${value.status}, stdoutOffset=${value.stdoutOffset}, stderr=${value.stderr}`,
+      );
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+describe('durable process manager', () => {
+  it('tolerates a delayed authenticated read without rewriting the journal, then stops without a read preflight', async () => {
+    const { root, directory, manager } = await fixture();
+    const started = await manager.start(
+      {
+        program: process.execPath,
+        args: ['-e', "console.log('READY'); setInterval(() => {}, 1000)"],
+        cwd: root,
+      },
+      scope,
+      'delayed-control',
+    );
+    await poll(manager, started.processId, (value) => value.stdout.includes('READY'));
+    const filename = path.join(directory, started.processId + '.json');
+    const record = JSON.parse(await readFile(filename, 'utf8')) as { port: number };
+    const actions: string[] = [];
+    const sockets = new Set<net.Socket>();
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+      let input = '';
+      socket.setEncoding('utf8');
+      socket.on('data', (chunk) => {
+        input += chunk;
+        if (!input.includes('\n')) return;
+        socket.pause();
+        const action = (JSON.parse(input.slice(0, input.indexOf('\n'))) as { action: string }).action;
+        actions.push(action);
+        const timer = setTimeout(
+          () => {
+            timers.delete(timer);
+            const upstream = net.createConnection({ host: '127.0.0.1', port: record.port });
+            sockets.add(upstream);
+            upstream.on('close', () => sockets.delete(upstream));
+            upstream.on('error', () => socket.destroy());
+            socket.on('error', () => upstream.destroy());
+            upstream.on('connect', () => upstream.write(input));
+            upstream.pipe(socket);
+          },
+          action === 'read' ? 1000 : 0,
+        );
+        timers.add(timer);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      await writeFile(
+        filename,
+        JSON.stringify({ ...record, port: (server.address() as net.AddressInfo).port }),
+      );
+      const journal = await readFile(filename, 'utf8');
+      expect(await manager.read(started.processId, scope)).toMatchObject({ status: 'running' });
+      expect(await readFile(filename, 'utf8')).toBe(journal);
+      expect(await manager.stop(started.processId, scope)).toMatchObject({
+        status: 'exited',
+        terminationConfirmed: true,
+      });
+      expect(actions).toEqual(['read', 'stop']);
+    } finally {
+      for (const timer of timers) clearTimeout(timer);
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 15000);
+
+  it('returns a live handle, survives caller cancellation and a new manager, and deduplicates start/input', async () => {
+    const { root, directory, manager } = await fixture();
+    const controller = new AbortController();
+    const input = {
+      program: process.execPath,
+      args: [
+        '-e',
+        "console.log('READY'); process.stdin.on('data', data => process.stdout.write(data)); setInterval(() => {}, 1000)",
+      ],
+      cwd: root,
+    };
+    const [started, retried] = await Promise.all([
+      manager.start(input, scope, 'start', controller.signal),
+      manager.start(input, scope, 'start'),
+    ]);
+    expect(started.status).toBe('running');
+    expect(retried.processId).toBe(started.processId);
+    controller.abort();
+    const before = await poll(manager, started.processId, (value) => value.stdout.includes('READY'));
+    const restarted = createProcessManager({ directory });
+    managers.push(restarted);
+    expect(await restarted.recover(scope)).toMatchObject([
+      { processId: started.processId, status: 'running' },
+    ]);
+    await Promise.all([
+      restarted.write(started.processId, scope, { input: '你好_INPUT\n' }, 'input-1'),
+      restarted.write(started.processId, scope, { input: '你好_INPUT\n' }, 'input-1'),
+    ]);
+    const output = await poll(restarted, started.processId, (value) => value.stdout.includes('你好_INPUT'));
+    expect(output.stdout.match(/你好_INPUT/g)).toHaveLength(1);
+    const page = await restarted.read(started.processId, scope, {
+      stdoutOffset: before.nextStdoutOffset,
+      stderrOffset: before.nextStderrOffset,
+      waitMs: 100,
+      maxBytes: 65536,
+    });
+    expect(page.stdout).toBe('你好_INPUT\n');
+    expect(await restarted.reconcile('start', scope)).toMatchObject({
+      processId: started.processId,
+      status: 'running',
+    });
+    const stopped = await restarted.stop(started.processId, scope);
+    expect(stopped).toMatchObject({ status: 'exited', terminationConfirmed: true, stopReason: 'requested' });
+    expect(await manager.start(input, scope, 'start')).toMatchObject({
+      processId: started.processId,
+      status: 'exited',
+    });
+  });
+
+  it('sends explicit EOF and captures final stdout/stderr without assuming descendant termination', async () => {
+    const { root, manager } = await fixture();
+    const started = await manager.start(
+      {
+        program: process.execPath,
+        args: [
+          '-e',
+          "let text = ''; process.stdin.on('data', data => text += data); process.stdin.on('end', () => { console.log(text); console.error('ERR_END'); });",
+        ],
+        cwd: root,
+      },
+      scope,
+      'eof-start',
+    );
+    await manager.write(started.processId, scope, { input: 'FINAL', eof: true }, 'eof-write');
+    expect(await poll(manager, started.processId, (value) => value.status === 'exited')).toMatchObject({
+      stdout: 'FINAL\n',
+      stderr: 'ERR_END\n',
+      exitCode: 0,
+    });
+  });
+
+  it('rejects cross-workspace/run/agent handles and key conflicts, including concurrent starts', async () => {
+    const { root, manager } = await fixture();
+    const input = { program: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'], cwd: root };
+    const pending = manager.start(input, scope, 'unique-key');
+    await expect(
+      manager.start({ ...input, args: ['-e', 'process.exit(0)'] }, scope, 'unique-key'),
+    ).rejects.toMatchObject({ code: 'PROCESS_KEY_CONFLICT' });
+    const started = await pending;
+    await expect(manager.read(started.processId, {} as ProcessScope)).rejects.toMatchObject({
+      code: 'PROCESS_SCOPE_INVALID',
+    });
+    await expect(manager.stop(started.processId, {} as ProcessScope)).rejects.toMatchObject({
+      code: 'PROCESS_SCOPE_INVALID',
+    });
+    for (const denied of [
+      { ...scope, workspaceId: 'elsewhere' },
+      { ...scope, runId: 'elsewhere' },
+      { ...scope, agentId: 'elsewhere' },
+    ]) {
+      await expect(manager.read(started.processId, denied)).rejects.toMatchObject({
+        code: 'PROCESS_NOT_FOUND',
+      });
+      await expect(manager.stop(started.processId, denied)).rejects.toMatchObject({
+        code: 'PROCESS_NOT_FOUND',
+      });
+      await expect(manager.write(started.processId, denied, { input: 'x' }, 'denied')).rejects.toMatchObject({
+        code: 'PROCESS_NOT_FOUND',
+      });
+    }
+    await expect(manager.start({ ...input, args: [] }, scope, 'unique-key')).rejects.toMatchObject({
+      code: 'PROCESS_KEY_CONFLICT',
+    });
+  });
+
+  it('bounds retained output and paginates using byte offsets', async () => {
+    const { root, manager } = await fixture();
+    const started = await manager.start(
+      {
+        program: process.execPath,
+        args: [
+          '-e',
+          "process.stdout.write('x'.repeat(300000)); process.stderr.write('ERR'); setInterval(() => {}, 1000)",
+        ],
+        cwd: root,
+      },
+      scope,
+      'output',
+    );
+    await expect
+      .poll(() => manager.read(started.processId, scope, { stdoutOffset: 299996, maxBytes: 6 }), {
+        interval: 25,
+        timeout: 4000,
+      })
+      .toMatchObject({ stdout: 'xxxx', stderr: 'ER', nextStdoutOffset: 300000, nextStderrOffset: 2 });
+    const output = await manager.read(started.processId, scope);
+    expect(output.truncated).toBe(true);
+    expect(output.stdoutOffset).toBe(300000 - 256 * 1024);
+  });
+
+  it('does not trust a reused PID or restart an unverifiable durable reservation', async () => {
+    const { root, directory, manager } = await fixture();
+    const marker = path.join(root, 'starts.txt');
+    const input = {
+      program: process.execPath,
+      args: [
+        '-e',
+        `require('node:fs').appendFileSync(${JSON.stringify(marker)}, 'started\\n'); console.log('READY'); setInterval(() => {}, 1000)`,
+      ],
+      cwd: root,
+    };
+    const started = await manager.start(input, scope, 'reserved');
+    await poll(manager, started.processId, (value) => value.stdout.includes('READY'));
+    await manager.stop(started.processId, scope);
+    const filename = path.join(directory, started.processId + '.json');
+    const record = JSON.parse(await readFile(filename, 'utf8'));
+    await writeFile(
+      filename,
+      JSON.stringify({
+        ...record,
+        status: 'running',
+        pid: process.pid,
+        token: 'stale-token',
+        terminationConfirmed: false,
+      }),
+    );
+    const restarted = createProcessManager({ directory });
+    managers.push(restarted);
+    expect(await restarted.start(input, scope, 'reserved')).toMatchObject({
+      status: 'unknown',
+      terminationConfirmed: false,
+    });
+    expect(await restarted.stop(started.processId, scope)).toMatchObject({
+      status: 'unknown',
+      terminationConfirmed: false,
+    });
+    expect((await readFile(marker, 'utf8')).match(/started/g)).toHaveLength(1);
+    expect(process.kill(process.pid, 0)).toBe(true);
+  });
+
+  it('enforces an independent hard deadline and Run deadline across manager replacement', async () => {
+    const { root, directory } = await fixture();
+    // The deadline includes supervisor/target startup. Leave enough time for
+    // those OS operations under concurrent Host tests, then allow the bounded
+    // 3-second tree cleanup to finish before asserting its confirmed result.
+    const runDeadline = Date.now() + 2500;
+    const limited = createProcessManager({ directory, getRunDeadline: async () => runDeadline });
+    managers.push(limited);
+    const started = await limited.start(
+      {
+        program: process.execPath,
+        args: ['-e', "console.log('DEADLINE_OUTPUT'); setInterval(() => {}, 1000)"],
+        cwd: root,
+        timeoutMs: 10000,
+      },
+      scope,
+      'deadline',
+    );
+    expect(started.deadlineAt).toBe(runDeadline);
+    const restarted = createProcessManager({ directory });
+    managers.push(restarted);
+    expect(
+      await poll(restarted, started.processId, (value) => value.status === 'exited', scope, 8000),
+    ).toMatchObject({
+      terminationConfirmed: true,
+      stopReason: 'deadline',
+      stdout: 'DEADLINE_OUTPUT\n',
+    });
+  }, 15000);
+
+  it('stops descendants and restricts lifecycle cleanup to the requested Run', async () => {
+    const { root, manager } = await fixture();
+    const tree = await manager.start(
+      {
+        program: process.execPath,
+        args: [
+          '-e',
+          "const child = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'inherit' }); console.log('CHILD=' + child.pid); setInterval(() => {}, 1000);",
+        ],
+        cwd: root,
+      },
+      scope,
+      'tree',
+    );
+    const otherScope = { ...scope, runId: 'other-run' };
+    const other = await manager.start(
+      { program: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'], cwd: root },
+      otherScope,
+      'other',
+    );
+    const output = await poll(manager, tree.processId, (value) => value.stdout.includes('CHILD='));
+    const childPid = Number(/CHILD=(\d+)/.exec(output.stdout)?.[1]);
+    expect(await manager.stopRun(scope.runId)).toMatchObject([
+      { processId: tree.processId, terminationConfirmed: true },
+    ]);
+    expect(() => process.kill(childPid, 0)).toThrow();
+    expect(await manager.read(other.processId, otherScope)).toMatchObject({ status: 'running' });
+    await expect(
+      manager.start({ program: process.execPath, args: [], cwd: root }, scope, 'after-end'),
+    ).rejects.toMatchObject({ code: 'PROCESS_MANAGER_CLOSED' });
+  });
+
+  it('isolates damaged reservations during recovery and cleanup, and never relaunches their execution key', async () => {
+    const { root, directory, manager } = await fixture();
+    const input = { program: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'], cwd: root };
+    const started = await manager.start(input, scope, 'healthy');
+    const corruptedId = createHash('sha256')
+      .update(JSON.stringify([scope.workspaceId, scope.runId, scope.agentId, 'corrupted']))
+      .digest('hex');
+    await writeFile(path.join(directory, corruptedId + '.json'), '');
+    const diagnostics: string[] = [];
+    const restarted = createProcessManager({ directory, onRecordError: (id) => diagnostics.push(id) });
+    managers.push(restarted);
+    expect(await restarted.recover(scope)).toMatchObject([
+      { processId: started.processId, status: 'running' },
+    ]);
+    expect(diagnostics).toContain(corruptedId);
+    await expect(restarted.start(input, scope, 'corrupted')).rejects.toMatchObject({
+      code: 'PROCESS_RECORD_INVALID',
+    });
+    expect(await restarted.stopRun(scope.runId)).toMatchObject([
+      { processId: started.processId, terminationConfirmed: true },
+    ]);
+    expect(await readFile(path.join(directory, corruptedId + '.json'), 'utf8')).toBe('');
+  });
+
+  it('stops only the exact normalized workspace directory while preserving other services in the same Run', async () => {
+    const { root, manager } = await fixture();
+    const branch = path.join(root, 'branch');
+    const nested = path.join(branch, 'nested');
+    const sibling = path.join(root, 'branch-other');
+    await mkdir(nested, { recursive: true });
+    await mkdir(sibling);
+    const input = { program: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'] };
+    const target = await manager.start({ ...input, cwd: branch }, scope, 'branch-service');
+    const other = await manager.start({ ...input, cwd: nested }, scope, 'nested-service');
+    const siblingService = await manager.start({ ...input, cwd: sibling }, scope, 'sibling-service');
+    const supplied = path.join(branch, 'child', '..');
+    const normalized = process.platform === 'win32' ? supplied.toUpperCase() : supplied;
+    expect(await manager.stopWorkspace(normalized)).toMatchObject([
+      { processId: target.processId, terminationConfirmed: true },
+    ]);
+    expect(await manager.read(other.processId, scope)).toMatchObject({ status: 'running' });
+    const stoppedBranch = await manager.stopWorkspace(normalized, true);
+    expect(stoppedBranch.find((value) => value.processId === other.processId)).toMatchObject({
+      status: 'exited',
+      terminationConfirmed: true,
+    });
+    expect(await manager.read(siblingService.processId, scope)).toMatchObject({ status: 'running' });
+    const additional = await manager.start({ ...input, cwd: root }, scope, 'same-run-continues');
+    expect(additional.status).toBe('running');
+  });
+
+  it.skipIf(process.platform !== 'win32')(
+    'kills the direct child but preserves unknown tree status when Windows tree termination is unavailable',
+    async () => {
+      const { root, manager } = await fixture();
+      vi.stubEnv('SystemRoot', root);
+      const started = await manager.start(
+        {
+          program: process.execPath,
+          args: ['-e', "console.log('FALLBACK'); setInterval(() => {}, 1000)"],
+          cwd: root,
+        },
+        scope,
+        'fallback',
+      );
+      const stopped = await manager.stop(started.processId, scope);
+      expect(stopped).toMatchObject({ status: 'unknown', terminationConfirmed: false });
+      expect(() => process.kill(started.pid!, 0)).toThrow();
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'retains group ownership when the direct Unix process leaves descendants with closed pipes',
+    async () => {
+      const { root, manager } = await fixture();
+      const started = await manager.start(
+        {
+          program: process.execPath,
+          args: [
+            '-e',
+            "const child = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }); process.stdout.write('CHILD=' + child.pid + '\\n', () => process.exit(0));",
+          ],
+          cwd: root,
+        },
+        scope,
+        'unix-orphan',
+      );
+      await poll(manager, started.processId, (value) => value.stdout.includes('CHILD='));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(await manager.read(started.processId, scope)).toMatchObject({ status: 'running', exitCode: 0 });
+      expect(await manager.stop(started.processId, scope)).toMatchObject({
+        status: 'exited',
+        terminationConfirmed: true,
+      });
+    },
+  );
+
+  it('executes stopCommand to terminate detached listener processes that survive wrapper exit', async () => {
+    const { root, manager } = await fixture();
+    const pidFile = path.join(root, 'detached-server.pid');
+    const wrapperScript = `
+      const { spawn } = require('node:child_process');
+      const fs = require('node:fs');
+      const child = spawn(process.execPath, ['-e', ${JSON.stringify(
+        "const net = require('node:net'); const fs = require('node:fs'); const s = net.createServer().listen(0, '127.0.0.1', () => { fs.writeFileSync(process.argv[1], JSON.stringify({ pid: process.pid, port: s.address().port })); });",
+      )}, ${JSON.stringify(pidFile)}], { detached: true, windowsHide: true, stdio: 'ignore' });
+      child.unref();
+      console.log('WRAPPER_READY');
+      setInterval(() => {}, 1000);
+    `;
+    const stopScript = `
+      const fs = require('node:fs');
+      const info = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+      try { process.kill(info.pid, 'SIGKILL'); } catch {}
+      for (let i = 0; i < 40; i++) {
+        try { process.kill(info.pid, 0); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25); }
+        catch { break; }
+      }
+    `;
+
+    const started = await manager.start(
+      {
+        program: process.execPath,
+        args: ['-e', wrapperScript],
+        cwd: root,
+        stopCommand: {
+          program: process.execPath,
+          args: ['-e', stopScript, pidFile],
+          cwd: root,
+          timeoutMs: 5000,
+        },
+      },
+      scope,
+      'detached-wrapper',
+    );
+    await poll(manager, started.processId, (value) => value.stdout.includes('WRAPPER_READY'));
+    await expect
+      .poll(async () => {
+        try {
+          JSON.parse(await readFile(pidFile, 'utf8'));
+          return true;
+        } catch {
+          return false;
+        }
+      })
+      .toBe(true);
+    const info = JSON.parse(await readFile(pidFile, 'utf8')) as { pid: number; port: number };
+
+    // Confirm the detached TCP listener is alive before stopping.
+    await new Promise<void>((resolve, reject) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port: info.port }, () => {
+        sock.destroy();
+        resolve();
+      });
+      sock.once('error', reject);
+    });
+
+    const stopped = await manager.stop(started.processId, scope);
+    expect(stopped).toMatchObject({ status: 'exited', terminationConfirmed: true });
+    expect(() => process.kill(info.pid, 0)).toThrow();
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const sock = net.createConnection({ host: '127.0.0.1', port: info.port }, () => {
+          sock.destroy();
+          resolve();
+        });
+        sock.once('error', reject);
+      }),
+    ).rejects.toThrow();
+  }, 15000);
+
+  it.skipIf(process.platform === 'win32')(
+    'cleans up container-style SIGTERM-ignoring process groups via CONTAINER_PROCESS_STOP_SCRIPT',
+    async () => {
+      const { root } = await fixture();
+      const pidFile = path.join(root, 'container-proc.pid');
+      const readyFile = path.join(root, 'server-ready.json');
+      const token = 'testtoken0123456789abcd';
+      const serverCode = `
+        const net = require('node:net');
+        const fs = require('node:fs');
+        const { spawn } = require('node:child_process');
+        process.on('SIGTERM', () => {});
+        const child = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], { stdio: 'ignore' });
+        const s = net.createServer().listen(0, '127.0.0.1', () => {
+          fs.writeFileSync(process.argv[1], JSON.stringify({ pid: process.pid, childPid: child.pid, port: s.address().port }));
+        });
+      `;
+      const launcher = spawn(
+        '/bin/sh',
+        ['-c', CONTAINER_PROCESS_LAUNCH_SCRIPT, '--', pidFile, process.execPath, '-e', serverCode, readyFile],
+        {
+          cwd: root,
+          env: { ...process.env, SATURN_PROCESS_TOKEN: token },
+          stdio: 'ignore',
+        },
+      );
+
+      await expect
+        .poll(async () => {
+          try {
+            JSON.parse(await readFile(readyFile, 'utf8'));
+            return true;
+          } catch {
+            return false;
+          }
+        })
+        .toBe(true);
+      const info = JSON.parse(await readFile(readyFile, 'utf8')) as {
+        pid: number;
+        childPid: number;
+        port: number;
+      };
+
+      const stopExit = await new Promise<number | null>((resolve, reject) => {
+        const stopper = spawn('/bin/sh', ['-c', CONTAINER_PROCESS_STOP_SCRIPT, '--', pidFile, token], {
+          cwd: root,
+          stdio: 'ignore',
+        });
+        stopper.once('error', reject);
+        stopper.once('close', resolve);
+      });
+      expect(stopExit).toBe(0);
+      await new Promise<void>((resolve) => {
+        if (launcher.exitCode !== null || launcher.signalCode !== null) resolve();
+        else launcher.once('close', () => resolve());
+      });
+      expect(() => process.kill(info.pid, 0)).toThrow();
+      expect(() => process.kill(info.childPid, 0)).toThrow();
+    },
+    15000,
+  );
+});

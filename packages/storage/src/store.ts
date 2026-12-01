@@ -1,0 +1,302 @@
+import { Worker } from 'node:worker_threads';
+import { mkdir } from 'node:fs/promises';
+import path from 'node:path';
+import { RuntimeError, eventPositionCodec } from '@saturn-universe/core';
+import type {
+  AdmissionSnapshot,
+  CommitRequest,
+  CommitReceipt,
+  EventPosition,
+  EventReader,
+  ExpectedStream,
+  RuntimeCommit,
+  StreamRef,
+  RuntimeEvent,
+  RunId,
+  SessionDetails,
+  SessionId,
+  SessionHistoryMessage,
+  SessionHistoryPage,
+  SessionListItem,
+  SessionUsageSummary,
+  ContextStateReader,
+  SurfaceReader,
+  RuntimeStateReader,
+  ToolExecutionReader,
+  JournalReader,
+  ExecutionEnvironmentReader,
+  RuntimeCommand,
+  HostCommand,
+} from '@saturn-universe/core';
+import type { ArtifactStore } from '@saturn-universe/core';
+import type { ProjectionState } from '@saturn-universe/projections';
+import { LocalArtifactStore } from './artifacts.js';
+import type { RunDetails, readRunDependencies, readSessionExport } from './queries.js';
+import type {
+  SqliteWorkerMethods,
+  SqliteWorkerOptions,
+  SqliteWorkerReply,
+  SqliteWorkerRequest,
+} from './worker.js';
+
+type WorkerResult<Method extends keyof SqliteWorkerMethods> = Awaited<
+  ReturnType<SqliteWorkerMethods[Method]>
+>;
+
+export interface SqliteStore extends RuntimeCommit, EventReader, JournalReader {
+  readonly epoch: number;
+  readonly startupTimings: { readonly checkpointMs: number; readonly replayMs: number };
+  snapshot(): Promise<{
+    generation: number;
+    state: ProjectionState;
+  }>;
+  receipt(commandId: string, commandHash?: string): Promise<CommitReceipt | null>;
+  admission(command: RuntimeCommand): Promise<AdmissionSnapshot>;
+  environmentReader: ExecutionEnvironmentReader;
+  runDetails(runId: RunId): Promise<RunDetails>;
+  pendingApprovals(runId: RunId): Promise<readonly import('@saturn-universe/core').ToolExecution[]>;
+  sessionDetails(sessionId: SessionId): Promise<SessionDetails>;
+  sessionUsage(sessionId: SessionId): Promise<SessionUsageSummary>;
+  sessionHistory(
+    command: Extract<HostCommand, { type: 'session.history' | 'session.history.message' }>,
+  ): Promise<SessionHistoryPage | SessionHistoryMessage>;
+  sessionList(command: Extract<HostCommand, { type: 'session.list' }>): Promise<readonly SessionListItem[]>;
+  sessionExport(
+    command: Extract<HostCommand, { type: 'session.export' }>,
+  ): Promise<ReturnType<typeof readSessionExport>>;
+  workspaceRoots(): Promise<readonly string[]>;
+  recoverableRuns(): Promise<readonly RunId[]>;
+  runDependencies(inFlight: readonly RunId[]): Promise<ReturnType<typeof readRunDependencies>>;
+  hasNumericReview(runId: RunId): Promise<boolean>;
+  readRunTimeline(
+    runId: RunId,
+    after: EventPosition,
+    through: EventPosition,
+    limit: number,
+  ): Promise<readonly RuntimeEvent[]>;
+  readRunPage(
+    runId: RunId,
+    after: EventPosition,
+    through: EventPosition,
+    limit: number,
+  ): Promise<readonly RuntimeEvent[]>;
+  streamHeads(streams: readonly StreamRef[]): Promise<readonly ExpectedStream[]>;
+  surfaceReader: SurfaceReader;
+  contextReader: ContextStateReader;
+  stateReader: RuntimeStateReader;
+  toolReader: ToolExecutionReader;
+  artifactStore: ArtifactStore;
+  verify(): Promise<{
+    sqliteVersion: string;
+    quickCheck: string;
+  }>;
+  rebuild(through?: EventPosition): Promise<{
+    generation: number;
+    through: EventPosition;
+    digest: string;
+  }>;
+  backup(destination: string): Promise<{
+    through: EventPosition;
+    manifestPath: string;
+  }>;
+  subscribe(listener: (cursor: EventPosition) => void): () => void;
+  close(): Promise<void>;
+}
+export interface SqliteStoreOptions {
+  filename: string;
+  instanceId: string;
+  maxQueue?: number;
+  artifactRoot?: string;
+  checkpointInterval?: number;
+}
+
+export interface SqliteWorkerStore extends SqliteStore {
+  backupCoverage(through: EventPosition): Promise<WorkerResult<'backupCoverage'>>;
+}
+
+export async function openSqliteWorkerStore(options: SqliteStoreOptions): Promise<SqliteWorkerStore> {
+  await mkdir(path.dirname(options.filename), { recursive: true });
+  const artifactRoot = options.artifactRoot ?? path.join(path.dirname(options.filename), 'artifacts');
+  const checkpointInterval = options.checkpointInterval ?? 2048;
+  if (!Number.isSafeInteger(checkpointInterval) || checkpointInterval < 1)
+    throw new RuntimeError('INVALID_CONFIG', 'checkpointInterval must be a positive integer');
+  const worker = new Worker(new URL('./worker.js', import.meta.url), {
+    workerData: {
+      filename: options.filename,
+      instanceId: options.instanceId,
+      artifactRoot,
+      checkpointInterval,
+      explicitCheckpointInterval: options.checkpointInterval !== undefined,
+    } satisfies SqliteWorkerOptions,
+  });
+  const artifactStore = new LocalArtifactStore(artifactRoot);
+  const pending = new Map<
+    number,
+    {
+      resolve: (value: unknown) => void;
+      reject: (error: Error) => void;
+    }
+  >();
+  const listeners = new Set<(cursor: EventPosition) => void>();
+  let nextId = 0;
+  let closed = false;
+  let closing: Promise<void> | undefined;
+  let failure: RuntimeError | undefined;
+  worker.on('message', ({ id, value, error }: SqliteWorkerReply) => {
+    const request = pending.get(id);
+    if (!request) return;
+    pending.delete(id);
+    if (error) request.reject(new RuntimeError(error.code, error.message));
+    else request.resolve(value);
+  });
+  const fail = (message: string, cause?: Error) => {
+    if (closed || failure) return;
+    const error = new RuntimeError('STORAGE_UNAVAILABLE', message);
+    if (cause) error.cause = cause;
+    failure = error;
+    for (const request of pending.values()) request.reject(error);
+    pending.clear();
+  };
+  worker.on('error', (cause) => fail(cause.message, cause));
+  worker.on('exit', (code) => fail(`storage worker exited ${code}`));
+  function call<Method extends keyof SqliteWorkerMethods>(
+    method: Method,
+    ...args: Parameters<SqliteWorkerMethods[Method]>
+  ): Promise<WorkerResult<Method>> {
+    if (failure) return Promise.reject(failure);
+    if (closed || (closing && method !== 'close'))
+      return Promise.reject(new RuntimeError('STORAGE_UNAVAILABLE', 'store is closed'));
+    // Closing is queued behind admitted work even when the application queue is full.
+    if (method !== 'close' && pending.size >= (options.maxQueue ?? 1024))
+      return Promise.reject(new RuntimeError('STORAGE_BUSY', 'storage queue full'));
+    const id = ++nextId;
+    return new Promise<WorkerResult<Method>>((resolve, reject) => {
+      pending.set(id, { resolve: (value) => resolve(value as WorkerResult<Method>), reject });
+      try {
+        worker.postMessage({ id, method, args } satisfies SqliteWorkerRequest<Method>);
+      } catch (error) {
+        pending.delete(id);
+        reject(error);
+      }
+    });
+  }
+  let opened: WorkerResult<'open'>;
+  try {
+    opened = await call('open');
+  } catch (error) {
+    closed = true;
+    await worker.terminate();
+    throw error;
+  }
+  const surfaceReader: SurfaceReader = { read: (id) => call('surface', id) };
+  const toolReader: ToolExecutionReader = {
+    read: (id) => call('call', id),
+    pending: (id) => call('pending', id),
+    approval: (id) => call('approval', id),
+  };
+  const stateReader: RuntimeStateReader = {
+    run: (id) => call('run', id),
+    resumePreference: (id, turnId) => call('resumePreference', id, turnId),
+    team: (id) => call('team', id),
+    searches: (id) => call('searches', id),
+    turn: (id) => call('turn', id),
+    turns: (id) => call('turns', id),
+    ownedAgentSessions: (id) => call('ownedAgentSessions', id),
+    turnResult: (id) => call('turnResult', id),
+    steps: (id) => call('steps', id),
+    modelAttempts: (id) => call('modelAttempts', id),
+    pendingTools: toolReader.pending,
+  };
+  return {
+    epoch: opened.epoch,
+    startupTimings: opened.startupTimings,
+    async commit(request: CommitRequest) {
+      const result = await call('commit', request);
+      if (!result.deduplicated)
+        for (const listener of listeners) {
+          try {
+            listener(result.lastPosition);
+          } catch {
+            /* Consumers recover from the durable cursor. */
+          }
+        }
+      return result;
+    },
+    snapshot: () => call('snapshot'),
+    admission: (command) => call('admission', command),
+    environmentReader: { load: (id, agentSessionId) => call('environment', id, agentSessionId) },
+    runDetails: (id) => call('runDetails', id),
+    pendingApprovals: (id) => call('pendingApprovals', id),
+    sessionDetails: (id) => call('sessionDetails', id),
+    sessionUsage: (id) => call('sessionUsage', id),
+    sessionHistory: (command) => call('sessionHistory', command),
+    sessionList: (command) => call('sessionList', command),
+    sessionExport: (command) => call('sessionExport', command),
+    workspaceRoots: () => call('workspaceRoots'),
+    recoverableRuns: () => call('recoverableRuns'),
+    runDependencies: (inFlight) => call('runDependencies', inFlight),
+    hasNumericReview: (runId) => call('hasNumericReview', runId),
+    readRunTimeline: (runId, after, through, limit) => call('readRunTimeline', runId, after, through, limit),
+    nextStepOrdinal: (turnId) => call('nextStepOrdinal', turnId),
+    readJournalAppendSnapshot: (streams, runs, step) =>
+      call('readJournalAppendSnapshot', streams, runs, step),
+    readForRuns: (runIds, eventIds, after) => call('readForRuns', runIds, eventIds, after),
+    streamHeads: (streams) => call('streamHeads', streams),
+    receipt: (id, hash) => call('receipt', id, hash),
+    head: () => call('head'),
+    readStream: (stream: StreamRef, afterSeq: number, limit: number) => {
+      validatePage(afterSeq, limit);
+      return call('readStream', stream, afterSeq, limit);
+    },
+    readGlobal: (after, through, limit) => {
+      validatePage(0, limit);
+      return call('readGlobal', eventPositionCodec.parse(after), eventPositionCodec.parse(through), limit);
+    },
+    readRunPage: (runId, after, through, limit) => {
+      validatePage(0, limit);
+      return call(
+        'readRunPage',
+        runId,
+        eventPositionCodec.parse(after),
+        eventPositionCodec.parse(through),
+        limit,
+      );
+    },
+    surfaceReader,
+    stateReader,
+    toolReader,
+    artifactStore,
+    contextReader: {
+      read: (agentSessionId, runId) => call('context', agentSessionId, runId),
+    },
+    verify: () => call('verify'),
+    rebuild: (through) => call('rebuild', through),
+    backup: (destination) => call('backup', destination),
+    backupCoverage: (through) => call('backupCoverage', through),
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    close() {
+      if (closing) return closing;
+      if (closed) return Promise.resolve();
+      closing = (async () => {
+        try {
+          await call('close');
+        } finally {
+          closed = true;
+          try {
+            await worker.terminate();
+          } finally {
+            closing = undefined;
+          }
+        }
+      })();
+      return closing;
+    },
+  };
+}
+function validatePage(after: number, limit: number): void {
+  if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 10000)
+    throw new RuntimeError('INVALID_QUERY', 'invalid query cursor/limit');
+}

@@ -1,0 +1,384 @@
+import { expect, it } from 'vitest';
+import { mkdir, mkdtemp, writeFile, readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:net';
+import { createHash } from 'node:crypto';
+import { modelFixture, nativeResponse, callItem, textItem } from './fixtures/responses-fixtures.js';
+import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
+import { formatProviderCatalog, parseProviderCatalog } from '../apps/runtime-host/src/provider-catalog.js';
+import { decodeCommand } from '@saturn-universe/protocol';
+import { openSqliteStore } from '@saturn-universe/storage';
+import { sendHostCommand } from '../apps/cli/src/host-command.js';
+
+const { invokeCli, followCli } = await import(
+  pathToFileURL(path.resolve('tests/fixtures/cli-process-fixture.mjs')).href
+);
+const { startHost, until, facts, effects } = await import(
+  pathToFileURL(path.resolve('tests/fixtures/host-process-fixture.mjs')).href
+);
+
+const submittedCommand = (text: string) => ['submit', '--text', text, '--command-id', randomUUID()];
+
+async function setup(handler?: Parameters<typeof modelFixture>[0]) {
+  const fixture = await modelFixture(
+    handler ??
+      ((body) => ({
+        response: nativeResponse(
+          (body.input as { type: string }[]).some((part) => part.type === 'function_call_output')
+            ? [textItem('DONE')]
+            : [textItem('Working', 'commentary'), callItem('counter', '{"delta":1}')],
+        ),
+      })),
+  );
+  const root = await mkdtemp(path.resolve('.tmp/m5-cli-'));
+  await mkdir(path.join(root, '.saturn'));
+  const file = path.join(root, '.saturn/config.toml');
+  await writeFile(
+    file,
+    formatProviderCatalog(
+      parseProviderCatalog({
+        version: 1,
+        default_profile: 'fixture',
+        profiles: {
+          fixture: {
+            provider_id: 'fixture',
+            revision: '1',
+            codec_version: 1,
+            base_url: fixture.baseURL,
+            model_id: 'fixed',
+            credential_ref: 'env:M5_FIXTURE_KEY',
+            capabilities: fixture.profile.models.fixed,
+          },
+        },
+        run_defaults: { permission_mode: 'default' },
+        counter: { approval: 'ask', reconcile: true },
+      }),
+    ),
+  );
+  const env = { ...fixtureProcessEnvironment(), M5_FIXTURE_KEY: 'synthetic-m5-' + randomUUID() };
+  const children = new Set();
+  let host = startHost(root, file, env, children);
+  await host.ready;
+  const cli = (args: string[], json = true) => invokeCli(root, args, env, json);
+  return {
+    root,
+    fixture,
+    env,
+    cli,
+    get host() {
+      return host;
+    },
+    async restart() {
+      host.child.kill('SIGKILL');
+      await host.exited;
+      host = startHost(root, file, env, children);
+      await host.ready;
+    },
+    async close() {
+      if (host.child.exitCode === null && host.child.signalCode === null) {
+        await cli(['shutdown']);
+        await host.exited;
+      }
+      await fixture.close();
+      expect(children.size).toBe(0);
+    },
+  };
+}
+
+it('submits from an empty workspace, retries without extra session/model/effect, and reconnects approval after Host restart', async () => {
+  const f = await setup();
+  try {
+    const args = submittedCommand('Increment counter once, then DONE.');
+    const first = await f.cli(args);
+    expect(first).toMatchObject({ exitCode: 0, stderr: '' });
+    const run = first.frames[0].result;
+    expect((await f.cli(args)).frames[0].result).toEqual(run);
+    const paused = await f.cli(['attach', run.runId, '--limit', '2', '--poll-ms', '10']);
+    expect(paused.frames.at(-1).result).toMatchObject({ status: 'paused', hasMore: false });
+    const events = paused.frames.flatMap((frame: any) => frame.result.events);
+    expect(
+      events.some((event: any) => event.type === 'message.assistant.added' && event.text === 'Working'),
+    ).toBe(true);
+    expect(events.some((event: any) => event.type === 'tool.approval.requested')).toBe(true);
+    expect(events.every((event: any) => !('payload' in event) && !('response' in event))).toBe(true);
+    const before = (await f.cli(['query', run.runId])).frames[0].result;
+    expect(before.steps).toContainEqual(expect.objectContaining({ kind: 'model', status: 'completed' }));
+    const blocked = await f.cli(['resume', run.runId]);
+    expect(blocked).toMatchObject({
+      exitCode: 1,
+      frames: [{ ok: false, error: { code: 'RUN_BLOCKED', diagnosticId: expect.any(String) } }],
+    });
+    await f.restart();
+    const cursor = paused.frames.at(-1).result.cursor;
+    const reconnected = await f.cli(['attach', run.runId, '--after', cursor]);
+    expect(reconnected.frames.flatMap((frame: any) => frame.result.events)).toEqual([]);
+    const tool = before.tools[0];
+    const approval = [
+      'approval',
+      run.runId,
+      '--approval',
+      tool.approval.request.approvalId,
+      '--tool-call',
+      tool.call.id,
+      '--approve',
+      '--defer-resume',
+      '--command-id',
+      'approval-once',
+    ];
+    expect((await f.cli(approval)).exitCode).toBe(0);
+    expect((await f.cli(approval)).exitCode).toBe(0);
+    expect((await f.cli(['query', run.runId])).frames[0].result.status).toBe('paused');
+    expect(await effects(f.root)).toHaveLength(0);
+    expect((await f.cli(['resume', run.runId, '--command-id', 'resume-once'])).exitCode).toBe(0);
+    expect((await f.cli(['resume', run.runId, '--command-id', 'resume-once'])).exitCode).toBe(0);
+    const final = await f.cli(['attach', run.runId, '--after', cursor]);
+    expect(final.frames.at(-1).result.status).toBe('completed');
+    expect(
+      final.frames
+        .flatMap((frame: any) => frame.result.events)
+        .every((event: any) => BigInt(event.position) > BigInt(cursor)),
+    ).toBe(true);
+    const requests = f.fixture.requests.length;
+    const factsBefore = facts(f.root).length;
+    expect((await f.cli(args)).frames[0].result).toEqual(run);
+    expect(f.fixture.requests.length).toBe(requests);
+    expect(facts(f.root)).toHaveLength(factsBefore);
+    expect(await effects(f.root)).toHaveLength(1);
+    const history = facts(f.root);
+    expect(history.filter((event: any) => event.event_type === 'session.created')).toHaveLength(1);
+    expect(history.filter((event: any) => event.event_type === 'run.created')).toHaveLength(1);
+    const binding = history.find((event: any) => event.event_type === 'run.agent.attached').payload.membership
+      .config;
+    expect(binding.providerBinding).toMatchObject({ profileId: 'fixture', codecVersion: 1 });
+    const human = await f.cli(['refresh', run.runId], false);
+    expect(human.stdout).toContain('Step ');
+    expect(human.stdout).toContain('Tool ');
+    expect(human.stdout).not.toContain('"ok"');
+    expect(JSON.stringify([first, paused, final, human, f.host.stderr])).not.toContain(f.env.M5_FIXTURE_KEY);
+    await f.cli(['shutdown']);
+    await f.host.exited;
+    const store = await openSqliteStore({
+      filename: path.join(f.root, '.saturn/runtime.sqlite'),
+      instanceId: randomUUID(),
+    });
+    try {
+      const beforeRebuild = await store.runDetails(run.runId);
+      await store.rebuild();
+      expect(await store.runDetails(run.runId)).toEqual(beforeRebuild);
+    } finally {
+      await store.close();
+    }
+  } finally {
+    await f.close();
+  }
+}, 45000);
+
+it('keeps side questions out of the mutation queue and cancels their work on disconnect or shutdown', async () => {
+  const stalledQuestion = 'hold the side answer';
+  const shutdownQuestion = 'hold the answer during shutdown';
+  const started = new Set<string>();
+  let releaseAnswer!: () => void;
+  const blocked = new Promise<void>((resolve) => {
+    releaseAnswer = resolve;
+  });
+  const f = await setup(async (body) => {
+    const input = JSON.stringify(body.input);
+    for (const question of [stalledQuestion, shutdownQuestion]) {
+      if (!input.includes(question)) continue;
+      started.add(question);
+      await blocked;
+    }
+    return { response: nativeResponse([textItem('A plain text answer')]) };
+  });
+  const disconnected = new AbortController();
+  try {
+    const { runId, sessionId } = (await f.cli(submittedCommand('Write a short description'))).frames[0]
+      .result;
+    expect((await f.cli(['wait', runId])).frames[0].result.status).toBe('completed');
+    const { workspaceId } = await sendHostCommand(f.root, { type: 'session.query', sessionId });
+    if (workspaceId === undefined) throw new Error('Session is missing its workspace ID');
+    const ask = (question: string, signal?: AbortSignal) =>
+      sendHostCommand(f.root, { type: 'session.btw', sessionId, question }, { signal, timeoutMs: 6000 });
+
+    const first = ask(stalledQuestion, disconnected.signal).catch((error: unknown) => error);
+    await expect.poll(() => started.has(stalledQuestion), { timeout: 5000 }).toBe(true);
+    await expect(
+      sendHostCommand(
+        f.root,
+        { type: 'session.create', workspaceId, title: 'Another session' },
+        { timeoutMs: 2500 },
+      ),
+    ).resolves.toMatchObject({ sessionId: expect.any(String) });
+
+    disconnected.abort();
+    await expect(first).resolves.toMatchObject({ code: 'HOST_DISCONNECTED' });
+    await expect(ask('How did the description end?')).resolves.toEqual({ answer: 'A plain text answer' });
+
+    const duringShutdown = ask(shutdownQuestion).catch((error: unknown) => error);
+    await expect.poll(() => started.has(shutdownQuestion), { timeout: 5000 }).toBe(true);
+    await expect(sendHostCommand(f.root, { type: 'host.shutdown' })).resolves.toEqual({ stopping: true });
+    await expect.poll(() => f.host.child.exitCode, { timeout: 5000 }).toBe(0);
+    await f.host.exited;
+    await expect(duringShutdown).resolves.toBeInstanceOf(Error);
+  } finally {
+    disconnected.abort();
+    releaseAnswer();
+    await f.close();
+  }
+}, 30000);
+
+it('denies approval without applying a tool and cancels a paused Run idempotently', async () => {
+  const f = await setup();
+  try {
+    const first = (await f.cli(submittedCommand('counter once'))).frames[0].result;
+    await f.cli(['attach', first.runId]);
+    const tool = (await f.cli(['query', first.runId])).frames[0].result.tools[0];
+    const deny = [
+      'approval',
+      first.runId,
+      '--approval',
+      tool.approval.request.approvalId,
+      '--tool-call',
+      tool.call.id,
+      '--deny',
+      '--command-id',
+      'deny-once',
+    ];
+    expect((await f.cli(deny)).exitCode).toBe(0);
+    expect((await f.cli(deny)).exitCode).toBe(0);
+    expect((await f.cli(['attach', first.runId])).exitCode).toBe(0);
+    expect(await effects(f.root)).toHaveLength(0);
+    const second = (await f.cli(submittedCommand('counter once'))).frames[0].result;
+    await f.cli(['attach', second.runId]);
+    expect((await f.cli(['cancel', second.runId, '--command-id', 'cancel-once'])).exitCode).toBe(0);
+    expect((await f.cli(['cancel', second.runId, '--command-id', 'cancel-once'])).exitCode).toBe(0);
+    expect((await f.cli(['query', second.runId])).exitCode).toBe(5);
+    expect(await effects(f.root)).toHaveLength(0);
+  } finally {
+    await f.close();
+  }
+}, 30000);
+
+it('keeps a running task alive when the observer disconnects, catches up once, and cancels during an in-flight model call', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const f = await setup(async () => {
+    await gate;
+    return { response: nativeResponse([textItem('OK')]) };
+  });
+  try {
+    const run = (await f.cli(submittedCommand('OK'))).frames[0].result;
+    const observer = followCli(f.root, ['attach', run.runId, '--poll-ms', '10'], f.env);
+    await until(
+      () => observer.frames,
+      (frames: any[]) => frames.length > 0,
+    );
+    const cursor = observer.frames.at(-1).result.cursor;
+    observer.child.kill('SIGKILL');
+    await observer.exited;
+    expect((await f.cli(['query', run.runId])).frames[0].result.status).toBe('running');
+    const cancel = await f.cli(['cancel', run.runId]);
+    expect(cancel.exitCode).toBe(0);
+    const final = await f.cli(['attach', run.runId, '--after', cursor]);
+    expect(final.exitCode).toBe(5);
+    expect(
+      final.frames
+        .flatMap((frame: any) => frame.result.events)
+        .every((event: any) => BigInt(event.position) > BigInt(cursor)),
+    ).toBe(true);
+    expect(f.fixture.requests).toHaveLength(1);
+  } finally {
+    release();
+    await f.close();
+  }
+}, 30000);
+
+it('reports safe usage, unavailable Host, invalid cursor and failed Run diagnostics in JSON and text', async () => {
+  const f = await setup(() => ({ status: 500, text: 'synthetic-private-response' }));
+  try {
+    const usage = await f.cli(['submit', '--text', 'secret-input', '--unknown']);
+    expect(usage).toMatchObject({
+      exitCode: 2,
+      stderr: '',
+      frames: [{ error: { code: 'USAGE', diagnosticId: expect.any(String) } }],
+    });
+    expect(JSON.stringify(usage)).not.toContain('secret-input');
+    const run = (await f.cli(submittedCommand('OK'))).frames[0].result;
+    const invalid = await f.cli(['progress', run.runId, '--after', '9223372036854775807']);
+    expect(invalid).toMatchObject({ exitCode: 2, frames: [{ error: { code: 'INVALID_CURSOR' } }] });
+    const final = await f.cli(['attach', run.runId, '--poll-ms', '10']);
+    expect(final.exitCode).toBe(4);
+    const query = await f.cli(['query', run.runId]);
+    expect(query).toMatchObject({
+      exitCode: 4,
+      frames: [{ result: { error: { code: expect.any(String), diagnosticId: expect.any(String) } } }],
+    });
+    expect(JSON.stringify([final, query, f.host.stderr])).not.toContain('synthetic-private-response');
+    expect((await f.cli(['query', run.runId], false)).stderr).toMatch(/diagnosticId=/);
+    const second = startHost(f.root, path.join(f.root, '.saturn/config.toml'), f.env, new Set());
+    await expect(second.ready).rejects.toBeDefined();
+    await second.exited;
+    expect(second.stderr).toContain('WORKSPACE_OWNED');
+    expect(second.stderr).toContain('diagnosticId');
+    await f.cli(['shutdown']);
+    await f.host.exited;
+    expect(await f.cli(['status'])).toMatchObject({
+      exitCode: 3,
+      stderr: '',
+      frames: [{ error: { code: 'HOST_UNAVAILABLE', diagnosticId: expect.any(String) } }],
+    });
+    const human = await f.cli(['status'], false);
+    expect(human.exitCode).toBe(3);
+    expect(human.stdout).toBe('');
+    expect(human.stderr).toContain('运行 saturn 打开工作台');
+  } finally {
+    await f.close();
+  }
+}, 30000);
+
+it('rejects malformed progress protocol fields and preserves the old envelope', () => {
+  const envelope = { protocolVersion: 1, commandId: 'c', requestId: 'r' };
+  for (const after of ['-1', '01', '1.1', '9223372036854775808'])
+    expect(() =>
+      decodeCommand(
+        JSON.stringify({ ...envelope, command: { type: 'run.progress', runId: 'r', after, limit: 10 } }),
+      ),
+    ).toThrow();
+  expect(
+    decodeCommand(
+      JSON.stringify({ ...envelope, command: { type: 'run.progress', runId: 'r', after: '0', limit: 1 } }),
+    ).protocolVersion,
+  ).toBe(1);
+});
+
+it('rejects malformed or mismatched Host replies without echoing raw data', async () => {
+  const root = await mkdtemp(path.resolve('.tmp/m5-wire-'));
+  await mkdir(path.join(root, '.saturn'));
+  const key = createHash('sha256')
+    .update(process.platform === 'win32' ? root.toLowerCase() : root)
+    .digest('hex');
+  const endpoint =
+    process.platform === 'win32' ? `\\\\.\\pipe\\saturn-${key}` : path.join(root, '.saturn/runtime.sock');
+  for (const wire of ['private-provider-body\n', '{"requestId":"wrong","ok":true,"result":{}}\n']) {
+    const server = createServer((socket) => {
+      socket.once('data', () => socket.end(wire));
+    });
+    await new Promise<void>((resolve) => server.listen(endpoint, resolve));
+    try {
+      const result = await invokeCli(root, ['status'], fixtureProcessEnvironment());
+      expect(result).toMatchObject({
+        exitCode: 2,
+        stderr: '',
+        frames: [{ error: { code: 'INVALID_REPLY', diagnosticId: expect.any(String) } }],
+      });
+      expect(result.stdout).not.toContain('private-provider-body');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+  expect(await readFile('apps/cli/package.json', 'utf8')).toContain('"saturn"');
+});

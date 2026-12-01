@@ -1,0 +1,1720 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+import type {
+  ApprovalId,
+  CommandId,
+  EventPosition,
+  HostCommand,
+  RunId,
+  SessionId,
+  TeamState,
+  TodoItem,
+  ToolCallId,
+  WorkspaceId,
+} from '@saturn-universe/core';
+import { openSqliteStore } from '@saturn-universe/storage';
+import { composeRuntime } from '../apps/runtime-host/src/composition.js';
+import { formatProviderCatalog, parseProviderCatalog } from '../apps/runtime-host/src/provider-catalog.js';
+import { fixtureProcessEnvironment } from './fixtures/fixture-server.js';
+import { extractSpawnTeamCall } from '../packages/runtime/src/team-loop.js';
+import { callItem, modelFixture, nativeResponse, textItem } from './fixtures/responses-fixtures.js';
+
+const { startHost, hostCommand } = await import(
+  pathToFileURL(path.resolve('tests/fixtures/host-process-fixture.mjs')).href
+);
+
+afterEach(() => vi.unstubAllEnvs());
+
+const final = (text: string, id: string) => ({
+  response: nativeResponse([textItem(text, 'final_answer', 'msg_' + id)]),
+});
+const call = (name: string, args: object, id: string) => ({
+  response: nativeResponse([callItem(name, JSON.stringify(args), id)]),
+});
+
+async function setupTeamHost(
+  handler: Parameters<typeof modelFixture>[0],
+  options: { workspaceTools?: boolean } = {},
+) {
+  const fixture = await modelFixture(handler);
+  const root = await mkdtemp(path.resolve('.tmp/v01-team-'));
+  const home = await mkdtemp(path.resolve('.tmp/v01-team-home-'));
+  vi.stubEnv('SATURN_HOME', home);
+  vi.stubEnv('SATURN_V01_TEAM_KEY', 'synthetic-v01-team-key');
+
+  await mkdir(path.join(root, '.saturn'), { recursive: true });
+  const catalog = parseProviderCatalog({
+    version: 1,
+    default_profile: 'main',
+    workspace_tools: options.workspaceTools ?? false,
+    run_defaults: { max_model_attempts: 16 },
+    profiles: {
+      main: {
+        provider_id: 'main-provider',
+        revision: '1',
+        codec_version: 1,
+        base_url: fixture.baseURL,
+        model_id: 'fixed',
+        credential_ref: 'env:SATURN_V01_TEAM_KEY',
+        capabilities: fixture.profile.models.fixed,
+      },
+    },
+    team_presets: {
+      duo: {
+        concurrency: 2,
+        members: [
+          { id: 'alpha', parent: 'main', task: 'Alpha handles {{prompt}}' },
+          { id: 'beta', parent: 'main', task: 'Beta reviews {{prompt}}' },
+        ],
+      },
+    },
+  });
+  await writeFile(path.join(root, '.saturn/config.toml'), formatProviderCatalog(catalog));
+
+  const dbPath = path.join(root, '.saturn/runtime.sqlite');
+  let store = await openSqliteStore({ filename: dbPath, instanceId: randomUUID() });
+  let host = await composeRuntime(store, root);
+
+  const send = (command: HostCommand) =>
+    host.handle({
+      protocolVersion: 1,
+      requestId: randomUUID(),
+      commandId: randomUUID() as CommandId,
+      command,
+    });
+  const ws = (await send({ type: 'workspace.create', rootUri: pathToFileURL(root).href })) as {
+    workspaceId: WorkspaceId;
+  };
+  const sess = (await send({
+    type: 'session.create',
+    workspaceId: ws.workspaceId,
+    title: 'dynamic-team-test',
+  })) as { sessionId: SessionId };
+
+  return {
+    root,
+    fixture,
+    get store() {
+      return store;
+    },
+    get host() {
+      return host;
+    },
+    send,
+    workspaceId: ws.workspaceId,
+    sessionId: sess.sessionId,
+    async reopen() {
+      await host.close();
+      await store.close();
+      store = await openSqliteStore({ filename: dbPath, instanceId: randomUUID() });
+      host = await composeRuntime(store, root);
+      await host.recover();
+    },
+    async close() {
+      await host.close();
+      await store.close();
+      await fixture.close();
+    },
+  };
+}
+
+it('injects host environment snapshot, updates todos via todo_write, and returns enriched session.query stats', async () => {
+  const seenInstructions: string[] = [];
+  const f = await setupTeamHost(
+    (body, index) => {
+      seenInstructions.push(typeof body.instructions === 'string' ? body.instructions : '');
+      const input = body.input as { type: string; call_id?: string }[];
+      if (index === 0) {
+        return call(
+          'todo_write',
+          {
+            todos: [
+              { id: 't1', content: 'Inspect config', status: 'completed' },
+              { id: 't2', content: 'Verify output', status: 'in_progress' },
+            ],
+          },
+          'todo_1',
+        );
+      }
+      if (input.some((item) => item.type === 'function_call_output' && item.call_id === 'todo_1')) {
+        return final('RUN1_DONE', 'r1_done');
+      }
+      return final('RUN2_DONE', 'r2_done');
+    },
+    { workspaceTools: true },
+  );
+
+  try {
+    await writeFile(path.join(f.root, 'sample.txt'), 'hello\n', 'utf8');
+
+    const initialSession = (await f.send({
+      type: 'session.query',
+      sessionId: f.sessionId,
+    })) as unknown as { runCount: number; turnCount: number; todos: TodoItem[] };
+    expect(initialSession).toMatchObject({
+      id: f.sessionId,
+      runCount: 0,
+      turnCount: 0,
+      todos: [],
+    });
+
+    const run1 = (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: f.sessionId,
+        content: [{ type: 'text', text: 'Track progress and finish run 1.' }],
+      },
+    })) as { runId: RunId };
+
+    await expect
+      .poll(async () => (await f.store.stateReader.run(run1.runId)).status, { timeout: 10000 })
+      .toBe('completed');
+
+    expect(seenInstructions[0]).toContain('Host environment:');
+    expect(seenInstructions[0]).toContain('<environment_context>');
+    expect(seenInstructions[0]).toContain('Workspace files:');
+    expect(seenInstructions[0]).toContain('sample.txt');
+
+    const progress = (await f.send({
+      type: 'run.progress',
+      runId: run1.runId,
+      after: '0' as EventPosition,
+      limit: 100,
+      interactive: true,
+    })) as { events: Record<string, unknown>[] };
+    expect(progress.events).toContainEqual(
+      expect.objectContaining({
+        type: 'tool.call.settled',
+        toolName: 'todo_write',
+        toolStatus: 'success',
+        todos: [
+          { id: 't1', content: 'Inspect config', status: 'completed' },
+          { id: 't2', content: 'Verify output', status: 'in_progress' },
+        ],
+      }),
+    );
+
+    const run2 = (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: f.sessionId,
+        content: [{ type: 'text', text: 'Run 2 question' }],
+      },
+    })) as { runId: RunId };
+
+    await expect
+      .poll(async () => (await f.store.stateReader.run(run2.runId)).status, { timeout: 10000 })
+      .toBe('completed');
+
+    const sessionAfter = (await f.send({
+      type: 'session.query',
+      sessionId: f.sessionId,
+    })) as unknown as { runCount: number; turnCount: number; todos: TodoItem[] };
+    expect(sessionAfter).toMatchObject({
+      id: f.sessionId,
+      runCount: 2,
+      turnCount: 2,
+      todos: [
+        { id: 't1', content: 'Inspect config', status: 'completed' },
+        { id: 't2', content: 'Verify output', status: 'in_progress' },
+      ],
+    });
+  } finally {
+    await f.close();
+  }
+}, 20000);
+
+it('isolates implicit read snapshots for parallel workers and rejects the stale writer', async () => {
+  const file = 'shared.txt';
+  const workerToolLists: string[][] = [];
+  const f = await setupTeamHost(
+    (body) => {
+      const input = body.input as {
+        type: string;
+        call_id?: string;
+        name?: string;
+        output?: string;
+        content?: { text?: string }[];
+      }[];
+      const tools = Array.isArray(body.tools) ? (body.tools as { name: string }[]).map((t) => t.name) : [];
+      const firstText = JSON.stringify(input[0] ?? '');
+      const isWorkerPrompt = firstText.includes('TASK ALPHA') || firstText.includes('TASK BETA');
+
+      if (isWorkerPrompt) {
+        workerToolLists.push(tools);
+        const writer = firstText.includes('TASK ALPHA') ? 'alpha' : 'beta';
+        const editOut = input.find(
+          (item) => item.type === 'function_call_output' && item.call_id === 'edit_' + writer,
+        );
+        if (editOut) {
+          return final(
+            writer + (editOut.output?.includes('FILE_VERSION_CONFLICT') ? ' stale' : ' applied'),
+            writer,
+          );
+        }
+        const readOut = input.find(
+          (item) => item.type === 'function_call_output' && item.call_id === 'read_' + writer,
+        );
+        if (!readOut) return call('read_file', { path: file }, 'read_' + writer);
+        return call('edit_file', { path: file, old_text: 'before', new_text: writer }, 'edit_' + writer);
+      }
+
+      if (JSON.stringify(input).includes('All team workers have completed their tasks')) {
+        return final('MAIN TEAM FINAL', 'main_final');
+      }
+      if (input.some((item) => item.type === 'function_call_output' && item.call_id === 'spawn_1')) {
+        return final('Team spawned; waiting for worker reports.', 'main_spawned');
+      }
+      return call(
+        'spawn_team',
+        {
+          reason: 'Two parallel workers will test shared file edit',
+          concurrency: 2,
+          members: [
+            { id: 'alpha', parent: 'main', task: 'TASK ALPHA' },
+            { id: 'beta', parent: 'main', task: 'TASK BETA' },
+          ],
+        },
+        'spawn_1',
+      );
+    },
+    { workspaceTools: true },
+  );
+
+  try {
+    await writeFile(path.join(f.root, file), 'before\n');
+    const { runId } = (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: f.sessionId,
+        content: [{ type: 'text', text: 'Update shared.txt cleanly.' }],
+      },
+    })) as { runId: RunId };
+
+    await expect
+      .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 10000 })
+      .toBe('paused');
+
+    for (const toolNames of workerToolLists) {
+      expect(toolNames).not.toContain('spawn_team');
+      expect(toolNames).not.toContain('todo_write');
+      expect(toolNames).toContain('read_file');
+      expect(toolNames).toContain('glob');
+      expect(toolNames).toContain('grep');
+    }
+
+    const details = (await f.send({ type: 'run.query', runId })) as {
+      tools: {
+        call: { id: string; toolName: string; toolVersion: string };
+        approval?: { request: { approvalId: string } };
+      }[];
+    };
+    const edits = details.tools.filter((t) => t.call.toolName === 'edit_file');
+    expect(edits).toHaveLength(2);
+    for (const edit of edits) expect(edit.call.toolVersion).toBe('5');
+
+    for (const [idx, edit] of edits.entries()) {
+      await f.send({
+        type: 'tool.approval.resolve',
+        decision: {
+          approvalId: edit.approval!.request.approvalId as ApprovalId,
+          toolCallId: edit.call.id as ToolCallId,
+          approved: true,
+          decidedBy: 'test-user',
+          decidedAt: new Date().toISOString(),
+          reason: 'approve test edit',
+        },
+        resume: idx === edits.length - 1,
+      });
+    }
+
+    await expect
+      .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 10000 })
+      .toBe('completed');
+
+    const inbox = (await f.send({ type: 'team.inbox', runId })) as unknown as Pick<TeamState, 'inbox'>;
+    const reports = inbox.inbox.map((m) => m.text).sort();
+    expect(reports).toEqual(['alpha applied', 'beta stale']);
+    expect(await readFile(path.join(f.root, file), 'utf8')).toBe('alpha\n');
+
+    const progress = (await f.send({
+      type: 'run.progress',
+      runId,
+      after: '0' as EventPosition,
+      limit: 200,
+      interactive: true,
+    })) as { events: Record<string, unknown>[] };
+    expect(progress.events).toContainEqual(
+      expect.objectContaining({
+        type: 'tool.call.settled',
+        toolName: 'spawn_team',
+        toolStatus: 'success',
+        team: expect.objectContaining({ concurrency: 2 }),
+      }),
+    );
+    expect(progress.events).toContainEqual(
+      expect.objectContaining({ type: 'run.team.planned', decision: 'team' }),
+    );
+    expect(progress.events).toContainEqual(
+      expect.objectContaining({
+        type: 'run.team.message.sent',
+        from: 'alpha',
+        to: 'main',
+        text: 'alpha applied',
+      }),
+    );
+    expect(progress.events).toContainEqual(
+      expect.objectContaining({ type: 'message.assistant.added', memberId: 'alpha', text: 'alpha applied' }),
+    );
+    expect(progress.events).toContainEqual(
+      expect.objectContaining({
+        type: 'message.assistant.added',
+        memberId: 'main',
+        text: 'MAIN TEAM FINAL',
+      }),
+    );
+  } finally {
+    await f.close();
+  }
+}, 30000);
+
+it.each([
+  ['second wave', ['implementation']],
+  ['duplicate member ID', ['scout']],
+  ['Run member limit', Array.from({ length: 15 }, (_, index) => `implementation-${index}`)],
+] as const)(
+  'handles %s after the first team wave',
+  async (scenario, secondIds) => {
+    const f = await setupTeamHost((body) => {
+      const input = body.input as { type: string; call_id?: string }[];
+      const first = JSON.stringify(input[0] ?? '');
+      const joined = JSON.stringify(input);
+      if (first.includes('WAVE ONE TASK')) return final('WAVE ONE REPORT', 'wave-one-worker');
+      if (first.includes('WAVE TWO TASK')) return final('WAVE TWO REPORT', 'wave-two-worker');
+      if (joined.includes('WAVE TWO REPORT')) return final('Both waves are done.', 'all-done');
+      const settled = (id: string) =>
+        input.some((item) => item.type === 'function_call_output' && item.call_id === id);
+      if (joined.includes('WAVE ONE REPORT')) {
+        if (settled('spawn-second')) return final('Second wave requested.', 'second-requested');
+        return call(
+          'spawn_team',
+          {
+            reason: 'Implement the changes after scouting',
+            members: secondIds.map((id) => ({ id, parent: 'main', task: 'WAVE TWO TASK' })),
+          },
+          'spawn-second',
+        );
+      }
+      if (settled('spawn-first')) return final('First wave requested.', 'first-requested');
+      return call(
+        'spawn_team',
+        {
+          reason: 'Scout the available fixtures',
+          members: [{ id: 'scout', parent: 'main', task: 'WAVE ONE TASK' }],
+        },
+        'spawn-first',
+      );
+    });
+    try {
+      const { runId } = (await f.send({
+        type: 'run.submit',
+        input: {
+          workspaceId: f.workspaceId,
+          sessionId: f.sessionId,
+          content: [{ type: 'text', text: 'Inspect and implement in two waves' }],
+        },
+      })) as { runId: RunId };
+      const accepted = scenario === 'second wave';
+      await expect
+        .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 10000 })
+        .toBe(accepted ? 'completed' : 'failed');
+      await f.store.rebuild();
+      const team = (await f.store.stateReader.team!(runId))!;
+      const workers = accepted ? ['scout', 'implementation'] : ['scout'];
+      expect(team.members.map(({ id }) => id)).toEqual(['main', ...workers]);
+      expect(team.tasks.map(({ memberId, status }) => [memberId, status])).toEqual(
+        workers.map((id) => [id, 'completed']),
+      );
+      expect(team.inbox.map(({ from, to, text, readAt }) => [from, to, text, Boolean(readAt)])).toEqual([
+        ['scout', 'main', 'WAVE ONE REPORT', true],
+        ...(accepted ? [['implementation', 'main', 'WAVE TWO REPORT', true]] : []),
+      ]);
+      const sessions = await f.store.stateReader.ownedAgentSessions(runId);
+      for (const [index, worker] of team.members.slice(1).entries()) {
+        const report = index === 0 ? 'WAVE ONE REPORT' : 'WAVE TWO REPORT';
+        expect(sessions.find(({ id }) => id === worker.agentSessionId)?.status).toBe('archived');
+        expect(JSON.stringify((await f.store.surfaceReader.read(worker.agentSessionId)).items)).toContain(
+          report,
+        );
+      }
+      if (accepted) {
+        const root = await f.store.surfaceReader.read(team.members[0]!.agentSessionId);
+        const reports = root.items.filter(
+          ({ message }) =>
+            message.role === 'user' &&
+            JSON.stringify(message.content).includes('Team reports from direct reports'),
+        );
+        expect(reports).toHaveLength(2);
+        expect(JSON.stringify(reports[0])).toContain('WAVE ONE REPORT');
+        expect(JSON.stringify(reports[1])).toContain('WAVE TWO REPORT');
+        expect(JSON.stringify(reports[1])).not.toContain('WAVE ONE REPORT');
+      }
+    } finally {
+      await f.close();
+    }
+  },
+  20000,
+);
+
+it('injects teamHint prompt, applies teamHint concurrency fallback, and enforces maxMembers', async () => {
+  const seenInstructions: string[] = [];
+  let spawnExceeds = false;
+
+  const f = await setupTeamHost((body) => {
+    seenInstructions.push(typeof body.instructions === 'string' ? body.instructions : '');
+    const input = body.input as { type: string; call_id?: string }[];
+    const firstText = JSON.stringify(input[0] ?? '');
+    if (firstText.includes('WORKER TASK')) return final('WORKER DONE', 'w');
+    if (JSON.stringify(input).includes('All team workers have completed'))
+      return final('SYNTH DONE', 'm_synth');
+    if (input.some((item) => item.type === 'function_call_output' && item.call_id?.startsWith('sp_'))) {
+      return final('Spawned.', 'm_wait');
+    }
+    return call(
+      'spawn_team',
+      {
+        reason: 'Split work',
+        members: spawnExceeds
+          ? [
+              { id: 'w1', parent: 'main', task: 'WORKER TASK 1' },
+              { id: 'w2', parent: 'main', task: 'WORKER TASK 2' },
+              { id: 'w3', parent: 'main', task: 'WORKER TASK 3' },
+            ]
+          : [{ id: 'w1', parent: 'main', task: 'WORKER TASK 1' }],
+      },
+      spawnExceeds ? 'sp_exceed' : 'sp_ok',
+    );
+  });
+
+  try {
+    await expect(
+      f.send({
+        type: 'run.submit',
+        input: {
+          workspaceId: f.workspaceId,
+          sessionId: f.sessionId,
+          content: [{ type: 'text', text: 'Conflicting selectors' }],
+          teamPreset: 'duo',
+          teamHint: { force: true },
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
+
+    const okRun = (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: f.sessionId,
+        content: [{ type: 'text', text: 'Use team hint' }],
+        teamHint: { force: true, maxMembers: 2, concurrency: 3 },
+      },
+    })) as { runId: RunId };
+
+    await expect
+      .poll(async () => (await f.store.stateReader.run(okRun.runId)).status, { timeout: 10000 })
+      .toBe('completed');
+
+    expect(seenInstructions[0]).toContain('Team mode hint (/team):');
+    expect(seenInstructions[0]).toContain('Maximum worker members: 2.');
+    expect(seenInstructions[0]).toContain('Requested worker concurrency: 3.');
+    const team = await f.store.stateReader.team!(okRun.runId);
+    expect(team?.concurrency).toBe(3);
+
+    spawnExceeds = true;
+    const badSess = (await f.send({
+      type: 'session.create',
+      workspaceId: f.workspaceId,
+      title: 'max-members-exceeded',
+    })) as { sessionId: SessionId };
+    const badRun = (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: badSess.sessionId,
+        content: [{ type: 'text', text: 'Exceed maxMembers' }],
+        teamHint: { maxMembers: 2 },
+      },
+    })) as { runId: RunId };
+
+    await expect
+      .poll(async () => (await f.store.stateReader.run(badRun.runId)).status, { timeout: 10000 })
+      .toBe('failed');
+  } finally {
+    await f.close();
+  }
+}, 20000);
+
+it('expands teamPreset {{prompt}} and rejects unknown teamPreset', async () => {
+  const seenPrompts: string[] = [];
+  const f = await setupTeamHost((body) => {
+    const text = JSON.stringify(body.input);
+    seenPrompts.push(text);
+    if (text.includes('Alpha handles')) return final('ALPHA OK', 'a');
+    if (text.includes('Beta reviews')) return final('BETA OK', 'b');
+    return final('MAIN PRESET OK', 'm');
+  });
+
+  try {
+    await expect(
+      f.send({
+        type: 'run.submit',
+        input: {
+          workspaceId: f.workspaceId,
+          sessionId: f.sessionId,
+          content: [{ type: 'text', text: 'auth module' }],
+          teamPreset: 'missing',
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
+
+    const { runId } = (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: f.sessionId,
+        content: [{ type: 'text', text: 'auth module' }],
+        teamPreset: 'duo',
+      },
+    })) as { runId: RunId };
+
+    await expect
+      .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 10000 })
+      .toBe('completed');
+
+    expect(seenPrompts.some((p) => p.includes('Alpha handles auth module'))).toBe(true);
+    expect(seenPrompts.some((p) => p.includes('Beta reviews auth module'))).toBe(true);
+  } finally {
+    await f.close();
+  }
+}, 20000);
+
+it('recovers cleanly across Host restarts mid-worker after dynamic spawn_team', async () => {
+  let workerGate!: () => void;
+  let workerEntered!: () => void;
+  const workerGatePromise = new Promise<void>((r) => {
+    workerGate = r;
+  });
+  const workerEnteredPromise = new Promise<void>((r) => {
+    workerEntered = r;
+  });
+  let spawnCalls = 0;
+
+  const fixture = await modelFixture(async (body) => {
+    const input = body.input as { type: string; call_id?: string }[];
+    const joined = JSON.stringify(input);
+    if (joined.includes('WORKER RECOVERY TASK')) {
+      workerEntered();
+      await workerGatePromise;
+      return final('WORKER DONE', 'w1');
+    }
+    if (joined.includes('All team workers have completed')) {
+      return final('MAIN RECOVERY DONE', 'main_synth');
+    }
+    if (input.some((item) => item.type === 'function_call_output' && item.call_id === 'spawn_rec')) {
+      return final('Spawned worker w1.', 'main_spawn');
+    }
+    spawnCalls++;
+    return call(
+      'spawn_team',
+      {
+        reason: 'Recovery test team',
+        members: [{ id: 'w1', parent: 'main', task: 'WORKER RECOVERY TASK' }],
+      },
+      'spawn_rec',
+    );
+  });
+
+  const root = await mkdtemp(path.resolve('.tmp/v01-team-rec-'));
+  const home = await mkdtemp(path.resolve('.tmp/v01-team-rec-home-'));
+  const catalogPath = path.join(root, '.saturn/config.toml');
+  await mkdir(path.dirname(catalogPath), { recursive: true });
+  await writeFile(
+    catalogPath,
+    formatProviderCatalog(
+      parseProviderCatalog({
+        version: 1,
+        default_profile: 'main',
+        run_defaults: { max_model_attempts: 12 },
+        profiles: {
+          main: {
+            provider_id: 'main-provider',
+            revision: '1',
+            codec_version: 1,
+            base_url: fixture.baseURL,
+            model_id: 'fixed',
+            credential_ref: 'env:SATURN_V01_TEAM_KEY',
+            capabilities: fixture.profile.models.fixed,
+          },
+        },
+      }),
+    ),
+  );
+  const env = {
+    ...fixtureProcessEnvironment(),
+    SATURN_HOME: home,
+    SATURN_V01_TEAM_KEY: 'synthetic-v01-team-key',
+  };
+  const children = new Set<unknown>();
+  let host = startHost(root, catalogPath, env, children);
+  await host.ready;
+
+  try {
+    const ws = (await hostCommand(root, { type: 'workspace.create', rootUri: pathToFileURL(root).href })) as {
+      workspaceId: WorkspaceId;
+    };
+    const sess = (await hostCommand(root, {
+      type: 'session.create',
+      workspaceId: ws.workspaceId,
+      title: 'crash-recovery',
+    })) as { sessionId: SessionId };
+    const { runId } = (await hostCommand(root, {
+      type: 'run.submit',
+      input: {
+        workspaceId: ws.workspaceId,
+        sessionId: sess.sessionId,
+        content: [{ type: 'text', text: 'Test crash recovery' }],
+      },
+    })) as { runId: RunId };
+
+    await workerEnteredPromise;
+    const callsBeforeCrash = spawnCalls;
+    host.child.kill('SIGKILL');
+    await host.exited;
+
+    workerGate();
+    host = startHost(root, catalogPath, env, children);
+    await host.ready;
+
+    await expect
+      .poll(
+        async () => ((await hostCommand(root, { type: 'run.query', runId })) as { status: string }).status,
+        { timeout: 15000 },
+      )
+      .toBe('completed');
+
+    expect(spawnCalls).toBe(callsBeforeCrash);
+    const team = (await hostCommand(root, { type: 'team.query', runId })) as Omit<TeamState, 'inbox'>;
+    expect(team.tasks[0]?.status).toBe('completed');
+    await hostCommand(root, { type: 'host.shutdown' });
+    await host.exited;
+  } finally {
+    workerGate();
+    if (host.child.exitCode === null && host.child.signalCode === null) {
+      host.child.kill('SIGKILL');
+      await host.exited;
+    }
+    await fixture.close();
+    expect(children.size).toBe(0);
+  }
+}, 45000);
+
+it('pages large run_process output as plain text and filters with query via read_tool_result', async () => {
+  const seenOutputs: Record<string, string> = {};
+  const f = await setupTeamHost(
+    (body) => {
+      const input = body.input as { type: string; call_id?: string; output?: string }[];
+      for (const item of input) {
+        if (item.type === 'function_call_output' && item.call_id && item.output !== undefined) {
+          seenOutputs[item.call_id] = item.output;
+        }
+      }
+      if (!seenOutputs['proc_big']) {
+        return call(
+          'run_process',
+          { program: process.execPath, args: ['big_output.cjs'], cwd: '.' },
+          'proc_big',
+        );
+      }
+      if (!seenOutputs['page_0']) {
+        const toolCallId = /tool_call_id=([^,]+)/.exec(seenOutputs['proc_big'])?.[1];
+        return call('read_tool_result', { tool_call_id: toolCallId, byte_offset: 0 }, 'page_0');
+      }
+      if (!seenOutputs['query_needle']) {
+        const toolCallId = /tool_call_id=([^,]+)/.exec(seenOutputs['proc_big'])?.[1];
+        return call(
+          'read_tool_result',
+          { tool_call_id: toolCallId, query: 'NEEDLE_MATCH_TOKEN_XYZ' },
+          'query_needle',
+        );
+      }
+      return final('FOUND NEEDLE_MATCH_TOKEN_XYZ', 'done');
+    },
+    { workspaceTools: true },
+  );
+
+  try {
+    await writeFile(
+      path.join(f.root, 'big_output.cjs'),
+      [
+        'for (let i = 1; i <= 250; i++) {',
+        '  if (i === 150) console.log("LINE_150: NEEDLE_MATCH_TOKEN_XYZ");',
+        '  else console.log(`LINE_${String(i).padStart(3, "0")}: ` + "payload_data_".repeat(4));',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const { runId } = (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: f.sessionId,
+        permissionMode: 'full',
+        content: [{ type: 'text', text: 'Run big_output.cjs and locate NEEDLE_MATCH_TOKEN_XYZ.' }],
+      },
+    })) as { runId: RunId };
+
+    await expect
+      .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 15000 })
+      .toBe('completed');
+
+    expect(seenOutputs['proc_big']).toContain('Output truncated');
+    expect(seenOutputs['proc_big']).toContain('bytes omitted]');
+    expect(seenOutputs['proc_big']).toContain('LINE_001');
+    expect(seenOutputs['proc_big']).toContain('LINE_250');
+    expect(seenOutputs['proc_big']).not.toContain('NEEDLE_MATCH_TOKEN_XYZ');
+
+    const pageOutcome = JSON.parse(seenOutputs['page_0']!) as {
+      content: { text: string }[];
+    };
+    expect(pageOutcome.content[0]?.text).toContain('Process exit: 0\nstdout:\nLINE_001:');
+    expect(pageOutcome.content[0]?.text).not.toMatch(/^\{"content":/);
+    expect(seenOutputs['query_needle']).toContain('152: LINE_150: NEEDLE_MATCH_TOKEN_XYZ');
+    expect(seenOutputs['query_needle']).toContain('151: LINE_149:');
+    expect(seenOutputs['query_needle']).toContain('153: LINE_151:');
+
+    const details = (await f.send({ type: 'run.query', runId })) as {
+      tools: {
+        call: { id: string; toolName: string; arguments: { kind: string; value?: Record<string, unknown> } };
+        result: { outcome: { status: string; data?: Record<string, unknown> } };
+      }[];
+    };
+    const pageTool = details.tools.find(
+      (t) => t.call.toolName === 'read_tool_result' && t.call.arguments.value?.byte_offset === 0,
+    );
+    expect(pageTool?.result.outcome).toMatchObject({
+      status: 'success',
+      data: {
+        next_byte_offset: expect.any(Number),
+        total_bytes: expect.any(Number),
+        total_lines: expect.any(Number),
+      },
+    });
+    expect(Number(pageTool?.result.outcome.data?.total_bytes)).toBeGreaterThan(8192);
+
+    const queryTool = details.tools.find(
+      (t) =>
+        t.call.toolName === 'read_tool_result' && t.call.arguments.value?.query === 'NEEDLE_MATCH_TOKEN_XYZ',
+    );
+    expect(queryTool?.result.outcome).toMatchObject({
+      status: 'success',
+      data: {
+        matched_lines: 1,
+      },
+    });
+  } finally {
+    await f.close();
+  }
+}, 25000);
+
+it('triggers verification-gated continuation turn on premature mid-task bail-out and completes after verification', async () => {
+  const seenInputs: string[] = [];
+  const f = await setupTeamHost(
+    (body, index) => {
+      const input = body.input as { type: string; call_id?: string; output?: string }[];
+      seenInputs.push(JSON.stringify(input));
+      if (index === 0) {
+        return call('read_file', { path: 'check.txt' }, 'read_check');
+      }
+      if (index === 1) {
+        return final('目前还不能确定最终状态，还需要继续检查该文件。', 'premature_bail');
+      }
+      if (index === 2) {
+        return call(
+          'run_readonly_command',
+          {
+            program: process.platform === 'win32' ? 'findstr' : 'grep',
+            args: ['VERIFIED_OK', 'check.txt'],
+            cwd: '.',
+          },
+          'verify_cmd',
+        );
+      }
+      return final('已通过只读命令核实：STATUS=VERIFIED_OK。', 'verified_final');
+    },
+    { workspaceTools: true },
+  );
+
+  try {
+    await writeFile(path.join(f.root, 'check.txt'), 'STATUS=VERIFIED_OK\n', 'utf8');
+    const { runId } = (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: f.sessionId,
+        content: [{ type: 'text', text: 'Inspect check.txt and verify STATUS.' }],
+      },
+    })) as { runId: RunId };
+
+    await expect
+      .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 15000 })
+      .toBe('completed');
+
+    expect(f.fixture.requests).toHaveLength(4);
+    expect(seenInputs[2]).toContain('Continue using the available tools');
+    const turns = await f.store.stateReader.turns(runId);
+    expect(turns).toHaveLength(2);
+    expect(turns.every((t) => t.status === 'completed')).toBe(true);
+  } finally {
+    await f.close();
+  }
+}, 25000);
+
+it('supports two-level team delegation when mode team.max_depth=2 and hides spawn_team at depth 2 and default max_depth=1', async () => {
+  let w1Tools: string[] = [];
+  let leafTools: string[] = [];
+  let defaultWorkerTools: string[] = [];
+  let w1SubWorkSubpathSchema: unknown;
+
+  const fixture = await modelFixture(async (body) => {
+    const input = body.input as { type: string; call_id?: string }[];
+    const tools = ((body.tools as { name: string }[] | undefined) ?? []).map((t) => t.name);
+    const firstUser = JSON.stringify(input[0] ?? '');
+    const joined = JSON.stringify(input);
+
+    // Default max_depth=1 worker
+    if (firstUser.includes('DEFAULT_DEPTH1_TASK')) {
+      defaultWorkerTools = tools;
+      return final('DEFAULT_WORKER_DONE', 'dw_done');
+    }
+
+    // Depth-2 leaf worker
+    if (firstUser.includes('DEPTH2_LEAF_TASK')) {
+      leafTools = tools;
+      return final('LEAF1_VERIFIED_EVIDENCE', 'leaf1_done');
+    }
+
+    // Depth-1 worker turns
+    if (firstUser.includes('DEPTH1_SUBTEAM_TASK')) {
+      if (joined.includes('All of your delegated sub-workers')) {
+        expect(joined).toContain('LEAF1_VERIFIED_EVIDENCE');
+        return final('W1_SYNTHESIZED_REPORT', 'w1_synth');
+      }
+      if (input.some((item) => item.type === 'function_call_output' && item.call_id === 'w1_subspawn')) {
+        return final('Delegated leaf1.', 'w1_wait');
+      }
+      w1Tools = tools;
+      const spawnDef = (
+        body.tools as { name: string; parameters?: { properties?: Record<string, unknown> } }[] | undefined
+      )?.find((t) => t.name === 'spawn_team');
+      const membersSchema = spawnDef?.parameters?.properties?.members as
+        | { items?: { properties?: Record<string, unknown> } }
+        | undefined;
+      w1SubWorkSubpathSchema = membersSchema?.items?.properties?.workSubpath;
+      return call(
+        'spawn_team',
+        {
+          reason: 'Delegate leaf verification',
+          members: [{ id: 'leaf1', parent: 'w1', task: 'DEPTH2_LEAF_TASK', workSubpath: 'sub' }],
+        },
+        'w1_subspawn',
+      );
+    }
+
+    // Main synthesis turn
+    if (joined.includes('All team workers have completed')) {
+      if (joined.includes('W1_SYNTHESIZED_REPORT')) {
+        return final('MAIN_DEPTH2_OK', 'main_depth2_done');
+      }
+      return final('MAIN_DEFAULT_OK', 'main_default_done');
+    }
+
+    // Main post-spawn turns
+    if (input.some((item) => item.type === 'function_call_output' && item.call_id === 'main_spawn_d2')) {
+      return final('Spawned depth-1 worker w1.', 'main_wait_d2');
+    }
+    if (input.some((item) => item.type === 'function_call_output' && item.call_id === 'main_spawn_d1')) {
+      return final('Spawned default worker d1.', 'main_wait_d1');
+    }
+
+    if (firstUser.includes('Run default depth 1')) {
+      return call(
+        'spawn_team',
+        {
+          reason: 'Default depth test',
+          members: [{ id: 'd1', parent: 'main', task: 'DEFAULT_DEPTH1_TASK' }],
+        },
+        'main_spawn_d1',
+      );
+    }
+
+    return call(
+      'spawn_team',
+      {
+        reason: 'Two-level delegation',
+        members: [{ id: 'w1', parent: 'main', task: 'DEPTH1_SUBTEAM_TASK', workSubpath: 'mod-a' }],
+      },
+      'main_spawn_d2',
+    );
+  });
+
+  const root = await mkdtemp(path.resolve('.tmp/v01-team-depth2-'));
+  const home = await mkdtemp(path.resolve('.tmp/v01-team-depth2-home-'));
+  const catalogPath = path.join(root, '.saturn/config.toml');
+  await mkdir(path.dirname(catalogPath), { recursive: true });
+  await writeFile(
+    catalogPath,
+    formatProviderCatalog(
+      parseProviderCatalog({
+        version: 1,
+        default_profile: 'main',
+        workspace_tools: true,
+        run_defaults: { mode_ref: 'deep@1', max_model_attempts: 12 },
+        modes: {
+          'deep@1': {
+            display_name: 'Deep Team',
+            team: { max_depth: 2 },
+          },
+        },
+        profiles: {
+          main: {
+            provider_id: 'main-provider',
+            revision: '1',
+            codec_version: 1,
+            base_url: fixture.baseURL,
+            model_id: 'fixed',
+            credential_ref: 'env:SATURN_V01_TEAM_KEY',
+            capabilities: fixture.profile.models.fixed,
+          },
+        },
+      }),
+    ),
+  );
+  const env = {
+    ...fixtureProcessEnvironment(),
+    SATURN_HOME: home,
+    SATURN_V01_TEAM_KEY: 'synthetic-v01-team-key',
+  };
+  const children = new Set<unknown>();
+  const host = startHost(root, catalogPath, env, children);
+  await host.ready;
+
+  try {
+    const ws = (await hostCommand(root, { type: 'workspace.create', rootUri: pathToFileURL(root).href })) as {
+      workspaceId: WorkspaceId;
+    };
+    const sess = (await hostCommand(root, {
+      type: 'session.create',
+      workspaceId: ws.workspaceId,
+      title: 'depth-2-team',
+    })) as { sessionId: SessionId };
+
+    const deepRun = (await hostCommand(root, {
+      type: 'run.submit',
+      input: {
+        workspaceId: ws.workspaceId,
+        sessionId: sess.sessionId,
+        content: [{ type: 'text', text: 'Run two-level team' }],
+        config: { modeRef: 'deep@1' },
+      },
+    })) as { runId: RunId };
+
+    await expect
+      .poll(
+        async () =>
+          ((await hostCommand(root, { type: 'run.query', runId: deepRun.runId })) as { status: string })
+            .status,
+        {
+          timeout: 20000,
+        },
+      )
+      .toBe('completed');
+
+    expect(w1Tools).toContain('spawn_team');
+    expect(w1SubWorkSubpathSchema).toBeDefined();
+    expect(leafTools).not.toContain('spawn_team');
+
+    const deepTeam = (await hostCommand(root, { type: 'team.query', runId: deepRun.runId })) as Omit<
+      TeamState,
+      'inbox'
+    >;
+    expect(deepTeam.tasks.map((t) => `${t.memberId}:${t.status}`)).toEqual(
+      expect.arrayContaining(['w1:completed', 'leaf1:completed']),
+    );
+
+    await hostCommand(root, { type: 'host.shutdown' });
+    await host.exited;
+
+    const rootDefault = await mkdtemp(path.resolve('.tmp/v01-team-default-d1-'));
+    const homeDefault = await mkdtemp(path.resolve('.tmp/v01-team-default-d1-home-'));
+    const defaultCatalogPath = path.join(rootDefault, '.saturn/config.toml');
+    await mkdir(path.dirname(defaultCatalogPath), { recursive: true });
+    await writeFile(
+      defaultCatalogPath,
+      formatProviderCatalog(
+        parseProviderCatalog({
+          version: 1,
+          default_profile: 'main',
+          run_defaults: { max_model_attempts: 12 },
+          profiles: {
+            main: {
+              provider_id: 'main-provider',
+              revision: '1',
+              codec_version: 1,
+              base_url: fixture.baseURL,
+              model_id: 'fixed',
+              credential_ref: 'env:SATURN_V01_TEAM_KEY',
+              capabilities: fixture.profile.models.fixed,
+            },
+          },
+        }),
+      ),
+    );
+    const envDefault = { ...env, SATURN_HOME: homeDefault };
+    const hostDefault = startHost(rootDefault, defaultCatalogPath, envDefault, children);
+    await hostDefault.ready;
+    try {
+      const ws2 = (await hostCommand(rootDefault, {
+        type: 'workspace.create',
+        rootUri: pathToFileURL(rootDefault).href,
+      })) as { workspaceId: WorkspaceId };
+      const sess2 = (await hostCommand(rootDefault, {
+        type: 'session.create',
+        workspaceId: ws2.workspaceId,
+        title: 'default-depth-1',
+      })) as { sessionId: SessionId };
+      const defaultRun = (await hostCommand(rootDefault, {
+        type: 'run.submit',
+        input: {
+          workspaceId: ws2.workspaceId,
+          sessionId: sess2.sessionId,
+          content: [{ type: 'text', text: 'Run default depth 1' }],
+        },
+      })) as { runId: RunId };
+
+      await expect
+        .poll(
+          async () =>
+            (
+              (await hostCommand(rootDefault, { type: 'run.query', runId: defaultRun.runId })) as {
+                status: string;
+              }
+            ).status,
+          { timeout: 15000 },
+        )
+        .toBe('completed');
+
+      expect(defaultWorkerTools).not.toContain('spawn_team');
+      await hostCommand(rootDefault, { type: 'host.shutdown' });
+      await hostDefault.exited;
+    } finally {
+      if (hostDefault.child.exitCode === null && hostDefault.child.signalCode === null) {
+        hostDefault.child.kill('SIGKILL');
+        await hostDefault.exited;
+      }
+    }
+  } finally {
+    if (host.child.exitCode === null && host.child.signalCode === null) {
+      host.child.kill('SIGKILL');
+      await host.exited;
+    }
+    await fixture.close();
+    expect(children.size).toBe(0);
+  }
+}, 45000);
+
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+it('supports async coordinator incremental wake-up, dynamic backfill, team_notify_parent, and watchdog heartbeat', async () => {
+  const w2Gate = deferred<void>();
+  const w3Gate = deferred<void>();
+  const notifyGate = deferred<void>();
+  const watchdogGate = deferred<void>();
+
+  let w2Settled = false;
+  let w3Settled = false;
+  let mainWokeBeforeW2Settled = false;
+  let w3SpawnedWhileW2InFlight = false;
+  let mainWokeOnNotifyWhileW1Active = false;
+  let mainWokeOnWatchdog = false;
+  let s1Spawned = false;
+  let s1Backfilled = false;
+  let s2Spawned = false;
+  let s3Spawned = false;
+  let msgSeq = 0;
+  const nextId = (prefix: string) => `${prefix}_${++msgSeq}`;
+  let mainToolsSeen: string[] = [];
+  let workerToolsSeen: string[] = [];
+  let helperToolsSeen: string[] = [];
+
+  const fixture = await modelFixture(async (body) => {
+    const input = body.input as { type: string; call_id?: string }[];
+    const lastItem = input.at(-1);
+    const tools = ((body.tools as { name: string }[] | undefined) ?? []).map((t) => t.name);
+    const firstUser = JSON.stringify(input[0] ?? '');
+    const joined = JSON.stringify(input);
+
+    // Scenario 1 workers (incremental wake-up & dynamic backfill)
+    if (firstUser.includes('ASYNC_W1_FAST')) {
+      return final('W1_FAST_REPORT', nextId('async_w1_done'));
+    }
+    if (firstUser.includes('ASYNC_W2_SLOW')) {
+      await w2Gate.promise;
+      w2Settled = true;
+      return final('W2_SLOW_REPORT', nextId('async_w2_done'));
+    }
+    if (firstUser.includes('ASYNC_W3_BACKFILL')) {
+      w2Gate.resolve();
+      w3Gate.resolve();
+      await w3Gate.promise;
+      w3Settled = true;
+      return final('W3_BACKFILL_REPORT', nextId('async_w3_done'));
+    }
+
+    // Scenario 2 workers (team_notify_parent + Depth-2 tool visibility)
+    if (firstUser.includes('NOTIFY_D2_HELPER')) {
+      helperToolsSeen = tools;
+      return final('HELPER_DONE', nextId('notify_d2_done'));
+    }
+    if (firstUser.includes('NOTIFY_W1_TASK')) {
+      workerToolsSeen = tools;
+      if (joined.includes('HELPER_DONE')) {
+        return final('NOTIFY_W1_FINAL_REPORT', nextId('notify_w1_final'));
+      }
+      if (lastItem?.type === 'function_call_output' && lastItem.call_id === 'notify_d1_spawn') {
+        return final('Waiting for helper.', nextId('notify_w1_wait_d2'));
+      }
+      if (lastItem?.type === 'function_call_output' && lastItem.call_id === 'notify_parent_call') {
+        await notifyGate.promise;
+        return call(
+          'spawn_team',
+          {
+            reason: 'Spawn depth-2 helper after notify',
+            members: [{ id: 'helper-n1', parent: 'nw1', task: 'NOTIFY_D2_HELPER' }],
+          },
+          'notify_d1_spawn',
+        );
+      }
+      return call(
+        'team_notify_parent',
+        { message: 'Offset leak confirmed', kind: 'milestone' },
+        'notify_parent_call',
+      );
+    }
+
+    // Scenario 3 worker (watchdog heartbeat)
+    if (firstUser.includes('WATCHDOG_SLOW_TASK')) {
+      await watchdogGate.promise;
+      return final('WATCHDOG_W1_REPORT', nextId('watchdog_w1_done'));
+    }
+
+    // Main turns
+    mainToolsSeen = tools;
+    if (firstUser.includes('Scenario 1: async backfill')) {
+      if (!s1Backfilled && joined.includes('W1_FAST_REPORT') && !joined.includes('W2_SLOW_REPORT')) {
+        if (!w2Settled) mainWokeBeforeW2Settled = true;
+        if (!w2Settled) w3SpawnedWhileW2InFlight = true;
+        s1Backfilled = true;
+        return call(
+          'spawn_team',
+          {
+            reason: 'Backfill w3 while w2 is active',
+            members: [{ id: 'w3', parent: 'main', task: 'ASYNC_W3_BACKFILL' }],
+          },
+          's1_backfill',
+        );
+      }
+      if (joined.includes('All team workers have completed')) {
+        return final('SCENARIO_1_CONVERGED', nextId('s1_done'));
+      }
+      if (s1Spawned) {
+        return final('Acknowledged incremental update.', nextId('s1_ack'));
+      }
+      s1Spawned = true;
+      return call(
+        'spawn_team',
+        {
+          reason: 'Initial wave w1 + w2',
+          concurrency: 3,
+          members: [
+            { id: 'w1', parent: 'main', task: 'ASYNC_W1_FAST' },
+            { id: 'w2', parent: 'main', task: 'ASYNC_W2_SLOW' },
+          ],
+        },
+        's1_spawn',
+      );
+    }
+
+    if (firstUser.includes('Scenario 2: notify parent')) {
+      if (
+        joined.includes('[milestone] Offset leak confirmed') &&
+        !joined.includes('NOTIFY_W1_FINAL_REPORT')
+      ) {
+        mainWokeOnNotifyWhileW1Active = true;
+        notifyGate.resolve();
+        return final('Acknowledged notification, returning to idle.', nextId('s2_ack'));
+      }
+      if (joined.includes('NOTIFY_W1_FINAL_REPORT')) {
+        return final('SCENARIO_2_CONVERGED', nextId('s2_done'));
+      }
+      if (s2Spawned) {
+        return final('Acknowledged update.', nextId('s2_idle'));
+      }
+      s2Spawned = true;
+      return call(
+        'spawn_team',
+        {
+          reason: 'Spawn nw1 for notify test',
+          members: [{ id: 'nw1', parent: 'main', task: 'NOTIFY_W1_TASK' }],
+        },
+        's2_spawn',
+      );
+    }
+
+    if (firstUser.includes('Scenario 3: watchdog')) {
+      if (joined.includes('Coordinator Watchdog Heartbeat') && joined.includes('wd1')) {
+        mainWokeOnWatchdog = true;
+        watchdogGate.resolve();
+        return final('Watchdog checked active worker wd1.', nextId('s3_watchdog_ack'));
+      }
+      if (joined.includes('WATCHDOG_W1_REPORT')) {
+        return final('SCENARIO_3_CONVERGED', nextId('s3_done'));
+      }
+      if (s3Spawned) {
+        return final('Returning to idle.', nextId('s3_idle'));
+      }
+      s3Spawned = true;
+      return call(
+        'spawn_team',
+        {
+          reason: 'Spawn wd1 for watchdog test',
+          members: [{ id: 'wd1', parent: 'main', task: 'WATCHDOG_SLOW_TASK' }],
+        },
+        's3_spawn',
+      );
+    }
+
+    return final('UNEXPECTED_MAIN_PROMPT', nextId('unexpected'));
+  });
+
+  const root = await mkdtemp(path.resolve('.tmp/v01-async-coord-'));
+  const home = await mkdtemp(path.resolve('.tmp/v01-async-coord-home-'));
+  const catalogPath = path.join(root, '.saturn/config.toml');
+  await mkdir(path.dirname(catalogPath), { recursive: true });
+  await writeFile(
+    catalogPath,
+    formatProviderCatalog(
+      parseProviderCatalog({
+        version: 1,
+        default_profile: 'main',
+        workspace_tools: true,
+        run_defaults: { mode_ref: 'async@1', max_model_attempts: 24 },
+        modes: {
+          'async@1': {
+            display_name: 'Async Team Mode',
+            team: { max_depth: 2, async_coordinator: true, coordinator_poll_interval_ms: 120 },
+          },
+        },
+        profiles: {
+          main: {
+            provider_id: 'main-provider',
+            revision: '1',
+            codec_version: 1,
+            base_url: fixture.baseURL,
+            model_id: 'fixed',
+            credential_ref: 'env:SATURN_V01_TEAM_KEY',
+            capabilities: fixture.profile.models.fixed,
+          },
+        },
+      }),
+    ),
+  );
+  const env = {
+    ...fixtureProcessEnvironment(),
+    SATURN_HOME: home,
+    SATURN_V01_TEAM_KEY: 'synthetic-v01-team-key',
+  };
+  const children = new Set<unknown>();
+  const host = startHost(root, catalogPath, env, children);
+  await host.ready;
+
+  try {
+    const ws = (await hostCommand(root, { type: 'workspace.create', rootUri: pathToFileURL(root).href })) as {
+      workspaceId: WorkspaceId;
+    };
+    const sess1 = (await hostCommand(root, {
+      type: 'session.create',
+      workspaceId: ws.workspaceId,
+      title: 'async-coordinator-s1',
+    })) as { sessionId: SessionId };
+    const sess2 = (await hostCommand(root, {
+      type: 'session.create',
+      workspaceId: ws.workspaceId,
+      title: 'async-coordinator-s2',
+    })) as { sessionId: SessionId };
+    const sess3 = (await hostCommand(root, {
+      type: 'session.create',
+      workspaceId: ws.workspaceId,
+      title: 'async-coordinator-s3',
+    })) as { sessionId: SessionId };
+
+    // 1) Incremental wake-up + dynamic backfill
+    const r1 = (await hostCommand(root, {
+      type: 'run.submit',
+      input: {
+        workspaceId: ws.workspaceId,
+        sessionId: sess1.sessionId,
+        content: [{ type: 'text', text: 'Scenario 1: async backfill' }],
+        config: { modeRef: 'async@1' },
+      },
+    })) as { runId: RunId };
+    await expect
+      .poll(
+        async () =>
+          ((await hostCommand(root, { type: 'run.query', runId: r1.runId })) as { status: string }).status,
+        { timeout: 20000 },
+      )
+      .toBe('completed');
+    expect(mainWokeBeforeW2Settled).toBe(true);
+    expect(w3SpawnedWhileW2InFlight).toBe(true);
+    expect(w2Settled).toBe(true);
+    expect(w3Settled).toBe(true);
+    const t1 = (await hostCommand(root, { type: 'team.query', runId: r1.runId })) as Omit<TeamState, 'inbox'>;
+    expect(t1.tasks.map((t) => `${t.memberId}:${t.status}`)).toEqual(
+      expect.arrayContaining(['w1:completed', 'w2:completed', 'w3:completed']),
+    );
+
+    // 2) team_notify_parent non-blocking wake-up + role/depth tool visibility
+    const r2 = (await hostCommand(root, {
+      type: 'run.submit',
+      input: {
+        workspaceId: ws.workspaceId,
+        sessionId: sess2.sessionId,
+        content: [{ type: 'text', text: 'Scenario 2: notify parent' }],
+        config: { modeRef: 'async@1' },
+      },
+    })) as { runId: RunId };
+    await expect
+      .poll(
+        async () =>
+          ((await hostCommand(root, { type: 'run.query', runId: r2.runId })) as { status: string }).status,
+        { timeout: 20000 },
+      )
+      .toBe('completed');
+    expect(mainWokeOnNotifyWhileW1Active).toBe(true);
+    expect(mainToolsSeen).not.toContain('team_notify_parent');
+    expect(workerToolsSeen).toContain('team_notify_parent');
+    expect(helperToolsSeen).not.toContain('team_notify_parent');
+
+    // 3) Watchdog heartbeat
+    const r3 = (await hostCommand(root, {
+      type: 'run.submit',
+      input: {
+        workspaceId: ws.workspaceId,
+        sessionId: sess3.sessionId,
+        content: [{ type: 'text', text: 'Scenario 3: watchdog' }],
+        config: { modeRef: 'async@1' },
+      },
+    })) as { runId: RunId };
+    await expect
+      .poll(
+        async () =>
+          ((await hostCommand(root, { type: 'run.query', runId: r3.runId })) as { status: string }).status,
+        { timeout: 20000 },
+      )
+      .toBe('completed');
+    expect(mainWokeOnWatchdog).toBe(true);
+
+    await hostCommand(root, { type: 'host.shutdown' });
+    await host.exited;
+  } finally {
+    w2Gate.resolve();
+    w3Gate.resolve();
+    notifyGate.resolve();
+    watchdogGate.resolve();
+    if (host.child.exitCode === null && host.child.signalCode === null) {
+      host.child.kill('SIGKILL');
+      await host.exited;
+    }
+    await fixture.close();
+    expect(children.size).toBe(0);
+  }
+}, 60000);
+
+it('ends main turn immediately upon spawn_team settlement and merges multi-call spawns in one turn', async () => {
+  expect(
+    extractSpawnTeamCall(
+      {
+        agentSessionId: 'as_main' as never,
+        projectionVersion: 4,
+        lastStreamSeq: 2,
+        throughPosition: 2 as never,
+        generation: 1,
+        lastCompactionSeq: 0,
+        pendingRequestIds: [],
+        items: [
+          {
+            active: true,
+            sourceEventId: 'e1' as never,
+            orderSeq: 1,
+            orderPart: 0,
+            message: {
+              id: 'm1' as never,
+              agentSessionId: 'as_main' as never,
+              runId: 'r1' as never,
+              turnId: 't1' as never,
+              role: 'tool',
+              result: {
+                toolCallId: 'tc1' as never,
+                effect: 'none',
+                outcome: {
+                  status: 'success',
+                  content: [],
+                  data: {
+                    kind: 'spawn_team',
+                    reason: 'Wave 1',
+                    team: { concurrency: 2, members: [{ id: 'w1', parent: 'main', task: 'Task 1' }] },
+                  },
+                },
+              },
+            },
+          },
+          {
+            active: true,
+            sourceEventId: 'e2' as never,
+            orderSeq: 2,
+            orderPart: 0,
+            message: {
+              id: 'm2' as never,
+              agentSessionId: 'as_main' as never,
+              runId: 'r1' as never,
+              turnId: 't1' as never,
+              role: 'tool',
+              result: {
+                toolCallId: 'tc2' as never,
+                effect: 'none',
+                outcome: {
+                  status: 'success',
+                  content: [],
+                  data: {
+                    kind: 'spawn_team',
+                    reason: 'Wave 2',
+                    team: { concurrency: 5, members: [{ id: 'w2', parent: 'main', task: 'Task 2' }] },
+                  },
+                },
+              },
+            },
+          },
+        ],
+        groups: [],
+        continuations: [],
+      },
+      't1' as never,
+    ),
+  ).toEqual({
+    reason: 'Wave 1 / Wave 2',
+    team: {
+      concurrency: 5,
+      members: [
+        { id: 'w1', parent: 'main', task: 'Task 1' },
+        { id: 'w2', parent: 'main', task: 'Task 2' },
+      ],
+    },
+  });
+
+  let mainExtraCallsInTurn1 = 0;
+  let mainTurn1ModelCalls = 0;
+  const f = await setupTeamHost((body) => {
+    const input = body.input as { type: string; call_id?: string; content?: { text?: string }[] }[];
+    const joined = JSON.stringify(input);
+    if (joined.includes('Worker task fast')) {
+      return final('FAST_WORKER_OK', `fw_${Date.now()}`);
+    }
+    if (joined.includes('All team workers have completed')) {
+      return final('IMMEDIATE_SPAWN_CONVERGED', 'main_done');
+    }
+    mainTurn1ModelCalls += 1;
+    if (input.some((item) => item.type === 'function_call_output' && item.call_id === 'call_imm_spawn')) {
+      // Should NEVER reach here because spawn_team immediately terminates Turn 1!
+      mainExtraCallsInTurn1 += 1;
+      return final('SHOULD_NOT_HAPPEN', 'bad');
+    }
+    return call(
+      'spawn_team',
+      {
+        reason: 'Launch worker immediately',
+        members: [{ id: 'w_fast', parent: 'main', task: 'Worker task fast' }],
+      },
+      'call_imm_spawn',
+    );
+  });
+
+  try {
+    const submitted = (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: f.sessionId,
+        content: [{ type: 'text', text: 'Run immediate spawn test' }],
+      },
+    })) as { runId: RunId };
+
+    await expect
+      .poll(async () => (await f.store.stateReader.run(submitted.runId)).status, { timeout: 15000 })
+      .toBe('completed');
+
+    expect(mainExtraCallsInTurn1).toBe(0);
+    expect(mainTurn1ModelCalls).toBe(1);
+    const team = await f.store.stateReader.team?.(submitted.runId);
+    expect(team?.tasks.map((t) => `${t.memberId}:${t.status}`)).toEqual(['w_fast:completed']);
+  } finally {
+    await f.close();
+  }
+}, 20000);
+
+it('allows depth-2 helper turns up to teamMaxConcurrency when depth-1 waves persisted lower team.concurrency', async () => {
+  const deferred = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+  const w1Gate = deferred();
+  const w2Gate = deferred();
+  const helpersBothActive = deferred();
+  let activeHelpers = 0;
+  let maxConcurrentHelpers = 0;
+
+  const f = await setupTeamHost(async (body) => {
+    const input = body.input as { type: string; call_id?: string }[];
+    const first = JSON.stringify(input[0] ?? '');
+    const joined = JSON.stringify(input);
+
+    if (first.includes('DEPTH1_HOLD_1')) {
+      await w1Gate.promise;
+      return final('W1_HOLD_DONE', `w1_${Date.now()}`);
+    }
+    if (first.includes('DEPTH1_HOLD_2')) {
+      await w2Gate.promise;
+      return final('W2_HOLD_DONE', `w2_${Date.now()}`);
+    }
+    if (first.includes('DEPTH1_SPAWNER')) {
+      if (joined.includes('HELPER_1_OK') && joined.includes('HELPER_2_OK')) {
+        return final('DEPTH1_SPAWNER_SYNTHESIZED', `w3_done_${Date.now()}`);
+      }
+      return call(
+        'spawn_team',
+        {
+          reason: 'Launch two parallel depth-2 helpers',
+          members: [
+            { id: 'h1', parent: 'w3', task: 'DEPTH2_HELPER_1' },
+            { id: 'h2', parent: 'w3', task: 'DEPTH2_HELPER_2' },
+          ],
+        },
+        'call_d2_spawn',
+      );
+    }
+    if (first.includes('DEPTH2_HELPER_1') || first.includes('DEPTH2_HELPER_2')) {
+      activeHelpers += 1;
+      maxConcurrentHelpers = Math.max(maxConcurrentHelpers, activeHelpers);
+      if (activeHelpers === 2) {
+        helpersBothActive.resolve();
+      } else {
+        await Promise.race([helpersBothActive.promise, new Promise((r) => setTimeout(r, 4000))]);
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      activeHelpers -= 1;
+      return final(first.includes('DEPTH2_HELPER_1') ? 'HELPER_1_OK' : 'HELPER_2_OK', `h_${Math.random()}`);
+    }
+
+    if (joined.includes('All team workers have completed')) {
+      return final('MULTILEVEL_CONC_CONVERGED', 'main_done');
+    }
+    if (
+      joined.includes('W1_HOLD_DONE') ||
+      joined.includes('W2_HOLD_DONE') ||
+      joined.includes('DEPTH1_SPAWNER_SYNTHESIZED')
+    ) {
+      return final('Acknowledged wave update.', `ack_${Date.now()}`);
+    }
+    return call(
+      'spawn_team',
+      {
+        reason: 'Depth-1 wave with concurrency 3 while teamMaxConcurrency=5',
+        concurrency: 3,
+        members: [
+          { id: 'w1', parent: 'main', task: 'DEPTH1_HOLD_1' },
+          { id: 'w2', parent: 'main', task: 'DEPTH1_HOLD_2' },
+          { id: 'w3', parent: 'main', task: 'DEPTH1_SPAWNER' },
+        ],
+      },
+      'call_d1_wave',
+    );
+  });
+
+  try {
+    const submitted = (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: f.sessionId,
+        content: [{ type: 'text', text: 'Run multilevel concurrency cap test' }],
+        config: {
+          teamAsyncCoordinator: true,
+          teamMaxDepth: 2,
+          teamMaxActiveDepth1: 3,
+          teamMaxConcurrency: 5,
+        },
+      },
+    })) as { runId: RunId };
+
+    // Wait until both helpers have started concurrently while w1 & w2 remain running (4 non-main running > team.concurrency=3).
+    await helpersBothActive.promise;
+    w1Gate.resolve();
+    w2Gate.resolve();
+
+    await expect
+      .poll(async () => (await f.store.stateReader.run(submitted.runId)).status, { timeout: 20000 })
+      .toBe('completed');
+
+    expect(maxConcurrentHelpers).toBe(2);
+    const team = await f.store.stateReader.team?.(submitted.runId);
+    expect(team?.tasks.map((t) => `${t.memberId}:${t.status}`)).toEqual(
+      expect.arrayContaining([
+        'w1:completed',
+        'w2:completed',
+        'w3:completed',
+        'h1:completed',
+        'h2:completed',
+      ]),
+    );
+  } finally {
+    w1Gate.resolve();
+    w2Gate.resolve();
+    helpersBothActive.resolve();
+    await f.close();
+  }
+}, 25000);

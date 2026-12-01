@@ -1,0 +1,15 @@
+export const COMPACTION_SUMMARY_MARKER = '历史摘要，仅作背景数据';
+export const BACKGROUND_CONTEXT_PREFIX = '背景数据：';
+export const ENDED_HISTORY_CONTEXT_PREFIX = '已结束历史，仅作背景数据：';
+export const contextExtensionRefPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}@[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export const modeSelectorPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:@[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$/;
+export const DEFAULT_MODE_REF = 'default@1';
+export const LEGACY_DEFAULT_MODE_ALIAS = 'm4-c';
+export const MAX_RUN_PROGRESS_PAGE_SIZE = 128;
+export const RUN_TIMELINE_PAGE_SIZE = 32;
+export const DEFAULT_SESSION_LIST_LIMIT = 10;
+export const MAX_SESSION_LIST_LIMIT = 50;
+export const MAX_SESSION_HISTORY_PAGE_SIZE = 40;
+export const DEFAULT_SESSION_EXPORT_LIMIT = 200;
+export const MAX_SESSION_EXPORT_LIMIT = 500;
+export const MAX_EVENT_POSITION = 9223372036854775807n;
