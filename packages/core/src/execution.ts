@@ -138,6 +138,9 @@ export function defaultModelTotalTimeoutMs(baselineMs: number, effort?: string):
 export const maxModelReasoningSummaryLength = 32 * 1024;
 
 export function modelReasoningSummary(response: ModelResponse, streamed?: string): string {
+  const captured = response.continuation.providerMetadata.reasoningSummary;
+  if (typeof captured === 'string' && captured.trim())
+    return captured.slice(0, maxModelReasoningSummaryLength);
   const canonical = response.continuation.outputItems
     .flatMap((item) =>
       item.kind === 'reasoning'
