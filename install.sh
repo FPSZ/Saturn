@@ -3,7 +3,7 @@ set -euo pipefail
 
 NPM_PACKAGE="${SATURN_NPM_PACKAGE:-@saturn-universe/cli}"
 NPM_VERSION="${SATURN_VERSION:-latest}"
-IMAGE_REGISTRY="${SATURN_DOCKER_REGISTRY:-ghcr.io/mick0960/saturn}"
+IMAGE_REGISTRY="${SATURN_DOCKER_REGISTRY:-ghcr.io/saturn-universe/saturn}"
 IMAGE_TAG="${SATURN_DOCKER_TAG:-latest}"
 DOCKER_MODE="pull"
 INSTALL_CLI=1
@@ -18,7 +18,7 @@ Usage: ./install.sh [options]
 Options:
   --version VERSION       npm version or dist-tag (default: latest)
   --npm-package NAME      npm package name (default: @saturn-universe/cli)
-  --docker-registry NAME  Registry prefix for sandbox images (default: ghcr.io/mick0960/saturn)
+  --docker-registry NAME  Registry prefix for sandbox images (default: ghcr.io/saturn-universe/saturn)
   --docker-tag TAG        Sandbox image tag (default: latest)
   --docker-build          Build images from this checkout instead of pulling
   --no-cli                Skip npm CLI installation

@@ -15,7 +15,7 @@ import type {
 export type { ContextProviderInput, ToolContext };
 
 export const SATURN_PLUGIN_API_VERSION = 1;
-export const SATURN_PLUGIN_SDK_VERSION = '0.1.0';
+export const SATURN_PLUGIN_SDK_VERSION = '0.1.1';
 export const SUPPORTED_CORDIS_VERSION = '4.1.0';
 
 interface PluginV1 {
@@ -172,12 +172,17 @@ export function validatePluginCompatibility(input: PluginCompatibilityInput): Pl
         message: `Expected Saturn plugin API ${SATURN_PLUGIN_API_VERSION}, received ${input.apiVersion}`,
       },
     };
-  if (input.sdkVersion !== undefined && input.sdkVersion !== SATURN_PLUGIN_SDK_VERSION)
+  // SDK 0.1.1 uses the same plugin API as 0.1.0.
+  if (
+    input.sdkVersion !== undefined &&
+    input.sdkVersion !== SATURN_PLUGIN_SDK_VERSION &&
+    input.sdkVersion !== '0.1.0'
+  )
     return {
       ok: false,
       error: {
         code: 'PLUGIN_SDK_INCOMPATIBLE',
-        message: `Expected Saturn plugin SDK ${SATURN_PLUGIN_SDK_VERSION}, received ${input.sdkVersion}`,
+        message: `Expected Saturn plugin SDK ${SATURN_PLUGIN_SDK_VERSION} or 0.1.0, received ${input.sdkVersion}`,
       },
     };
   if (input.kind === 'cordis') {

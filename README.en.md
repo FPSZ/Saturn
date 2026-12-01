@@ -76,12 +76,12 @@ Prerequisites: **Node.js `>= 26`**, **Docker** (source builds require **pnpm `12
 npm install -g @saturn-universe/cli
 
 # Option B: cross-platform installer (CLI + saturn-sandbox:latest image)
-curl -fsSL https://raw.githubusercontent.com/mick0960/Saturn/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.sh | bash
 # Windows PowerShell:
-# irm https://raw.githubusercontent.com/mick0960/Saturn/main/install.ps1 | iex
+# irm https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.ps1 | iex
 
 # Option C: build from source and link CLI
-git clone https://github.com/mick0960/Saturn.git && cd Saturn
+git clone https://github.com/Saturn-Universe/Saturn.git && cd Saturn
 pnpm install --frozen-lockfile && pnpm build && pnpm link:cli
 ```
 

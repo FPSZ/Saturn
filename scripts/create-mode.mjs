@@ -49,7 +49,7 @@ fallback_policy = "fail_closed"
   version: '0.1.0',
   kind: 'saturn-registrar',
   apiVersion: 1,
-  sdkVersion: '0.1.0',
+  sdkVersion: '0.1.1',
   async setup(api) {
     api.registerTool(
       {

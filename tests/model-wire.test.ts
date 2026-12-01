@@ -1,4 +1,5 @@
 import { expect, it, describe } from 'vitest';
+import { modelReasoningSummary } from '@saturn-universe/core';
 import type {
   ModelStreamEvent,
   ProtocolJsonObject,
@@ -1374,6 +1375,130 @@ describe('Responses codec compatibility', () => {
     const { binding } = await f.gateway.describe(model);
     return sealRequest({ ...f.request, model, binding, responses: { ...f.request.responses, binding } });
   }
+
+  it.each([
+    [1, false],
+    [1, true],
+    [2, false],
+    [2, true],
+  ] as const)(
+    'accepts unencrypted reasoning with codec %i (SSE: %s) and replays the remaining items',
+    async (codecVersion, sse) => {
+      const plaintext = {
+        type: 'reasoning',
+        id: 'rs_plaintext',
+        summary: [{ type: 'summary_text', text: 'Visible summary' }],
+        content: [{ type: 'reasoning_text', text: 'private provider text' }],
+      };
+      const encrypted = {
+        ...reasoningItem(),
+        summary: [{ type: 'summary_text', text: 'Encrypted item summary' }],
+      };
+      const output = [textItem('Working', 'commentary'), encrypted, callItem()];
+      const first = nativeResponse([plaintext, ...output]);
+      const delta = frame({
+        type: 'response.reasoning_summary_text.delta',
+        output_index: 0,
+        item_id: plaintext.id,
+        summary_index: 0,
+        delta: plaintext.summary[0]!.text,
+      });
+      const f = await modelFixture((_body, index) =>
+        index === 0
+          ? sse
+            ? {
+                sse,
+                text: sseResponse(first)
+                  .replace(',"encrypted_content":"partial"', '')
+                  .replace(
+                    'data: {"type":"response.output_item.done"',
+                    delta + 'data: {"type":"response.output_item.done"',
+                  ),
+              }
+            : { response: first }
+          : { response: nativeResponse() },
+      );
+      try {
+        const capabilities = {
+          ...streamingCapabilities,
+          responses: { ...streamingCapabilities.responses, encryptedReasoning: 'not_emitted' as const },
+        };
+        const model = { ...f.request.model, profileRef: 'fixture@optional' };
+        f.registry.register({
+          ...f.profile,
+          revision: 'optional',
+          codecVersion,
+          models: { [model.modelId]: capabilities },
+        });
+        const { binding } = await f.gateway.describe(model);
+        const request = sealRequest({
+          ...f.request,
+          model,
+          binding,
+          responses: { ...f.request.responses, binding },
+          tools: [
+            {
+              canonicalName: 'counter',
+              wireName: 'counter',
+              version: '1',
+              description: 'counter',
+              inputSchema: { type: 'object' },
+            },
+          ],
+        });
+        let response;
+        if (sse) {
+          const events = await stream({ gateway: f.gateway, request });
+          expect(events).toContainEqual({
+            type: 'reasoning_summary_delta',
+            requestId: request.id,
+            text: 'Visible summary',
+          });
+          const last = events.at(-1);
+          expect(last?.type).toBe('finished');
+          if (last?.type !== 'finished') throw new Error(JSON.stringify(last));
+          response = last.response;
+        } else {
+          response = await f.gateway.execute(request, invocation());
+        }
+        expect(modelReasoningSummary(response)).toBe('Visible summary\nEncrypted item summary');
+        expect(response.usage).toMatchObject({ inputTokens: 20, outputTokens: 10, reasoningTokens: 2 });
+        expect(response.toolCalls[0]?.outputIndex).toBe(2);
+        expect(response.continuation.outputItems.map((item) => item.value)).toEqual(output);
+        expect(response.continuation.outputDigest).toBe(digest(output));
+        const codec = responsesCodecs.get(binding.codecId, binding.codecVersion);
+        const fullInput = [
+          ...request.responses.fullInput,
+          ...response.continuation.outputItems.map((item) => codec.replayItem(item).input),
+          { type: 'function_call_output', call_id: 'call_1', output: 'ok' },
+        ];
+        const next = {
+          ...request,
+          responses: { ...request.responses, fullInput, fullInputDigest: digest(fullInput) },
+        };
+        await expect(f.gateway.execute(next, invocation())).resolves.toMatchObject({
+          turnDisposition: 'final',
+        });
+        expect(f.requests[1]?.body.input).toEqual(fullInput);
+      } finally {
+        await f.close();
+      }
+    },
+  );
+
+  it('rejects missing encrypted_content for required providers in JSON and SSE', async () => {
+    const response = nativeResponse([{ type: 'reasoning', id: 'rs_1', summary: [] }, textItem()]);
+    const f = await modelFixture((_body, index) =>
+      index === 0 ? { response } : { sse: true, text: sseResponse(response) },
+    );
+    try {
+      const error = { code: 'continuation_unavailable' };
+      await expect(f.gateway.execute(f.request, invocation())).rejects.toMatchObject({ error });
+      expect((await stream(f)).at(-1)).toMatchObject({ type: 'failed', error });
+    } finally {
+      await f.close();
+    }
+  });
 
   it('normalizes only private reasoning in JSON and SSE, retaining final ciphertext, ordering and digest', async () => {
     for (const streaming of [false, true]) {

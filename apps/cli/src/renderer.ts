@@ -387,7 +387,7 @@ export function renderBanner(info: BannerInfo): string {
       : undefined;
 
   const metaLines = [
-    `${brightCyan('>_')} ${whiteBold('Saturn')} ${dim('(v0.1.0)')}`,
+    `${brightCyan('>_')} ${whiteBold('Saturn')} ${dim('(v0.1.1)')}`,
     dim('Ringed Agent Kernel · Orbiting Agent Teams'),
     `Workspace: ${info.workdir}`,
     `Config:    ${info.status.configSource ?? 'none'} · Profile: ${profileLabel}`,

@@ -27,7 +27,7 @@ const cordis = defineCordisPlugin({
 
 it('defines the two versioned plugin descriptors', () => {
   expect(SATURN_PLUGIN_API_VERSION).toBe(1);
-  expect(SATURN_PLUGIN_SDK_VERSION).toBe('0.1.0');
+  expect(SATURN_PLUGIN_SDK_VERSION).toBe('0.1.1');
   expect(SUPPORTED_CORDIS_VERSION).toBe('4.1.0');
   expect(registrar).toMatchObject({
     kind: 'saturn-registrar',
@@ -53,6 +53,11 @@ describe('validatePluginCompatibility', () => {
   it('accepts both registrar and same-instance Cordis descriptors', () => {
     expect(validatePluginCompatibility(registrar)).toEqual({ ok: true });
     expect(validatePluginCompatibility(matchingCordis)).toEqual({ ok: true });
+  });
+
+  it('accepts plugins built for SDK 0.1.0', () => {
+    expect(validatePluginCompatibility({ ...registrar, sdkVersion: '0.1.0' })).toEqual({ ok: true });
+    expect(validatePluginCompatibility({ ...matchingCordis, sdkVersion: '0.1.0' })).toEqual({ ok: true });
   });
 
   it.each([

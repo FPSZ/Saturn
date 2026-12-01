@@ -41,7 +41,7 @@ def create_package(output: Path, version: str | None, force: bool) -> None:
         "engines": {"node": ">=26.0.0"},
         "repository": {
             "type": "git",
-            "url": "git+https://github.com/mick0960/Saturn.git",
+            "url": "git+https://github.com/Saturn-Universe/Saturn.git",
             "directory": "apps/cli",
         },
         "dependencies": dependencies,

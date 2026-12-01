@@ -627,6 +627,7 @@ function accept(
       outputDigest: digest(outputItems.map((item) => item.value)),
       providerMetadata: {
         responseId: raw.id,
+        ...(raw.reasoningSummary === undefined ? {} : { reasoningSummary: raw.reasoningSummary }),
         ...(raw.normalization === undefined ? {} : { normalization: raw.normalization }),
         ...(raw.reasoning?.context === undefined ? {} : { reasoningContext: raw.reasoning.context }),
         ...(raw.model === undefined ? {} : { model: raw.model }),

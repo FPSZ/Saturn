@@ -1,4 +1,4 @@
-import { canonicalJson } from '@saturn-universe/core';
+import { canonicalJson, maxModelReasoningSummaryLength } from '@saturn-universe/core';
 import { z } from 'zod';
 import type {
   ModelRequest,
@@ -13,7 +13,7 @@ import type {
 } from '@saturn-universe/core';
 import { GatewayError } from './errors.js';
 import { providerFailure, transportFailure } from './provider-errors.js';
-import { responsesCodecs, normalizeReasoning } from './codec.js';
+import { hasEncryptedReasoning, normalizeReasoning, reasoningItemSchema, responsesCodecs } from './codec.js';
 
 const tokens = z.number().int().nonnegative().safe();
 const usageSchema = z.object({
@@ -35,6 +35,7 @@ const responseSchema = z.object({
 type NativeResponse = Omit<z.infer<typeof responseSchema>, 'output'> & {
   output: readonly ProtocolJsonObject[];
   outputItems: readonly ResponsesOutputItem[];
+  reasoningSummary?: string;
   normalization?: { version: 2; removedPaths: string[]; reason: string };
 };
 export interface WireCapture {
@@ -189,7 +190,7 @@ export function createWireBridge(
       if (!bodyStream) throw new GatewayError('native_capture_incomplete');
       capture.source = 'wire_sse';
       return new Response(
-        bodyStream.pipeThrough(captureSse(capture, request, secrets, lifecycle, onProgress)),
+        bodyStream.pipeThrough(captureSse(capture, request, capabilities, secrets, lifecycle, onProgress)),
         {
           headers: response.headers,
           status: response.status,
@@ -201,7 +202,7 @@ export function createWireBridge(
     let value: unknown;
     try {
       value = parseWireJson(text, secrets, (json) => captureUsage(capture, json));
-      capture.response = decodeResponse(value, request.binding);
+      capture.response = decodeResponse(value, request.binding, capabilities.responses.encryptedReasoning);
     } catch (error) {
       if (error instanceof GatewayError) capture.error = error;
       throw error;
@@ -332,7 +333,11 @@ function parseWireJson(
   return value;
 }
 
-function decodeResponse(value: unknown, binding: ProviderBinding): NativeResponse {
+function decodeResponse(
+  value: unknown,
+  binding: ProviderBinding,
+  encryptedReasoning: ModelCapabilities['responses']['encryptedReasoning'],
+): NativeResponse {
   const decoded = responseSchema.safeParse(value);
   if (!decoded.success) throw new GatewayError('invalid_output');
   const raw = decoded.data;
@@ -342,29 +347,42 @@ function decodeResponse(value: unknown, binding: ProviderBinding): NativeRespons
     (raw.usage.output_tokens_details?.reasoning_tokens ?? 0) > raw.usage.output_tokens
   )
     throw new GatewayError('invalid_output');
+  const replayable =
+    encryptedReasoning === 'required'
+      ? raw.output
+      : raw.output.filter((value) => value.type !== 'reasoning' || hasEncryptedReasoning(value));
+  const omittedReasoning = replayable.length !== raw.output.length;
   const removedPaths: string[] = [];
   const outputItems = responsesCodecs
     .get(binding.codecId, binding.codecVersion)
-    .decodeOutput(raw.output, binding);
-  if (binding.codecVersion === 2)
-    raw.output.forEach((value, index) => {
-      if (value.type === 'reasoning')
-        removedPaths.push(
-          ...['content', 'reasoning_text']
-            .filter((key) => key in value)
-            .map((key) => `output[${index}].${key}`),
-        );
-    });
-  const output = outputItems.map((item) => item.value);
-  if (
-    raw.status === 'completed' &&
-    outputItems.some((item) => 'status' in item.value && item.value.status !== 'completed')
-  )
+    .decodeOutput(replayable, binding);
+  // SSE completeness and the SDK both use the full provider output.
+  const output =
+    binding.codecVersion === 2
+      ? raw.output.map((value, index) => {
+          const normalized = normalizeReasoning(value);
+          removedPaths.push(...normalized.removed.map((key) => `output[${index}].${key}`));
+          return normalized.value;
+        })
+      : raw.output;
+  if (raw.status === 'completed' && output.some((item) => 'status' in item && item.status !== 'completed'))
     throw new GatewayError('native_capture_incomplete');
+  const reasoningSummary = omittedReasoning
+    ? output
+        .flatMap((value) => {
+          if (value.type !== 'reasoning') return [];
+          const item = reasoningItemSchema.safeParse(value);
+          if (!item.success) throw new GatewayError('invalid_output');
+          return item.data.summary.map((part) => part.text);
+        })
+        .join('\n')
+        .slice(0, maxModelReasoningSummaryLength)
+    : undefined;
   return {
     ...raw,
     output,
     outputItems,
+    ...(reasoningSummary?.trim() ? { reasoningSummary } : {}),
     ...(binding.codecVersion === 2
       ? { normalization: { version: 2 as const, removedPaths, reason: 'private_reasoning_excluded' } }
       : {}),
@@ -382,6 +400,7 @@ const eventSchema = z.object({
 function captureSse(
   capture: WireCapture,
   request: ModelRequest,
+  capabilities: ModelCapabilities,
   secrets: readonly string[],
   lifecycle: WireLifecycle,
   onProgress?: (event: WireProgress) => void,
@@ -487,7 +506,7 @@ function captureSse(
         hasTools: request.tools.length > 0,
       });
     if (event.type === 'response.completed' || event.type === 'response.incomplete') {
-      const response = decodeResponse(event.response, binding);
+      const response = decodeResponse(event.response, binding, capabilities.responses.encryptedReasoning);
       const output = [...done.entries()].sort(([a], [b]) => a - b);
       if (
         response.status !== (event.type === 'response.completed' ? 'completed' : 'incomplete') ||

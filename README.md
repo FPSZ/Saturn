@@ -76,12 +76,12 @@ saturn --mode ctf   # 多容器并发 Solver · 平台对接 · 实时解题看�
 npm install -g @saturn-universe/cli
 
 # 方式 B：使用跨平台一键安装脚本（CLI + saturn-sandbox:latest 镜像）
-curl -fsSL https://raw.githubusercontent.com/mick0960/Saturn/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.sh | bash
 # Windows PowerShell:
-# irm https://raw.githubusercontent.com/mick0960/Saturn/main/install.ps1 | iex
+# irm https://raw.githubusercontent.com/Saturn-Universe/Saturn/main/install.ps1 | iex
 
 # 方式 C：从源码构建并链接 CLI
-git clone https://github.com/mick0960/Saturn.git && cd Saturn
+git clone https://github.com/Saturn-Universe/Saturn.git && cd Saturn
 pnpm install --frozen-lockfile && pnpm build && pnpm link:cli
 ```
 

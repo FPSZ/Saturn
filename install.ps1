@@ -1,7 +1,7 @@
 param(
   [string]$Version = $(if ($env:SATURN_VERSION) { $env:SATURN_VERSION } else { 'latest' }),
   [string]$NpmPackage = $(if ($env:SATURN_NPM_PACKAGE) { $env:SATURN_NPM_PACKAGE } else { '@saturn-universe/cli' }),
-  [string]$DockerRegistry = $(if ($env:SATURN_DOCKER_REGISTRY) { $env:SATURN_DOCKER_REGISTRY } else { 'ghcr.io/mick0960/saturn' }),
+  [string]$DockerRegistry = $(if ($env:SATURN_DOCKER_REGISTRY) { $env:SATURN_DOCKER_REGISTRY } else { 'ghcr.io/saturn-universe/saturn' }),
   [string]$DockerTag = $(if ($env:SATURN_DOCKER_TAG) { $env:SATURN_DOCKER_TAG } else { 'latest' }),
   [switch]$DockerBuild,
   [switch]$NoCli,

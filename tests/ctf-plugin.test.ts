@@ -27,7 +27,7 @@ async function host(root: string, config = {}) {
   await plugin.setup(
     {
       pluginId: 'ctf',
-      pluginVersion: '0.1.0',
+      pluginVersion: plugin.version,
       workspaceRoot: root,
       logger,
       registerSecret: (value) => secrets.push(value),

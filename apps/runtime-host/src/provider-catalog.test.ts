@@ -163,7 +163,12 @@ review = "openai/gpt-5-mini"
       },
     });
     expect(selectProfile(catalog, { taskProfile: 'review' }).modelId).toBe('gpt-5-mini');
-    expect(catalog.profiles[2]?.capabilities).toEqual(defaultCapabilities);
+    expect(catalog.profiles[2]?.capabilities).toMatchObject({
+      contextWindow: 128000,
+      maxOutputTokens: 16384,
+      parallelToolCalls: true,
+      responses: { parallelToolCallsParameter: true },
+    });
     expect(catalog.profiles[2]?.pricing).toBeUndefined();
     expect(catalogRegistrations(catalog)).toMatchObject([
       {

@@ -16,6 +16,16 @@ import { GatewayError } from './errors.js';
 export const digest = (value: unknown): string =>
   createHash('sha256').update(canonicalJson(value)).digest('hex');
 
+export const reasoningItemSchema = z.object({
+  type: z.literal('reasoning'),
+  id: z.string().min(1),
+  summary: z.array(z.object({ type: z.literal('summary_text'), text: z.string() }).passthrough()),
+});
+
+export function hasEncryptedReasoning(value: import('@saturn-universe/core').ProtocolJsonObject): boolean {
+  return typeof value.encrypted_content === 'string' && Boolean(value.encrypted_content.trim());
+}
+
 const item = z.discriminatedUnion('type', [
   z
     .object({
@@ -31,14 +41,7 @@ const item = z.discriminatedUnion('type', [
       ),
     })
     .passthrough(),
-  z
-    .object({
-      type: z.literal('reasoning'),
-      id: z.string().min(1),
-      summary: z.array(z.object({ type: z.literal('summary_text'), text: z.string() }).passthrough()),
-      encrypted_content: z.string().min(1),
-    })
-    .passthrough(),
+  reasoningItemSchema.extend({ encrypted_content: z.string().min(1) }).passthrough(),
   z
     .object({
       type: z.literal('function_call'),
@@ -59,10 +62,7 @@ export const responsesCodec: ResponsesCodec = {
         throw new GatewayError('unsupported_item');
       if (value.type === 'reasoning' && ('content' in value || 'reasoning_text' in value))
         throw new GatewayError('unsupported_capability');
-      if (
-        value.type === 'reasoning' &&
-        (typeof value.encrypted_content !== 'string' || !value.encrypted_content.trim())
-      )
+      if (value.type === 'reasoning' && !hasEncryptedReasoning(value))
         throw new GatewayError('continuation_unavailable');
       if (!item.safeParse(value).success) throw new GatewayError('invalid_output');
       return { kind: value.type, value: structuredClone(value) } as ResponsesOutputItem;
@@ -127,13 +127,7 @@ export const responsesCodecV2: ResponsesCodec = {
   ...responsesCodec,
   version: 2,
   decodeOutput(items, binding) {
-    if (
-      items.some(
-        (value) =>
-          value.type === 'reasoning' &&
-          (typeof value.encrypted_content !== 'string' || !value.encrypted_content.trim()),
-      )
-    )
+    if (items.some((value) => value.type === 'reasoning' && !hasEncryptedReasoning(value)))
       throw new GatewayError('continuation_unavailable');
     return responsesCodec.decodeOutput(
       items.map((value) => normalizeReasoning(value).value),
