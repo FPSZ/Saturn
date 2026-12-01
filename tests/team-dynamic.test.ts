@@ -55,7 +55,15 @@ async function setupTeamHost(
       ...(options.asyncCoordinator ? { mode_ref: 'async@1', max_parallel_tools: 1 } : {}),
     },
     ...(options.asyncCoordinator
-      ? { modes: { 'async@1': { display_name: 'Async Team Mode', team: { async_coordinator: true } } } }
+      ? {
+          modes: {
+            'async@1': {
+              display_name: 'Async Team Mode',
+              sandbox: { backend: 'host', scope: 'none' },
+              team: { async_coordinator: true, default_concurrency: 4 },
+            },
+          },
+        }
       : {}),
     profiles: {
       main: {
@@ -1152,6 +1160,78 @@ function deferred<T = void>() {
   });
   return { promise, resolve };
 }
+
+it('keeps four async worker slots when an incremental spawn requests concurrency one', async () => {
+  const releaseWorkers = deferred();
+  const started = new Set<string>();
+  const f = await setupTeamHost(
+    async (body, index) => {
+      const input = body.input as unknown[];
+      const worker = /ASYNC_SLOT_[1-4]/.exec(JSON.stringify(input[0]))?.[0];
+      if (worker) {
+        started.add(worker);
+        await releaseWorkers.promise;
+        return final(`${worker} completed`, worker);
+      }
+      const joined = JSON.stringify(input);
+      if (index === 0) {
+        return call(
+          'spawn_team',
+          {
+            reason: 'Use the mode default for the first three workers',
+            members: [1, 2, 3].map((i) => ({ id: `w${i}`, parent: 'main', task: `ASYNC_SLOT_${i}` })),
+          },
+          'initial_slots',
+        );
+      }
+      if (joined.includes('Fill the fourth slot') && !joined.includes('incremental_slot')) {
+        return call(
+          'spawn_team',
+          {
+            reason: 'Fill one available slot',
+            concurrency: 1,
+            members: [{ id: 'w4', parent: 'main', task: 'ASYNC_SLOT_4' }],
+          },
+          'incremental_slot',
+        );
+      }
+      return final('Reviewed the worker updates', `slot_ack_${index}`);
+    },
+    { asyncCoordinator: true },
+  );
+  try {
+    const { runId } = (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: f.sessionId,
+        content: [{ type: 'text', text: 'Dispatch the initial wave.' }],
+      },
+    })) as { runId: RunId };
+    await expect.poll(() => started.size, { timeout: 5000 }).toBe(3);
+    expect((await f.store.stateReader.team?.(runId))?.concurrency).toBe(4);
+    await f.send({ type: 'run.steer', runId, content: 'Fill the fourth slot' });
+    await expect
+      .poll(async () => (await f.store.stateReader.team?.(runId))?.members.find(({ id }) => id === 'w4'))
+      .toBeDefined();
+    expect((await f.store.stateReader.team?.(runId))?.concurrency).toBe(4);
+    await expect.poll(() => started.has('ASYNC_SLOT_4'), { timeout: 5000 }).toBe(true);
+    const team = await f.store.stateReader.team?.(runId);
+    expect(
+      team?.members.filter(({ parent, status }) => parent === 'main' && status === 'running'),
+    ).toHaveLength(4);
+
+    releaseWorkers.resolve();
+    await expect
+      .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 5000 })
+      .toBe('completed');
+    await f.store.rebuild();
+    expect((await f.store.stateReader.team?.(runId))?.concurrency).toBe(4);
+  } finally {
+    releaseWorkers.resolve();
+    await f.close();
+  }
+}, 20000);
 
 it('stops one worker after progress, waits for tool cleanup, and backfills while another worker continues', async () => {
   const releaseB = deferred();

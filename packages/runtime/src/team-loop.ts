@@ -540,6 +540,7 @@ export async function driveTeam(
             }
             await d.journal.append(`team:${runId}:spawn:${main.turnId}`, spawnEvents);
             lastMainActivityAt = Date.now();
+            // Read the updated team and recompute worker slots before waiting for a wake-up.
             continue scheduling;
           }
         }
@@ -1016,9 +1017,10 @@ export async function driveTeam(
             for (const entry of drainedSteers) d.pendingSteers?.delete(entry.commandId);
           }
           const previousReports = inbox.some(({ to, readAt }) => to === member.id && readAt);
+          // An incremental plan resets the main member's turnId, but the next wake starts a new turn.
           const key =
             previousReports ||
-            (member.id === teamRootId && needsNewTurn && member.turnId !== undefined) ||
+            (member.id === teamRootId && needsNewTurn && (asyncCoordinator || member.turnId !== undefined)) ||
             (member.id !== teamRootId && unreadReports.length > 0)
               ? `${member.id}:${turn.id}`
               : member.id;

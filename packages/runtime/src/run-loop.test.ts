@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { RuntimeError } from '@saturn-universe/core';
+import { resolveEffectiveTeamConcurrency, RuntimeError } from '@saturn-universe/core';
 import type {
   AgentExecutionScope,
   AgentId,
@@ -2341,7 +2341,7 @@ describe('createRunLoop multi-turn continuation', () => {
     );
   });
 
-  it('records smaller explicit concurrency on async coordinator backfill', async () => {
+  it('records the requested concurrency while retaining the active limit on async coordinator backfill', async () => {
     let seq = 0;
     const baseCfg = makeConfig();
     const config: RunConfig = {
@@ -2663,7 +2663,11 @@ describe('createRunLoop multi-turn continuation', () => {
             if (event.type === 'run.completed') {
               runState = { ...runState, status: 'completed' };
             } else if (event.type === 'run.team.planned' && event.payload.team) {
-              const nextConcurrency = event.payload.team.concurrency ?? teamState.concurrency;
+              const requested = resolveEffectiveTeamConcurrency(event.payload.team.concurrency, config);
+              const nextConcurrency = resolveEffectiveTeamConcurrency(
+                Math.max(teamState.concurrency, requested),
+                config,
+              );
               teamState = {
                 ...teamState,
                 concurrency: nextConcurrency,
@@ -2761,7 +2765,7 @@ describe('createRunLoop multi-turn continuation', () => {
     if (plannedBackfill?.type === 'run.team.planned') {
       expect(plannedBackfill.payload.team?.concurrency).toBe(2);
     }
-    expect(teamState.concurrency).toBe(2);
+    expect(teamState.concurrency).toBe(5);
     expect(teamState.members.map((m) => `${m.id}:${m.status}`)).toEqual([
       'main:completed',
       'w1:completed',
