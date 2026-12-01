@@ -220,6 +220,27 @@ base_url = "https://replica.example/v1"
     });
   });
 
+  it('registers OpenCode requests with client identification and native model capabilities', () => {
+    const catalog = parseProviderToml(`version = 1
+default_profile = "opencode-zen/claude-haiku-5-5"
+[providers.opencode-zen]
+protocol = "openai-chat"
+base_url = "https://opencode.ai/inference/openai/v1"
+credential_ref = "env:OPENCODE_API_KEY"
+[providers.opencode-zen.models."claude-haiku-5-5"]
+protocol = "anthropic"
+base_url = "https://opencode.ai/inference/anthropic/v1"
+tools = false
+structured_output = true
+images = true
+`);
+    const selected = selectProfile(catalog, {});
+    expect(selected.capabilities).toMatchObject({ tools: false, structuredOutput: true, images: true });
+    expect(catalogRegistrations(catalog)[0]?.headers).toEqual({
+      'x-opencode-client': { kind: 'literal', value: 'saturn' },
+    });
+  });
+
   it('applies per-model fields and partial pricing on top of catalog defaults', () => {
     const catalog = parseProviderToml(`${base}
 [providers.openai.model_overrides."gpt-5.4"]

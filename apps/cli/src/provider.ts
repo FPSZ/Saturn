@@ -8,6 +8,7 @@ import {
   geminiModelPath,
   normalizeProviderBaseUrl,
   normalizeProviderProtocol,
+  openCodeClientHeaders,
   providerIdSchema,
   credentialRefSchema,
   resolveCredentialMap,
@@ -296,7 +297,11 @@ export async function testModel(
       method: 'POST',
       redirect: 'error',
       signal: AbortSignal.timeout(15000),
-      headers: { 'Content-Type': 'application/json', ...headers },
+      headers: {
+        'Content-Type': 'application/json',
+        ...headers,
+        ...(new URL(endpoint).origin === 'https://opencode.ai' ? openCodeClientHeaders : {}),
+      },
       body: JSON.stringify(body),
     });
   } catch {
@@ -369,7 +374,16 @@ async function login(
         : undefined;
   if (flags['api-key-stdin'] && (flags['api-key'] !== undefined || process.stdin.isTTY))
     throw new AuthError('请通过管道提供密钥。', 'USAGE');
-  const reference = flags['credential-ref'];
+  const openCodeModelsUrl = baseUrl === defaultUrl ? preset?.openCodeModelsUrl : undefined;
+  const defaultReference =
+    openCodeModelsUrl && preset && !flags['api-key-stdin'] && flags['api-key'] === undefined
+      ? preset.defaultEnvKey
+      : undefined;
+  const presetKey =
+    !flags['credential-ref'] && defaultReference
+      ? (await resolveCredentialMap(root, env)).values.get(defaultReference)
+      : undefined;
+  const reference = flags['credential-ref'] ?? (presetKey ? 'env:' + defaultReference : undefined);
   if (
     reference &&
     (!credentialRefSchema.safeParse(reference).success ||
@@ -377,9 +391,9 @@ async function login(
       flags['api-key'] !== undefined)
   )
     throw new AuthError('请使用一个 env:变量名 引用密钥。', 'USAGE');
-  const configuredKey = reference
-    ? (await resolveCredentialMap(root, env)).values.get(reference.slice(4))
-    : undefined;
+  const configuredKey =
+    presetKey ??
+    (reference ? (await resolveCredentialMap(root, env)).values.get(reference.slice(4)) : undefined);
   if (reference && !configuredKey) throw new AuthError('指定的环境变量没有密钥。');
   const apiKey =
     configuredKey ??
@@ -396,13 +410,14 @@ async function login(
     inferProviderProtocol(baseUrl);
   let protocol = preferredProtocol;
   let discovered: readonly DiscoveredModel[] = [];
-  if (!flags['no-probe'] && flags.models === undefined && flags.default === undefined) {
+  if (
+    !flags['no-probe'] &&
+    (openCodeModelsUrl || (flags.models === undefined && flags.default === undefined))
+  ) {
     line('读取模型…');
     const result = await probe(baseUrl, apiKey, { preferredProtocol });
-    discovered = await prices(
-      baseUrl,
-      result.models.filter((model) => (id + '/' + model.id).length <= 200),
-    );
+    const candidates = result.models.filter((model) => (id + '/' + model.id).length <= 200);
+    discovered = openCodeModelsUrl ? candidates : await prices(baseUrl, candidates);
     protocol = explicitProtocol ?? result.protocol;
     if (result.warning) line('无法完全确认服务能力，请确认服务地址和模型权限。');
   }
@@ -431,7 +446,7 @@ async function login(
       (model) =>
         !model ||
         `${id}/${model}`.length > 200 ||
-        (protocol === 'gemini' && !geminiModelPath(model)) ||
+        ((knownModel.get(model)?.protocol ?? protocol) === 'gemini' && !geminiModelPath(model)) ||
         /[\u0000-\u001f\u007f-\u009f]/.test(model) ||
         model.includes(apiKey),
     )
@@ -486,8 +501,9 @@ function modelChoice(model: DiscoveredModel): ChoiceItem {
       ? `${model.id} · ${displayName}`
       : model.id;
   const context = model.contextWindow === undefined ? '—' : formatTokenCompact(model.contextWindow);
+  const exactPrice = model.priceSource === 'models.dev' || model.priceSource === 'opencode';
   const cost = model.pricing
-    ? `${model.priceSource === 'models.dev' ? '' : '≈'}$${model.pricing.inputPerMillion}/$${model.pricing.outputPerMillion}`
+    ? `${exactPrice ? '' : '≈'}$${model.pricing.inputPerMillion}/$${model.pricing.outputPerMillion}`
     : '—';
   return {
     label,

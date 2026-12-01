@@ -12,7 +12,7 @@ import { parse } from 'smol-toml';
 import { providerPresets, resolveCredentialMap } from '@saturn-universe/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runProviderCommand, testModel } from './provider.js';
-import type { probeProviderEndpoint } from './provider-discovery.js';
+import { probeProviderEndpoint } from './provider-discovery.js';
 import { syncUserConfigDefaults } from './user-config.js';
 
 let home: string;
@@ -349,6 +349,78 @@ protocol = "anthropic"
       writeLine: vi.fn(),
     });
     expect(testModel).toHaveBeenCalledWith('https://messages.example/v1', secret, 'fast', 'anthropic');
+  });
+
+  it('saves native OpenCode metadata and preserves manual model overrides on rediscovery', async () => {
+    await writeFile(
+      configPath,
+      `version = 1
+default_profile = "opencode-go/deepseek-v4.1-flash"
+[providers.opencode-go]
+protocol = "openai-chat"
+base_url = "https://opencode.ai/inference/go/openai/v1"
+credential_ref = "env:OPENCODE_API_KEY"
+[providers.opencode-go.models."deepseek-v4.1-flash"]
+max_output_tokens = 12000
+[providers.opencode-go.models."deepseek-v4.1-flash".pricing]
+output_per_million = 1.25
+`,
+    );
+    const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async () =>
+      Response.json({
+        data: [
+          {
+            id: 'deepseek-v4.1-flash',
+            recommended_api: 'chat-completions',
+            api: { 'chat-completions': { base_url: 'https://opencode.ai/inference/go/openai/v1' } },
+            limit: { context: 1000000, output: 384000 },
+            capabilities: {
+              tools: { supported: true },
+              reasoning: { supported: true, effort: ['low', 'high', 'max'] },
+              structured_output: true,
+            },
+            modalities: { input: ['text', 'image/png'] },
+            cost: { text: { input: { price: 0.15, cache: { read: 0.003 } }, output: { price: 0.6 } } },
+          },
+        ],
+      }),
+    );
+    const prices = vi.fn();
+    const options = {
+      env: { ...env, OPENCODE_API_KEY: secret },
+      root,
+      prices,
+      probe: ((url, key, options) =>
+        probeProviderEndpoint(url, key, { ...options, fetch })) satisfies typeof probeProviderEndpoint,
+      writeLine: vi.fn(),
+    };
+    await runProviderCommand(['add', 'opencode-go', '--models', 'deepseek-v4.1-flash'], options);
+    await runProviderCommand(['add', 'opencode-zen', '--models', 'big-pickle', '--no-probe'], options);
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(prices).not.toHaveBeenCalled();
+    expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
+      providers: {
+        'opencode-go': {
+          credential_ref: 'env:OPENCODE_API_KEY',
+          models: {
+            'deepseek-v4.1-flash': {
+              protocol: 'openai-chat',
+              base_url: 'https://opencode.ai/inference/go/openai/v1',
+              context_window: 1000000,
+              max_output_tokens: 12000,
+              tools: true,
+              reasoning_model: true,
+              reasoning_efforts: ['low', 'high', 'max'],
+              structured_output: true,
+              images: true,
+              pricing: { input_per_million: 0.15, cached_input_per_million: 0.003, output_per_million: 1.25 },
+            },
+          },
+        },
+        'opencode-zen': { credential_ref: 'env:OPENCODE_API_KEY', models: ['big-pickle'] },
+      },
+    });
+    await expect(stat(credentialPath)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('preserves manually configured reasoning options when provider add rediscovers the model', async () => {

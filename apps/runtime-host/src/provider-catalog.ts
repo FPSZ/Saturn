@@ -6,6 +6,8 @@ import {
   DEFAULT_MODE_REF,
   RuntimeError,
   lookupModelMetadata,
+  openCodeClientHeaders,
+  providerPresets,
   validateTeamConfig,
   validateWorkSubpath,
 } from '@saturn-universe/core';
@@ -115,6 +117,7 @@ const modelOverride = z.strictObject({
   tools: z.boolean().optional(),
   parallel_tool_calls: z.boolean().optional(),
   streaming: z.boolean().optional(),
+  structured_output: z.boolean().optional(),
   images: z.boolean().optional(),
   pricing: pricingSchema.partial().optional(),
 });
@@ -321,6 +324,7 @@ function expandProfile(
       tools,
       parallelToolCalls,
       streaming: override?.streaming ?? model?.streaming ?? defaultCapabilities.streaming,
+      structuredOutput: override.structured_output ?? defaultCapabilities.structuredOutput,
       images: override?.images ?? model?.images ?? defaultCapabilities.images,
       responses: {
         ...defaultCapabilities.responses,
@@ -433,7 +437,9 @@ export function catalogRegistrations(catalog: ProviderCatalog): ProviderProfile[
       revision: p.revision,
       ...route,
       apiKeyRef: p.credentialRef,
-      headers: {},
+      headers: providerPresets.some((preset) => preset.id === p.providerId && preset.openCodeModelsUrl)
+        ? { 'x-opencode-client': { kind: 'literal', value: openCodeClientHeaders['x-opencode-client'] } }
+        : {},
       credentialScopeRef: p.credentialRef,
       codecId: 'saturn-responses',
       codecVersion: p.codecVersion,

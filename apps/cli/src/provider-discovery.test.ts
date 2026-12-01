@@ -5,6 +5,100 @@ const key = 'fixture-key';
 const json = (data: unknown) => Response.json(data);
 
 describe('provider endpoint discovery', () => {
+  it.each(['go', 'zen'] as const)('reads the OpenCode %s catalog and maps model routes', async (catalog) => {
+    const suffix = catalog === 'go' ? '/go' : '';
+    const baseUrl = 'https://opencode.ai/inference' + suffix;
+    const modelsUrl = 'https://opencode.ai/zen' + suffix + '/v1/models';
+    const api = {
+      'chat-completions': { base_url: baseUrl + '/openai/v1' },
+      responses: { base_url: baseUrl + '/openai/v1' },
+      messages: { base_url: baseUrl + '/anthropic/v1' },
+      'generate-content': { base_url: baseUrl + '/google/v1beta' },
+    };
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(
+      json({
+        data: [
+          {
+            id: 'big-pickle',
+            name: 'Big Pickle',
+            recommended_api: 'chat-completions',
+            api,
+            limit: { context: 200000, output: 32000 },
+            capabilities: {
+              tools: { supported: true },
+              reasoning: { supported: true },
+              structured_output: true,
+            },
+            modalities: { input: ['text'], output: ['text'] },
+            cost: { text: { input: { price: 0, cache: { read: 0 } }, output: { price: 0 } } },
+          },
+          {
+            id: 'deepseek-v4.1-flash',
+            recommended_api: 'responses',
+            api,
+            capabilities: { reasoning: { supported: true, effort: ['low', 'high', 'max'] } },
+            modalities: { input: ['text', 'image/png'] },
+          },
+          { id: 'claude-haiku-5-5', recommended_api: 'messages', api },
+          {
+            id: 'gemini-4-argon',
+            recommended_api: 'interactions',
+            api: { 'generate-content': api['generate-content'] },
+          },
+          ...['embeddings', 'images', 'videos', 'transcriptions', 'live', 'systemone'].map((name) => ({
+            id: 'nonchat-' + name,
+            recommended_api: name,
+            api: { [name]: { base_url: baseUrl + '/openai/v1' } },
+          })),
+          {
+            id: 'foreign-model',
+            recommended_api: 'chat-completions',
+            api: {
+              'chat-completions': { base_url: 'https://another.example/v1' },
+            },
+          },
+        ],
+      }),
+    );
+    const result = await probeProviderEndpoint(baseUrl + '/openai/v1', key, {
+      fetch,
+    });
+    expect(result.confidence).toBe('detected');
+    expect(result.models).toMatchObject([
+      {
+        id: 'big-pickle',
+        displayName: 'Big Pickle',
+        protocol: 'openai-chat',
+        baseUrl: baseUrl + '/openai/v1',
+        contextWindow: 200000,
+        maxOutputTokens: 32000,
+        tools: true,
+        reasoningModel: true,
+        structuredOutput: true,
+        images: false,
+        priceSource: 'opencode',
+        pricing: { inputPerMillion: 0, outputPerMillion: 0, cachedInputPerMillion: 0 },
+      },
+      {
+        id: 'deepseek-v4.1-flash',
+        protocol: 'openai-responses',
+        baseUrl: baseUrl + '/openai/v1',
+        reasoningModel: true,
+        reasoningEfforts: ['low', 'high', 'max'],
+        images: true,
+      },
+      { id: 'claude-haiku-5-5', protocol: 'anthropic', baseUrl: baseUrl + '/anthropic/v1' },
+      { id: 'gemini-4-argon', protocol: 'gemini', baseUrl: baseUrl + '/google/v1beta' },
+    ]);
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(
+      modelsUrl,
+      expect.objectContaining({
+        headers: { Authorization: 'Bearer ' + key, 'x-opencode-client': 'saturn' },
+        redirect: 'error',
+      }),
+    );
+  });
+
   it('lists OpenAI models without sending an inference request', async () => {
     const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(
       json({

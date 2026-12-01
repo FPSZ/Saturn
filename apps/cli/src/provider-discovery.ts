@@ -1,12 +1,19 @@
 import {
   lookupModelMetadata,
   normalizeProviderBaseUrl,
+  openCodeClientHeaders,
+  providerPresets,
   type ModelPricing,
   type ProviderProtocol,
 } from '@saturn-universe/protocol';
 
 export interface DiscoveredModel {
   readonly id: string;
+  readonly protocol?: ProviderProtocol;
+  readonly baseUrl?: string;
+  readonly tools?: boolean;
+  readonly structuredOutput?: boolean;
+  readonly images?: boolean;
   readonly displayName?: string;
   readonly contextWindow?: number;
   readonly maxOutputTokens?: number;
@@ -14,7 +21,7 @@ export interface DiscoveredModel {
   readonly reasoningEfforts?: readonly string[];
   readonly defaultReasoningEffort?: string;
   readonly pricing?: ModelPricing;
-  readonly priceSource?: 'models.dev' | 'models.dev-estimate';
+  readonly priceSource?: 'models.dev' | 'models.dev-estimate' | 'opencode';
   readonly textOutput?: boolean;
 }
 
@@ -70,6 +77,16 @@ function tokenLimit(...values: unknown[]): number | undefined {
   );
 }
 
+function safeModelId(id: string, apiKey: string): boolean {
+  return Boolean(id) && id.length <= 200 && !/[\u0000-\u001f\u007f-\u009f]/.test(id) && !id.includes(apiKey);
+}
+
+function safeDisplayName(value: unknown, apiKey: string): string | undefined {
+  return typeof value === 'string' && !value.includes(apiKey)
+    ? value.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').slice(0, 200) || undefined
+    : undefined;
+}
+
 function modelList(
   value: unknown,
   protocol: ModelListProtocol,
@@ -99,14 +116,7 @@ function modelList(
     )
       continue;
     const id = (gemini ? rawId.replace(/^models\//, '') : rawId).trim();
-    if (
-      !id ||
-      id.length > 200 ||
-      /[\u0000-\u001f\u007f-\u009f]/.test(id) ||
-      id.includes(apiKey) ||
-      models.has(id)
-    )
-      continue;
+    if (!safeModelId(id, apiKey) || models.has(id)) continue;
     const metadata = lookupModelMetadata(id);
     const topProvider = record(row.top_provider);
     const contextWindow =
@@ -129,11 +139,7 @@ function modelList(
     const textOutput = textOutputFromModalities(
       row.output_modalities ?? architecture?.output_modalities ?? record(row.modalities)?.output,
     );
-    const name = row.display_name ?? row.displayName ?? row.name;
-    const displayName =
-      typeof name === 'string' && !name.includes(apiKey)
-        ? name.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').slice(0, 200)
-        : undefined;
+    const displayName = safeDisplayName(row.display_name ?? row.displayName ?? row.name, apiKey);
     models.set(id, {
       id,
       ...(displayName ? { displayName } : {}),
@@ -149,14 +155,111 @@ function modelList(
   return [...models.values()];
 }
 
+const openCodeProtocols = {
+  'chat-completions': 'openai-chat',
+  responses: 'openai-responses',
+  messages: 'anthropic',
+  'generate-content': 'gemini',
+} as const;
+
+function openCodePricing(value: unknown): ModelPricing | undefined {
+  const text = record(record(value)?.text);
+  const input = record(text?.input);
+  const inputPerMillion = input?.price;
+  const outputPerMillion = record(text?.output)?.price;
+  const cachedInputPerMillion = record(input?.cache)?.read;
+  const rate = (value: unknown): value is number =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0;
+  if (!rate(inputPerMillion) || !rate(outputPerMillion)) return undefined;
+  return {
+    inputPerMillion,
+    outputPerMillion,
+    ...(rate(cachedInputPerMillion) ? { cachedInputPerMillion } : {}),
+  };
+}
+
+function openCodeModels(value: unknown, catalogUrl: string, apiKey: string): DiscoveredModel[] | undefined {
+  const rows = record(value)?.data;
+  if (!Array.isArray(rows)) return undefined;
+  const origin = new URL(catalogUrl).origin;
+  const models = new Map<string, DiscoveredModel>();
+  for (const item of rows) {
+    const row = record(item);
+    if (!row || typeof row.id !== 'string') continue;
+    const id = row.id.trim();
+    if (!safeModelId(id, apiKey) || models.has(id)) continue;
+    const api = record(row.api);
+    if (!api) continue;
+    const routes = Object.entries(openCodeProtocols).flatMap(([name, protocol]) => {
+      const rawUrl = record(api[name])?.base_url;
+      const baseUrl = typeof rawUrl === 'string' ? normalizeProviderBaseUrl(rawUrl) : undefined;
+      if (!baseUrl || new URL(baseUrl).origin !== origin || decodeURI(baseUrl).includes(apiKey)) return [];
+      return [{ name, protocol, baseUrl }];
+    });
+    const route = routes.find(({ name }) => name === row.recommended_api) ?? routes[0];
+    if (!route) continue;
+    const capabilities = record(row.capabilities);
+    const limit = record(row.limit);
+    const reasoning = record(capabilities?.reasoning);
+    const effort = reasoning?.effort;
+    const reasoningEfforts = Array.isArray(effort)
+      ? [
+          ...new Set(
+            effort.filter(
+              (value): value is string =>
+                typeof value === 'string' && value.trim() === value && safeModelId(value, apiKey),
+            ),
+          ),
+        ]
+      : [];
+    const tools = record(capabilities?.tools)?.supported;
+    const reasoningModel = reasoning?.supported;
+    const structuredOutput = capabilities?.structured_output;
+    const input = record(row.modalities)?.input;
+    const contextWindow = tokenLimit(limit?.context);
+    const maxOutputTokens = tokenLimit(limit?.output);
+    const pricing = openCodePricing(row.cost);
+    const displayName = safeDisplayName(row.name, apiKey);
+    models.set(id, {
+      id,
+      protocol: route.protocol,
+      baseUrl: route.baseUrl,
+      textOutput: true,
+      ...(displayName ? { displayName } : {}),
+      ...(contextWindow === undefined ? {} : { contextWindow }),
+      ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+      ...(typeof tools === 'boolean' ? { tools } : {}),
+      ...(typeof reasoningModel === 'boolean' ? { reasoningModel, reasoningEfforts } : {}),
+      ...(typeof structuredOutput === 'boolean' ? { structuredOutput } : {}),
+      ...(Array.isArray(input)
+        ? {
+            images: input.some(
+              (type) => typeof type === 'string' && (type === 'image' || type.startsWith('image/')),
+            ),
+          }
+        : {}),
+      ...(pricing ? { pricing, priceSource: 'opencode' } : {}),
+    });
+  }
+  return [...models.values()];
+}
+
 export async function probeProviderEndpoint(
   baseUrl: string,
   apiKey: string,
-  options: { readonly preferredProtocol?: ProviderProtocol; readonly fetch?: typeof fetch } = {},
+  options: {
+    readonly preferredProtocol?: ProviderProtocol;
+    readonly fetch?: typeof fetch;
+  } = {},
 ): Promise<ProviderDiscovery> {
   const endpoint = normalizeProviderBaseUrl(baseUrl);
+  const preset = providerPresets.find(
+    (preset) => preset.openCodeModelsUrl && preset.defaultBaseUrl === endpoint,
+  );
   const fallback =
-    options.preferredProtocol ?? (endpoint ? inferProviderProtocol(endpoint) : 'openai-responses');
+    options.preferredProtocol ??
+    preset?.defaultProtocol ??
+    (endpoint ? inferProviderProtocol(endpoint) : 'openai-responses');
   const unavailable: ProviderDiscovery = {
     protocol: fallback,
     confidence: 'unknown',
@@ -166,6 +269,23 @@ export async function probeProviderEndpoint(
   if (!endpoint || !apiKey.trim()) return unavailable;
   const request = options.fetch ?? fetch;
   const signal = AbortSignal.timeout(8000);
+  if (preset?.openCodeModelsUrl) {
+    try {
+      const response = await request(preset?.openCodeModelsUrl, {
+        headers: { Authorization: 'Bearer ' + apiKey, ...openCodeClientHeaders },
+        signal,
+        redirect: 'error',
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        return unavailable;
+      }
+      const models = openCodeModels(await response.json(), preset?.openCodeModelsUrl, apiKey);
+      return models ? { protocol: fallback, confidence: 'detected', models } : unavailable;
+    } catch {
+      return unavailable;
+    }
+  }
   const headersFor = {
     openai: { Authorization: `Bearer ${apiKey}` },
     anthropic: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },

@@ -8,6 +8,7 @@ import {
   parseDotenvText,
   providerCredentialKey,
   providerModelRouteSchema,
+  providerPresets,
   resolveCredentialMap,
   userAuthCredentialsPath,
   userConfigPath,
@@ -210,48 +211,73 @@ export async function saveProviderLogin(input: LoginConfig, env: NodeJS.ProcessE
       previous.models !== undefined && !Array.isArray(previous.models) ? table(previous.models) : undefined;
     const credentialKey = providerCredentialKey(input.providerId);
     const credentialRef = input.credentialRef ?? `env:${credentialKey}`;
+    const sharesOpenCodeKey = (id: string) =>
+      providerPresets.some(
+        (preset) =>
+          preset.id === id && preset.openCodeModelsUrl && credentialRef === 'env:' + preset.defaultEnvKey,
+      );
     if (
       configuredProfiles(config).some(
         (p) =>
           p.providerId !== input.providerId &&
-          (p.credentialRef === credentialRef ||
+          ((p.credentialRef === credentialRef &&
+            !(sharesOpenCodeKey(input.providerId) && sharesOpenCodeKey(p.providerId))) ||
             (p.layered && providerCredentialKey(p.providerId) === credentialKey)),
       )
     )
       throw new AuthError('The credential name is already used by another provider.');
 
     const discovered = new Map(input.discovered.map((model) => [model.id, model]));
+    const useModelTable =
+      priorModels || input.models.some((id) => discovered.get(id)?.protocol !== undefined);
     const overrides = Object.fromEntries(
       input.models.flatMap((id) => {
         const model = discovered.get(id);
         const metadata = lookupModelMetadata(id);
-        const previous = table(own(priorOverrides, id));
+        const previous = {
+          ...table(own(priorOverrides, id)),
+          ...(priorModels ? table(own(priorModels, id)) : {}),
+        };
+        const pricing =
+          model?.priceSource === 'models.dev' || model?.priceSource === 'opencode'
+            ? model.pricing
+            : undefined;
         const values = {
-          ...(model?.contextWindow !== undefined && metadata?.contextWindow !== model.contextWindow
+          ...(model?.protocol === undefined ? {} : { protocol: model.protocol }),
+          ...(model?.baseUrl === undefined ? {} : { base_url: model.baseUrl }),
+          ...(model?.tools === undefined ? {} : { tools: model.tools }),
+          ...(model?.structuredOutput === undefined ? {} : { structured_output: model.structuredOutput }),
+          ...(model?.images === undefined ? {} : { images: model.images }),
+          ...(model?.contextWindow !== undefined &&
+          (model.protocol || metadata?.contextWindow !== model.contextWindow)
             ? { context_window: model.contextWindow }
             : {}),
-          ...(model?.maxOutputTokens !== undefined && metadata?.maxOutputTokens !== model.maxOutputTokens
+          ...(model?.maxOutputTokens !== undefined &&
+          (model.protocol || metadata?.maxOutputTokens !== model.maxOutputTokens)
             ? { max_output_tokens: model.maxOutputTokens }
             : {}),
           ...(model?.reasoningModel !== undefined ? { reasoning_model: model.reasoningModel } : {}),
-          ...(model?.reasoningModel !== false && model?.reasoningEfforts?.length
+          ...(model?.reasoningModel !== false &&
+          model?.reasoningEfforts &&
+          (model.protocol || model.reasoningEfforts.length)
             ? { reasoning_efforts: [...model.reasoningEfforts] }
             : {}),
           ...(model?.defaultReasoningEffort
             ? { default_reasoning_effort: model.defaultReasoningEffort }
             : {}),
-          ...(model?.priceSource === 'models.dev' && model.pricing
+          ...previous,
+          ...(pricing
             ? {
                 pricing: {
-                  input_per_million: model.pricing.inputPerMillion,
-                  output_per_million: model.pricing.outputPerMillion,
-                  ...(model.pricing.cachedInputPerMillion === undefined
+                  input_per_million: pricing.inputPerMillion,
+                  output_per_million: pricing.outputPerMillion,
+                  ...(pricing.cachedInputPerMillion === undefined
                     ? {}
-                    : { cached_input_per_million: model.pricing.cachedInputPerMillion }),
+                    : { cached_input_per_million: pricing.cachedInputPerMillion }),
+                  ...table(previous.pricing),
                 },
               }
             : {}),
-          ...previous,
         };
         return Object.keys(values).length ? [[id, values]] : [];
       }),
@@ -263,10 +289,8 @@ export async function saveProviderLogin(input: LoginConfig, env: NodeJS.ProcessE
       base_url: input.baseUrl,
       protocol: input.protocol,
       credential_ref: credentialRef,
-      models: priorModels
-        ? Object.fromEntries(models.map((id) => [id, { ...overrides[id], ...table(own(priorModels, id)) }]))
-        : models,
-      ...(!priorModels && Object.keys(overrides).length ? { model_overrides: overrides } : {}),
+      models: useModelTable ? Object.fromEntries(models.map((id) => [id, own(overrides, id) ?? {}])) : models,
+      ...(!useModelTable && Object.keys(overrides).length ? { model_overrides: overrides } : {}),
     };
     config.providers = { ...providers, [input.providerId]: entry };
     const profiles = configuredProfiles(config);
