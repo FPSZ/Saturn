@@ -2,6 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { hostStatusFixture } from '../test-fixtures/host-status.js';
 import { argumentsFor } from './commands.js';
 import { stringDisplayWidth, stripAnsi } from './terminal-text.js';
+import * as terminalText from './terminal-text.js';
 import { renderConversationEvent, renderReplHelp, renderSaturnLogo, renderShortcutHelp } from './renderer.js';
 import { handleSlashCommand, SLASH_COMMAND_HINTS } from './slash-commands.js';
 import type { ReplHooks, ReplState } from './slash-commands.js';
@@ -1364,12 +1365,39 @@ it('supports keyboard focus navigation and SGR mouse click switching on SATELLIT
     process.stdin.emit('data', '\x1b');
     await vi.waitFor(() => expect(selected).toEqual(['reviewer', 'helper-a', 'main']), { timeout: 1500 });
 
-    // Mouse left-click directly on the helper row.
+    // Exercise the mouse path with a long old feed and a delayed target history page.
+    const history = Array.from({ length: 40 }, (_, i) => ({
+      key: `thinking:${i}`,
+      kind: 'thinking' as const,
+      text: '中文思考记录'.repeat(335),
+    }));
+    tui.prependHistory(history);
+    tui.renderNow();
+    let releasePage!: () => void;
+    const page = new Promise<void>((resolve) => (releasePage = resolve));
+    const beforeClick = writes.length;
+    tui.onSelectSatellite?.((memberId) => {
+      expect(writes).toHaveLength(beforeClick);
+      selected.push(memberId);
+      tui.updateTelemetry({ pendingSatellite: memberId, statusHint: `正在切换到 ${memberId}...` });
+      void page.then(() => {
+        tui.clearEntries();
+        tui.updateTelemetry({ teamMember: memberId, pendingSatellite: undefined, statusHint: undefined });
+        tui.prependHistory([{ key: 'target', kind: 'user', text: 'Target history loaded' }]);
+      });
+    });
     const clickCol = helperTarget.colStart + 2;
     const clickRow = helperTarget.row;
     process.stdin.emit('data', `\x1b[<0;${clickCol};${clickRow}M`);
     process.stdin.emit('data', `\x1b[<0;${clickCol};${clickRow}m`);
     expect(selected).toEqual(['reviewer', 'helper-a', 'main', 'helper-a']);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(writes.at(-1)).toContain('正在切换到 helper-a');
+    expect(writes.at(-1)).not.toContain('Target history loaded');
+    releasePage();
+    await page;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(writes.at(-1)).toContain('Target history loaded');
 
     // Left-pane wheel scroll still works without triggering satellite selection
     process.stdin.emit('data', '\x1b[<64;10;5M');
@@ -1454,6 +1482,33 @@ it('renders streaming thinking tail lines live and switches to collapsed head wh
   expect(finalizedFrame).toContain('│ … +2 行 · Ctrl+O 展开');
   expect(finalizedFrame).not.toContain('Latest Line 6');
 });
+
+it.each(['\n', ''])(
+  'bounds wrapping before layout on each streaming revision (separator %j)',
+  (separator) => {
+    const wrap = vi.spyOn(terminalText, 'wrapTextByWidth');
+    const prefix = ('较早的中文记录🙂' + separator).repeat(2048);
+    try {
+      for (const suffix of ['End-A', 'End-B']) {
+        wrap.mockClear();
+        const entry = { kind: 'thinking' as const, streaming: true, text: prefix + suffix };
+        const view = model({ entries: [entry] });
+        expect(renderOrbitalFrame(view, 100, 24).lines.join('\n')).toContain(suffix);
+        const tail = wrap.mock.calls.find(([text]) => text.endsWith(suffix));
+        expect(tail).toBeDefined();
+        expect(tail![0].length).toBeLessThan(2600);
+        expect(tail![0].split('\n').length).toBeLessThanOrEqual(6);
+        wrap.mockClear();
+        renderOrbitalFrame({ ...view, spinnerFrame: 3 }, 100, 24);
+        expect(wrap.mock.calls.some(([text]) => text.endsWith(suffix))).toBe(false);
+        renderOrbitalFrame({ ...view, showDetails: true }, 100, 24);
+        expect(wrap.mock.calls.some(([text]) => text === entry.text)).toBe(true);
+      }
+    } finally {
+      wrap.mockRestore();
+    }
+  },
+);
 
 it('colors tool activity summaries with cyan marker/paths, crisp light action text, and dim separators/hints', () => {
   const entries = [

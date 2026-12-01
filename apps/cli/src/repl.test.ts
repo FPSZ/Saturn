@@ -2076,6 +2076,8 @@ it('finishes loading the selected session when satellite navigation fails', asyn
       await hooks.ensureConnected();
       const signal = await inFlight;
       selectSatelliteHandler!('missing');
+      expect(signal.aborted).toBe(true);
+      expect(model.pendingSatellite).toBe('missing');
       await vi.waitFor(() =>
         expect(appendEntry).toHaveBeenCalledWith('error', expect.stringContaining('Missing member')),
       );
@@ -2088,7 +2090,9 @@ it('finishes loading the selected session when satellite navigation fails', asyn
   submissions = ['/check', null];
   try {
     await startRepl({ workdir: process.cwd(), sessionId: 'selected' });
-    expect(abortedByNavigation).toBe(false);
+    expect(abortedByNavigation).toBe(true);
+    expect(mocks.send.mock.calls.filter(([, cmd]) => cmd.type === 'session.history')).toHaveLength(2);
+    expect(model.pendingSatellite).toBeUndefined();
     expect(prependHistory).toHaveBeenCalledWith([
       { kind: 'user', key: 'message:prior-message', text: 'Saved' },
     ]);

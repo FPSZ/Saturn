@@ -228,6 +228,7 @@ export interface OrbitalViewModel extends SlashCommandContext {
   readonly choicePicker?: ChoicePicker | undefined;
   readonly secretPrompt?: { readonly label: string; readonly maskLength: number } | undefined;
   readonly statusHint?: string | undefined;
+  readonly pendingSatellite?: string | undefined;
   readonly color?: boolean | undefined;
 }
 
@@ -756,7 +757,7 @@ function renderSidebarLines(
         ? rootStatus
         : truncateDisplay(terminalText(label).replace(/\s+/g, ' '), inner - 8);
       const statusWidth = stringDisplayWidth(status);
-      const indent = isFocusedItem && !p.colored ? '▸' : ' ';
+      const indent = sat.id === model.pendingSatellite || (isFocusedItem && !p.colored) ? '▸' : ' ';
       const prefix = `${indent}${branch ? p.dim(branch.trimEnd()) + ' ' : ''}${isRoot ? p.gold('◎') : glyph} `;
       const contentWidth = width - statusWidth - 2;
       const id = truncateDisplay(
@@ -1125,6 +1126,54 @@ function formatToolSummaryLines(plain: string, maxWidth: number, p: Painter, sof
   return out;
 }
 
+const thinkingPreviewRows = 5;
+const thinkingLayouts = new WeakMap<
+  OrbitalEntry,
+  { width: number; expanded: boolean; body: string[]; soft: number[]; fold?: string }
+>();
+
+function thinkingLayout(entry: OrbitalEntry, width: number, expanded: boolean) {
+  const cached = thinkingLayouts.get(entry);
+  if (cached?.width === width && cached.expanded === expanded) return cached;
+
+  let text = terminalText(entry.text);
+  let clipped = false;
+  if (entry.streaming && !expanded) {
+    // Keep one overflow row. Also bound a single newline-free paragraph, allowing room
+    // for multi-unit graphemes. Expansion always uses the original text.
+    let end = text.length;
+    for (let row = 0; row <= thinkingPreviewRows && end > 0; row++) {
+      end = text.lastIndexOf('\n', end - 1);
+      if (end < 0) break;
+      if (row === thinkingPreviewRows) {
+        text = text.slice(end + 1);
+        clipped = true;
+      }
+    }
+    const budget = (thinkingPreviewRows + 1) * width * 4;
+    const cut = Math.floor((text.length - budget) / width) * width;
+    if (cut > 0) {
+      const segment = segmentGraphemes(text).containing(cut)!;
+      text = text.slice(segment.index);
+      clipped ||= segment.index > 0;
+    }
+  }
+
+  const wraps = new Set<number>();
+  const lines = wrapTextByWidth(text, width, wraps);
+  const collapsed = !expanded && (clipped || lines.length > thinkingPreviewRows);
+  const visible = thinkingPreviewRows - 1;
+  const start = collapsed && entry.streaming ? Math.max(0, lines.length - visible) : 0;
+  const body = collapsed ? lines.slice(start, start + visible) : lines;
+  const soft = [...wraps]
+    .filter((row) => row >= start && row < start + body.length)
+    .map((row) => row - start + (collapsed && entry.streaming ? 2 : 1));
+  const fold = clipped ? '较早内容' : `+${lines.length - body.length} 行`;
+  const layout = { width, expanded, body, soft, ...(collapsed ? { fold } : {}) };
+  thinkingLayouts.set(entry, layout);
+  return layout;
+}
+
 function formatEntryLines(
   entry: OrbitalEntry,
   leftWidth: number,
@@ -1133,6 +1182,20 @@ function formatEntryLines(
   showDetails = false,
   spinnerFrame = 0,
 ): string[] {
+  if (entry.kind === 'thinking') {
+    const layout = thinkingLayout(entry, Math.max(4, leftWidth - 2), showDetails);
+    for (const row of layout.soft) soft.add(row);
+    const header = entry.streaming
+      ? `${THINKING_SPINNER[Math.max(0, Math.floor(spinnerFrame)) % THINKING_SPINNER.length]} Thinking…`
+      : '✦ Thinking';
+    const body = layout.body.map((line) => `${p.dim('│ ')}${p.thinkingItalic(line)}`);
+    if (layout.fold) {
+      const fold = p.dim(`│ … ${layout.fold} · Ctrl+O 展开`);
+      if (entry.streaming) body.unshift(fold);
+      else body.push(fold);
+    }
+    return [p.magenta(header), ...body];
+  }
   const plain = terminalText(entry.text);
   const out: string[] = [];
 
@@ -1160,35 +1223,6 @@ function formatEntryLines(
       for (const index of markdownWraps) soft.add(index + 1);
       markdownLayouts.set(entry, { width: leftWidth, colored: p.colored, lines, soft });
       return lines;
-    }
-    case 'thinking': {
-      const frame = Math.max(0, Math.floor(spinnerFrame));
-      const wraps = new Set<number>();
-      const lines = wrapTextByWidth(plain, Math.max(4, leftWidth - 2), wraps);
-      const bodyLine = (line: string) => `${p.dim('│ ')}${p.thinkingItalic(line)}`;
-      const collapseLine = (omitted: number) => p.dim(`│ … +${omitted} 行 · Ctrl+O 展开`);
-      if (entry.streaming) {
-        const header = p.magenta(`${THINKING_SPINNER[frame % THINKING_SPINNER.length]!} Thinking…`);
-        if (!showDetails && lines.length > 5) {
-          const tailCount = 4;
-          const omitted = lines.length - tailCount;
-          const tail = lines.slice(-tailCount);
-          const offset = lines.length - tail.length;
-          for (const index of wraps) if (index >= offset) soft.add(index - offset + 2);
-          return [header, collapseLine(omitted), ...tail.map(bodyLine)];
-        }
-        for (const index of wraps) soft.add(index + 1);
-        return [header, ...lines.map(bodyLine)];
-      }
-      const header = p.magenta('✦ Thinking');
-      const collapsed = !showDetails && lines.length > 5;
-      const visible = collapsed ? lines.slice(0, 4) : lines;
-      for (const index of wraps) if (index < visible.length) soft.add(index + 1);
-      return [
-        header,
-        ...visible.map(bodyLine),
-        ...(collapsed ? [collapseLine(lines.length - visible.length)] : []),
-      ];
     }
     case 'planner': {
       const text = plain.startsWith('[Planner]') ? plain : `[Planner] ${plain}`;
@@ -2102,8 +2136,8 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         if (hit) {
           selection = undefined;
           focusedSatelliteId = hit.memberId;
-          renderNow();
           selectSatelliteHandler?.(hit.memberId);
+          queueRender();
           return;
         }
         if (
@@ -2570,7 +2604,7 @@ export function createOrbitalTui(options: OrbitalTuiOptions): OrbitalTui {
         const selected = memberIds[selectedIndex];
         focusArea = 'composer';
         if (selected) selectSatelliteHandler?.(selected);
-        renderNow();
+        queueRender();
         return;
       }
       return;

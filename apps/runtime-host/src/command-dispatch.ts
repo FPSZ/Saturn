@@ -66,7 +66,7 @@ export function createCommandDispatch({
         return { requestId, ok: true, result: status() as unknown as JsonValue };
       }
       const lane = commandLanes[command.type];
-      const signal = lane === 'sideQuestions' ? AbortSignal.any([connection, stop.signal]) : undefined;
+      const signal = lane === 'mutations' ? undefined : AbortSignal.any([connection, stop.signal]);
       return queues[lane].submit(async () => {
         stop.signal.throwIfAborted();
         signal?.throwIfAborted();
