@@ -221,6 +221,7 @@ export interface ModeLimitsConfig {
   readonly subagentMaxModelAttempts?: number;
   readonly wallTimeMs?: number;
   readonly subagentWallTimeMs?: number;
+  readonly toolTimeoutMs?: number;
 }
 
 export interface ModeDefinition {
@@ -490,7 +491,7 @@ export interface RuntimeLimits {
   readonly streamIdleTimeoutMs?: number;
   readonly requestTotalTimeoutMs?: number;
   readonly toolTimeoutMs: number;
-  /** Host limit for built-in shell when no global tool timeout was configured. */
+  /** Host limit for built-in shell when no tool timeout was configured. */
   readonly shellTimeoutMs?: number;
   readonly maxParallelTools: number;
 }

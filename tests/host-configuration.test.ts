@@ -13,6 +13,7 @@ import {
   parseProviderCatalog,
   parseProviderToml,
   profileModel,
+  resolveRunDefaults,
   selectProfile,
 } from '../apps/runtime-host/src/provider-catalog.js';
 
@@ -36,6 +37,40 @@ const catalog = parseProviderCatalog({
 });
 
 afterEach(() => vi.unstubAllEnvs());
+
+it.each([
+  { globalTimeout: 7_200_000, modeSettings: '', expected: 7_200_000 },
+  {
+    globalTimeout: 150_000,
+    modeSettings: '\n[modes."default@1".limits]\ntool_timeout_ms = 7_200_000',
+    expected: 7_200_000,
+  },
+  {
+    globalTimeout: 7_200_000,
+    modeSettings: '\n[modes."default@1".limits]\ntool_timeout_ms = 120_000',
+    expected: 120_000,
+  },
+])(
+  'resolves the selected mode tool timeout to $expected ms with global timeout $globalTimeout ms',
+  async ({ globalTimeout, modeSettings, expected }) => {
+    const root = await mkdtemp(path.resolve('.tmp/tool-timeout-config-'));
+    const filename = path.join(root, 'config.toml');
+    await writeFile(
+      filename,
+      `${formatProviderCatalog(catalog)}\n[run_defaults]\ntool_timeout_ms = ${globalTimeout}\n${modeSettings}\n`,
+    );
+    const { catalog: loaded } = await loadHostConfiguration(root, filename, {
+      SATURN_HOME: path.join(root, 'home'),
+    });
+    const { activeMode, modeBudget } = resolveActiveMode(loaded);
+    const limits = resolveRunDefaults(profileModel(loaded!.profiles[0]!), loaded?.runDefaults, {
+      modeBudget,
+    }).limits;
+    expect(activeMode.limits?.toolTimeoutMs).toBe(modeSettings ? expected : undefined);
+    expect(limits.toolTimeoutMs).toBe(expected);
+    expect(limits.shellTimeoutMs).toBeUndefined();
+  },
+);
 
 it('discovers sorted Mode packages and loads their local or legacy plugin entries', async () => {
   const root = await mkdtemp(path.resolve('.tmp/discovered-mode-'));
