@@ -1,0 +1,131 @@
+import {
+  autocomplete,
+  CANCEL_SYMBOL,
+  cancel,
+  intro,
+  isCancel,
+  outro,
+  password,
+  select,
+  settings,
+  spinner,
+  text,
+} from '@clack/prompts';
+import { emitKeypressEvents, type Key } from 'node:readline';
+import { styleText } from 'node:util';
+import {
+  normalizeProviderBaseUrl,
+  type ProviderPreset,
+  type ProviderProtocol,
+} from '@saturn-universe/protocol';
+
+export const customProtocols = ['openai-chat', 'openai-responses', 'anthropic', 'gemini'] as const;
+
+async function answer<T>(prompt: Promise<T | typeof CANCEL_SYMBOL>): Promise<T> {
+  const value = await prompt;
+  if (isCancel(value)) throw value;
+  return value;
+}
+
+export const providerWizard = {
+  start() {
+    const brand = styleText(['bgYellow', 'black', 'bold'], ' SATURN ');
+    intro(`${brand} ${styleText('bold', 'Provider Setup')}`);
+  },
+  finish(profile: string, configPath: string) {
+    outro(`Saved ${styleText('bold', profile)} to ${configPath}`);
+  },
+  cancel(error: unknown) {
+    if (!isCancel(error)) throw error;
+    cancel('Provider setup cancelled.');
+  },
+  selectProvider(presets: readonly ProviderPreset[]) {
+    return answer(
+      select({
+        message: 'Select provider',
+        options: presets.map((preset) => ({
+          value: preset.id,
+          label: preset.label,
+          ...(preset.defaultBaseUrl ? { hint: preset.defaultProtocol } : {}),
+        })),
+      }),
+    );
+  },
+  selectProtocol() {
+    return answer(
+      select<ProviderProtocol>({
+        message: 'Select protocol',
+        initialValue: 'openai-chat',
+        options: customProtocols.map((value) => ({
+          value,
+          label: value,
+          ...(value === 'openai-chat' ? { hint: 'recommended' } : {}),
+        })),
+      }),
+    );
+  },
+  endpoint(protocol: ProviderProtocol | undefined) {
+    return answer(
+      text({
+        message: 'Enter endpoint URL',
+        placeholder: protocol === 'gemini' ? 'https://api.example.com/v1beta' : 'https://api.example.com/v1',
+        validate: (value) =>
+          normalizeProviderBaseUrl(value ?? '') ? undefined : 'Enter a complete HTTP or HTTPS URL.',
+      }),
+    );
+  },
+  apiKey() {
+    return answer(
+      password({
+        message: 'Enter API key',
+        validate: (value) => (value?.trim() ? undefined : 'Enter an API key.'),
+      }),
+    );
+  },
+  selectModel(options: { value: string; label: string; hint: string }[]) {
+    return answer(autocomplete({ message: 'Select default model', options, placeholder: 'Search models' }));
+  },
+  manualModel() {
+    return answer(
+      text({
+        message: 'Enter model ID',
+        validate: (value) => (value?.trim() ? undefined : 'Enter a model ID.'),
+      }),
+    );
+  },
+  async fetchModels<T>(load: (signal: AbortSignal) => Promise<T>): Promise<T | undefined> {
+    const input = process.stdin;
+    const wasRaw = Boolean(input.isRaw);
+    const wasFlowing = input.readableFlowing === true;
+    const controller = new AbortController();
+    // The animated spinner otherwise handles these keys with process.exit(0).
+    // Let the wizard abort discovery and render its cancellation footer instead.
+    const cancelAliases = ['escape', '\x03'].filter((key) => settings.aliases.get(key) === 'cancel');
+    const progress = spinner({
+      onCancel: () => controller.abort(),
+      signal: controller.signal,
+      cancelMessage: 'Model discovery cancelled.',
+    });
+    const onKey = (_: string, key?: Key) => {
+      if (key?.name === 'escape' || (key?.ctrl && key.name === 'c')) controller.abort();
+    };
+    for (const key of cancelAliases) settings.aliases.delete(key);
+    try {
+      emitKeypressEvents(input);
+      input.setRawMode(true);
+      input.on('keypress', onKey);
+      input.resume();
+      progress.start('Fetching models...');
+      const result = await load(controller.signal).catch(() => undefined);
+      if (controller.signal.aborted) throw CANCEL_SYMBOL;
+      progress.stop(result ? 'Model discovery finished' : 'Model list unavailable');
+      return result;
+    } finally {
+      progress.clear();
+      input.off('keypress', onKey);
+      input.setRawMode(wasRaw);
+      if (!wasFlowing) input.pause();
+      for (const key of cancelAliases) settings.aliases.set(key, 'cancel');
+    }
+  },
+};

@@ -13,6 +13,7 @@ import {
   credentialRefSchema,
   resolveCredentialMap,
   providerPresets,
+  userConfigPath,
   type ProviderProtocol,
 } from '@saturn-universe/protocol';
 import {
@@ -30,6 +31,9 @@ import {
   supportsTextModel,
   type DiscoveredModel,
 } from './provider-discovery.js';
+import { customProtocols, providerWizard } from './provider-wizard.js';
+
+const addPresets = providerPresets.filter(({ id }) => id !== 'anthropic' && id !== 'google');
 
 interface ProviderOptions {
   readonly prices?: typeof enrichPrices;
@@ -75,6 +79,7 @@ function parseProviderArgs(args: string[]) {
           'api-key-stdin': { type: 'boolean' },
           'api-key': { type: 'string' },
           protocol: { type: 'string' },
+          model: { type: 'string' },
           models: { type: 'string' },
           default: { type: 'string' },
           'no-probe': { type: 'boolean' },
@@ -82,7 +87,8 @@ function parseProviderArgs(args: string[]) {
       });
       if (
         positionals.length <= 1 &&
-        (!positionals[0] || !values.provider || positionals[0] === values.provider)
+        (!positionals[0] || !values.provider || positionals[0] === values.provider) &&
+        !(values.default !== undefined && values.model !== undefined)
       )
         return { action, id: values.provider ?? positionals[0], values } as const;
     }
@@ -106,9 +112,10 @@ export async function runProviderCommand(args: string[], options: ProviderOption
   const result = (value: unknown, message: string) =>
     print(json ? JSON.stringify({ ok: true, result: value }) : message);
   const progress = json ? () => {} : print;
-  const interactive =
-    !json && (options.prompt || (process.stdin.isTTY && process.stdout.isTTY && !args.includes('--api-key')));
-  const prompt = interactive ? (options.prompt ?? terminalPrompt(process.stdin, process.stdout)) : undefined;
+  const tty = !json && process.stdin.isTTY && process.stdout.isTTY;
+  const prompt = !json
+    ? (options.prompt ?? (tty ? terminalPrompt(process.stdin, process.stdout) : undefined))
+    : undefined;
   try {
     const profiles = () => listProviderLogins(env, root);
     const describe = (p: Awaited<ReturnType<typeof profiles>>[number]) =>
@@ -187,16 +194,31 @@ export async function runProviderCommand(args: string[], options: ProviderOption
         await removeProviderLogin(providerId(command.id), command.keep, env);
         return result({ provider: command.id }, command.keep ? '已移除密钥。' : '已删除服务。');
       case 'add': {
-        const added = await login(
-          command,
-          env,
-          root,
-          progress,
-          prompt,
-          options.probe ?? probeProviderEndpoint,
-          options.prices ?? enrichPrices,
-        );
-        return result(added, '已保存 AI 服务。');
+        const wizard = tty && !options.prompt && Object.keys(command.values).length === 0;
+        if (wizard) {
+          prompt?.close();
+          providerWizard.start();
+        }
+        try {
+          const { defaultModel, ...added } = await login(
+            command,
+            env,
+            root,
+            progress,
+            options.prompt && !json ? prompt : undefined,
+            wizard,
+            options.probe ?? probeProviderEndpoint,
+            options.prices ?? enrichPrices,
+          );
+          if (wizard && defaultModel) {
+            providerWizard.finish(`${added.provider}/${defaultModel}`, userConfigPath(env));
+            return;
+          }
+          return result(added, '已保存 AI 服务。');
+        } catch (error) {
+          if (!wizard) throw error;
+          providerWizard.cancel(error);
+        }
       }
     }
   } finally {
@@ -333,24 +355,27 @@ async function login(
   root: string,
   line: (value: string) => void,
   prompt: AuthPrompt | undefined,
+  wizard: boolean,
   probe: typeof probeProviderEndpoint,
   prices: typeof enrichPrices,
 ) {
   const flags = command.values;
   let requestedId = command.id;
-  if (requestedId === undefined && prompt) {
+  if (requestedId === undefined && wizard) {
+    requestedId = await providerWizard.selectProvider(addPresets);
+  } else if (requestedId === undefined && prompt) {
     requestedId =
-      providerPresets[
+      addPresets[
         await askChoice(
           prompt,
           line,
           'Provider',
-          providerPresets.map((preset) => preset.label),
+          addPresets.map((preset) => preset.label),
         )
       ]!.id;
   }
   const custom = requestedId === 'custom';
-  if (prompt && custom) {
+  if ((prompt || wizard) && custom) {
     const used = new Set((await listProviderLogins(env, root)).map((p) => p.id));
     let n = 1;
     while (used.has('custom-' + n)) n++;
@@ -359,19 +384,28 @@ async function login(
   const id = providerId(requestedId);
   const preset = providerPresets.find((item) => item.id === id);
   const defaultUrl = preset?.defaultBaseUrl;
-  const rawUrl =
-    flags['base-url'] ?? defaultUrl ?? (prompt ? await prompt.question('EndPoint: ') : undefined);
-  const baseUrl = rawUrl && normalizeProviderBaseUrl(rawUrl);
-  if (!baseUrl) throw new AuthError('EndPoint 需要完整的 HTTP 或 HTTPS URL。', 'USAGE');
-  const protocols = ['openai-chat', 'openai-responses', 'anthropic', 'gemini'] as const;
   const explicitProtocol =
     flags.protocol !== undefined
       ? parseProtocol(flags.protocol)
-      : custom && prompt
-        ? protocols[
-            await askChoice(prompt, line, 'Protocol', ['openai-chat (推荐)', ...protocols.slice(1)], 0)
-          ]
-        : undefined;
+      : custom && wizard
+        ? await providerWizard.selectProtocol()
+        : custom && prompt
+          ? customProtocols[
+              await askChoice(
+                prompt,
+                line,
+                'Protocol',
+                ['openai-chat (推荐)', ...customProtocols.slice(1)],
+                0,
+              )
+            ]
+          : undefined;
+  const rawUrl =
+    flags['base-url'] ??
+    defaultUrl ??
+    (wizard ? await providerWizard.endpoint(explicitProtocol) : await prompt?.question('EndPoint: '));
+  const baseUrl = rawUrl && normalizeProviderBaseUrl(rawUrl);
+  if (!baseUrl) throw new AuthError('EndPoint 需要完整的 HTTP 或 HTTPS URL。', 'USAGE');
   if (flags['api-key-stdin'] && (flags['api-key'] !== undefined || process.stdin.isTTY))
     throw new AuthError('请通过管道提供密钥。', 'USAGE');
   const openCodeModelsUrl = baseUrl === defaultUrl ? preset?.openCodeModelsUrl : undefined;
@@ -398,7 +432,7 @@ async function login(
   const apiKey =
     configuredKey ??
     (flags['api-key-stdin'] ? (await readText(process.stdin)).trimEnd() : flags['api-key']) ??
-    (prompt ? await prompt.question('API Key: ', true) : undefined);
+    (wizard ? await providerWizard.apiKey() : await prompt?.question('API Key: ', true));
   if (!apiKey?.trim() || apiKey !== apiKey.trim() || /[\u0000-\u001f\u007f]/.test(apiKey))
     throw new AuthError('请输入一行有效的 API Key。', 'USAGE');
   if (id.includes(apiKey) || baseUrl.includes(apiKey) || decodeURI(baseUrl).includes(apiKey))
@@ -410,29 +444,47 @@ async function login(
     inferProviderProtocol(baseUrl);
   let protocol = preferredProtocol;
   let discovered: readonly DiscoveredModel[] = [];
+  const defaultFlag = flags.default ?? flags.model;
   if (
     !flags['no-probe'] &&
-    (openCodeModelsUrl || (flags.models === undefined && flags.default === undefined))
+    (openCodeModelsUrl || (flags.models === undefined && defaultFlag === undefined))
   ) {
-    line('读取模型…');
-    const result = await probe(baseUrl, apiKey, { preferredProtocol });
-    const candidates = result.models.filter((model) => (id + '/' + model.id).length <= 200);
-    discovered = openCodeModelsUrl ? candidates : await prices(baseUrl, candidates);
-    protocol = explicitProtocol ?? result.protocol;
-    if (result.warning) line('无法完全确认服务能力，请确认服务地址和模型权限。');
+    const discover = async (signal?: AbortSignal) => {
+      const result = await probe(baseUrl, apiKey, { preferredProtocol, ...(signal ? { signal } : {}) });
+      signal?.throwIfAborted();
+      const candidates = result.models.filter((model) => (id + '/' + model.id).length <= 200);
+      const models = openCodeModelsUrl
+        ? candidates
+        : signal
+          ? await prices(baseUrl, candidates, undefined, signal)
+          : await prices(baseUrl, candidates);
+      return { ...result, models };
+    };
+    if (!wizard) line('读取模型…');
+    const result = wizard ? await providerWizard.fetchModels(discover) : await discover();
+    if (result) {
+      discovered = result.models;
+      protocol = explicitProtocol ?? result.protocol;
+      if (!wizard && result.warning) line('无法完全确认服务能力，请确认服务地址和模型权限。');
+    }
   }
 
   const candidates = discovered.filter(supportsTextModel);
   const knownModel = new Map(discovered.map((model) => [model.id, model]));
   const requestedDefault =
-    flags.default !== undefined && !knownModel.has(flags.default) && flags.default.startsWith(`${id}/`)
-      ? flags.default.slice(id.length + 1)
-      : flags.default;
+    defaultFlag !== undefined && !knownModel.has(defaultFlag) && defaultFlag.startsWith(`${id}/`)
+      ? defaultFlag.slice(id.length + 1)
+      : defaultFlag;
   let models: string[];
   let chosen: string | undefined;
   if (flags.models !== undefined) models = selection(flags.models);
   else if (requestedDefault !== undefined) models = [requestedDefault];
-  else if (prompt && candidates.length) {
+  else if (wizard) {
+    chosen = candidates.length
+      ? await providerWizard.selectModel(candidates.map((model) => wizardModelChoice(model, protocol)))
+      : (await providerWizard.manualModel()).trim();
+    models = [chosen];
+  } else if (prompt && candidates.length) {
     const selected = await chooseManyFromPages(prompt, line, modelPickerTitle, candidates.map(modelChoice));
     models = selected.map((index) => candidates[index]!.id);
     chosen = models[0];
@@ -457,7 +509,7 @@ async function login(
   const choicesFor = (items: readonly string[]) =>
     items.map((model) => modelChoice(knownModel.get(model) ?? { id: model }));
   const defaultSelection =
-    (flags.models !== undefined ? flags.default : requestedDefault) ??
+    (flags.models !== undefined ? defaultFlag : requestedDefault) ??
     chosen ??
     (prompt && selectable.length > 1
       ? selectable[await chooseFromPages(prompt, line, modelPickerTitle, choicesFor(selectable))]
@@ -472,7 +524,7 @@ async function login(
         : defaultSelection;
   if (defaultModel !== undefined && !models.includes(defaultModel))
     throw new AuthError('默认模型必须来自已选择的模型。', 'USAGE');
-  if (prompt && (defaultModel === undefined || !selectable.includes(defaultModel)))
+  if ((prompt || wizard) && (defaultModel === undefined || !selectable.includes(defaultModel)))
     throw new AuthError('请选择可用于对话的默认模型。', 'USAGE');
   await saveProviderLogin(
     {
@@ -487,7 +539,7 @@ async function login(
     },
     env,
   );
-  return { provider: id, models, tested: false };
+  return { provider: id, models, tested: false, defaultModel };
 }
 
 const modelPickerTitle = 'Model · 上下文 / USD/1M（入/出，≈估算）';
@@ -501,13 +553,25 @@ function modelChoice(model: DiscoveredModel): ChoiceItem {
       ? `${model.id} · ${displayName}`
       : model.id;
   const context = model.contextWindow === undefined ? '—' : formatTokenCompact(model.contextWindow);
-  const exactPrice = model.priceSource === 'models.dev' || model.priceSource === 'opencode';
-  const cost = model.pricing
-    ? `${exactPrice ? '' : '≈'}$${model.pricing.inputPerMillion}/$${model.pricing.outputPerMillion}`
-    : '—';
   return {
     label,
-    detail: `${context}  ${cost}`,
+    detail: `${context}  ${modelCost(model) ?? '—'}`,
     ...(model.displayName ? { search: model.displayName } : {}),
   };
+}
+
+function modelCost(model: DiscoveredModel): string | undefined {
+  const exactPrice = model.priceSource === 'models.dev' || model.priceSource === 'opencode';
+  if (model.pricing)
+    return `${exactPrice ? '' : '≈'}$${model.pricing.inputPerMillion}/$${model.pricing.outputPerMillion}`;
+}
+
+function wizardModelChoice(model: DiscoveredModel, protocol: ProviderProtocol) {
+  const metadata = [
+    model.protocol ?? protocol,
+    model.contextWindow && formatTokenCompact(model.contextWindow).toUpperCase(),
+    (model.reasoningModel ?? !!model.reasoningEfforts?.length) && 'reasoning',
+    modelCost(model),
+  ];
+  return { value: model.id, label: modelChoice(model).label, hint: metadata.filter(Boolean).join(' · ') };
 }

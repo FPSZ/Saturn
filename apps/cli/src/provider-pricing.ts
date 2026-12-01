@@ -70,6 +70,7 @@ export async function enrichPrices(
   baseUrl: string,
   models: readonly DiscoveredModel[],
   request: typeof fetch = fetch,
+  signal?: AbortSignal,
 ): Promise<readonly DiscoveredModel[]> {
   if (!models.length) return models;
   const endpoint = normalizeProviderBaseUrl(baseUrl);
@@ -77,8 +78,9 @@ export async function enrichPrices(
   if (matchedPreset?.openCodeModelsUrl) return models;
   const preset = matchedPreset?.id;
   try {
+    const timeout = AbortSignal.timeout(4000);
     const response = await request('https://models.dev/api.json', {
-      signal: AbortSignal.timeout(4000),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       redirect: 'error',
     });
     if (!response.ok) {
