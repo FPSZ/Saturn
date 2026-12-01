@@ -12,7 +12,7 @@ const topics: Readonly<Record<string, HelpTopic>> = {
     summary: '配置 AI 服务和默认模型',
     actions: {
       add: [
-        '[<provider>] [--base-url URL] [--protocol openai-responses|openai-chat|anthropic|gemini] [--models ID[,ID...]] [--default ID] [--api-key-stdin | --credential-ref env:NAME] [--no-probe] [--json]',
+        '[<provider>] [--base-url URL] [--protocol openai-responses|openai-chat|anthropic|gemini] [--models ID[,ID...]] [--default ID | --model ID] [--api-key-stdin | --credential-ref env:NAME] [--no-probe] [--json]',
         '连接服务商并选择默认模型。交互模式下可直接运行。',
         'saturn provider add',
       ],

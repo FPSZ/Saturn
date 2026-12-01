@@ -250,6 +250,7 @@ export async function probeProviderEndpoint(
   options: {
     readonly preferredProtocol?: ProviderProtocol;
     readonly fetch?: typeof fetch;
+    readonly signal?: AbortSignal;
   } = {},
 ): Promise<ProviderDiscovery> {
   const endpoint = normalizeProviderBaseUrl(baseUrl);
@@ -268,7 +269,8 @@ export async function probeProviderEndpoint(
   };
   if (!endpoint || !apiKey.trim()) return unavailable;
   const request = options.fetch ?? fetch;
-  const signal = AbortSignal.timeout(8000);
+  const timeout = AbortSignal.timeout(8000);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   if (preset?.openCodeModelsUrl) {
     try {
       const response = await request(preset?.openCodeModelsUrl, {

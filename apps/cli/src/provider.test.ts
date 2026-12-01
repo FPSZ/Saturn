@@ -6,14 +6,18 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { parse } from 'smol-toml';
-import { providerPresets, resolveCredentialMap } from '@saturn-universe/protocol';
+import * as clack from '@clack/prompts';
+import { resolveCredentialMap } from '@saturn-universe/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runProviderCommand, testModel } from './provider.js';
 import { probeProviderEndpoint } from './provider-discovery.js';
 import { syncUserConfigDefaults } from './user-config.js';
+
+vi.mock('@clack/prompts', { spy: true });
 
 let home: string;
 let root: string;
@@ -243,9 +247,9 @@ describe('saturn provider', () => {
   it('saves only the chosen model using a hidden key', async () => {
     const question = vi
       .fn()
-      .mockResolvedValueOnce(String(providerPresets.findIndex((preset) => preset.id === 'custom') + 1))
-      .mockResolvedValueOnce('https://relay.example/v1')
+      .mockResolvedValueOnce('6')
       .mockResolvedValueOnce('')
+      .mockResolvedValueOnce('https://relay.example/v1')
       .mockResolvedValueOnce(secret)
       .mockResolvedValueOnce('2');
     const close = vi.fn();
@@ -277,8 +281,23 @@ describe('saturn provider', () => {
       prompt: { question, close },
       writeLine,
     });
-    expect(question).toHaveBeenCalledWith('EndPoint: ');
-    expect(question).toHaveBeenCalledWith('API Key: ', true);
+    expect(question.mock.calls).toEqual([
+      ['编号: '],
+      ['编号: '],
+      ['EndPoint: '],
+      ['API Key: ', true],
+      [expect.stringContaining('搜索')],
+    ]);
+    expect(writeLine.mock.calls.slice(0, 8).flat()).toEqual([
+      'Provider',
+      '  1. OpenAI',
+      '  2. DeepSeek',
+      '  3. OpenRouter',
+      '  4. OpenCode Go Subscription',
+      '  5. OpenCode Zen',
+      '  6. Custom',
+      'Protocol',
+    ]);
     expect(probe).toHaveBeenCalledWith('https://relay.example/v1', secret, {
       preferredProtocol: 'openai-chat',
     });
@@ -709,4 +728,215 @@ output_per_million = 1.25
     expect(list).not.toContain(secret);
     expect(execute('provider', 'remove', 'routed')).toContain('已删除服务');
   }, 30_000);
+});
+
+describe('provider add TTY wizard', () => {
+  const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode: vi.fn() });
+  const stopSpinner = vi.fn();
+  let stdoutTty: PropertyDescriptor | undefined;
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    stdoutTty = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
+    Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true });
+    vi.spyOn(process, 'stdin', 'get').mockReturnValue(input as unknown as typeof process.stdin);
+    vi.mocked(clack.intro).mockImplementation(() => {});
+    vi.mocked(clack.outro).mockImplementation(() => {});
+    vi.mocked(clack.cancel).mockImplementation(() => {});
+    vi.mocked(clack.password).mockResolvedValue(secret);
+    vi.mocked(clack.spinner).mockReturnValue({
+      start: vi.fn(),
+      stop: stopSpinner,
+      clear: vi.fn(),
+      cancel: vi.fn(),
+      error: vi.fn(),
+      message: vi.fn(),
+      isCancelled: false,
+    });
+  });
+
+  afterEach(() => {
+    if (stdoutTty) Object.defineProperty(process.stdout, 'isTTY', stdoutTty);
+    else Reflect.deleteProperty(process.stdout, 'isTTY');
+    vi.restoreAllMocks();
+  });
+
+  it('runs Custom steps in order and shows the model protocol and capabilities', async () => {
+    const select = vi.mocked(clack.select).mockResolvedValueOnce('custom').mockResolvedValueOnce('gemini');
+    const text = vi.mocked(clack.text).mockResolvedValueOnce('https://relay.example/v1beta');
+    const autocomplete = vi.mocked(clack.autocomplete).mockResolvedValueOnce('demo');
+    const probe = vi.fn<typeof probeProviderEndpoint>().mockResolvedValue({
+      protocol: 'gemini',
+      confidence: 'detected',
+      models: [{ id: 'demo', contextWindow: 128000, reasoningModel: true }],
+    });
+
+    await runProviderCommand(['add'], { env, root, probe, prices: async (_, models) => models });
+
+    expect(select.mock.calls[0]?.[0]).toMatchObject({
+      message: 'Select provider',
+      options: [
+        { label: 'OpenAI' },
+        { label: 'DeepSeek' },
+        { label: 'OpenRouter' },
+        { label: 'OpenCode Go Subscription' },
+        { label: 'OpenCode Zen' },
+        { label: 'Custom' },
+      ],
+    });
+    expect(select.mock.calls[1]?.[0]).toMatchObject({
+      message: 'Select protocol',
+      initialValue: 'openai-chat',
+      options: [
+        { label: 'openai-chat', hint: 'recommended' },
+        { label: 'openai-responses' },
+        { label: 'anthropic' },
+        { label: 'gemini' },
+      ],
+    });
+    expect(text).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: 'Enter endpoint URL',
+        placeholder: 'https://api.example.com/v1beta',
+      }),
+    );
+    expect(clack.password).toHaveBeenCalledWith(expect.objectContaining({ message: 'Enter API key' }));
+    expect(probe).toHaveBeenCalledWith('https://relay.example/v1beta', secret, {
+      preferredProtocol: 'gemini',
+      signal: expect.any(AbortSignal),
+    });
+    expect(autocomplete).toHaveBeenCalledWith({
+      message: 'Select default model',
+      placeholder: 'Search models',
+      options: [{ value: 'demo', label: 'demo', hint: 'gemini · 128K · reasoning' }],
+    });
+    const order = [
+      select.mock.invocationCallOrder[0],
+      select.mock.invocationCallOrder[1],
+      text.mock.invocationCallOrder[0],
+      vi.mocked(clack.password).mock.invocationCallOrder[0],
+      vi.mocked(clack.spinner).mock.invocationCallOrder[0],
+      probe.mock.invocationCallOrder[0],
+      stopSpinner.mock.invocationCallOrder[0],
+      autocomplete.mock.invocationCallOrder[0],
+    ].map((step) => step!);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    expect(clack.outro).toHaveBeenCalledWith(expect.stringContaining(configPath));
+    expect(clack.outro).toHaveBeenCalledWith(expect.stringContaining('custom-1/demo'));
+    expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
+      default_profile: 'custom-1/demo',
+      providers: { 'custom-1': { protocol: 'gemini' } },
+    });
+  });
+
+  it.each(['escape', 'ctrl-c'])(
+    'cancels model discovery on %s without writing configuration',
+    async (key) => {
+      await writeFile(configPath, legacy);
+      const credentials = 'RETAINED_KEY=existing-value\n';
+      await writeFile(credentialPath, credentials);
+      vi.mocked(clack.select).mockResolvedValueOnce('openai');
+      const probe = vi.fn<typeof probeProviderEndpoint>().mockImplementation(async (_url, _key, options) => {
+        expect(clack.settings.aliases.get('escape')).toBeUndefined();
+        expect(clack.settings.aliases.get('\x03')).toBeUndefined();
+        input.emit('keypress', '', key === 'escape' ? { name: 'escape' } : { ctrl: true, name: 'c' });
+        options?.signal?.throwIfAborted();
+        throw new Error('Expected model discovery to be aborted');
+      });
+
+      await runProviderCommand(['add'], { env, root, probe });
+
+      expect(probe.mock.calls[0]?.[2]?.signal?.aborted).toBe(true);
+      expect(clack.settings.aliases.get('escape')).toBe('cancel');
+      expect(clack.settings.aliases.get('\x03')).toBe('cancel');
+      expect(clack.cancel).toHaveBeenCalledWith('Provider setup cancelled.');
+      expect(clack.outro).not.toHaveBeenCalled();
+      expect(await readFile(configPath, 'utf8')).toBe(legacy);
+      expect(await readFile(credentialPath, 'utf8')).toBe(credentials);
+    },
+  );
+
+  it('handles cancellation from a Clack prompt before saving', async () => {
+    vi.mocked(clack.select).mockResolvedValueOnce('openai');
+    vi.mocked(clack.password).mockResolvedValueOnce(clack.CANCEL_SYMBOL);
+
+    await runProviderCommand(['add'], { env, root });
+
+    expect(clack.cancel).toHaveBeenCalledOnce();
+    expect(clack.spinner).not.toHaveBeenCalled();
+    await expect(stat(configPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(stat(credentialPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it.each(['empty', 'failed'])('accepts a manual model ID when discovery is %s', async (kind) => {
+    vi.mocked(clack.select).mockResolvedValueOnce('deepseek');
+    vi.mocked(clack.text).mockResolvedValueOnce('manual-model');
+    const probe = vi.fn<typeof probeProviderEndpoint>().mockResolvedValue({
+      protocol: 'openai-chat',
+      confidence: 'unknown',
+      models: [],
+    });
+    if (kind === 'failed') probe.mockRejectedValueOnce(new Error('Provider unavailable'));
+
+    await runProviderCommand(['add'], { env, root, probe });
+
+    expect(clack.text).toHaveBeenCalledWith(expect.objectContaining({ message: 'Enter model ID' }));
+    expect(clack.autocomplete).not.toHaveBeenCalled();
+    expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
+      default_profile: 'deepseek/manual-model',
+    });
+  });
+
+  it.each([
+    ['opencode-go', 'https://opencode.ai/zen/go/v1/models', 'https://opencode.ai/inference/go', 'anthropic'],
+    ['opencode-zen', 'https://opencode.ai/zen/v1/models', 'https://opencode.ai/inference', 'gemini'],
+  ] as const)(
+    'selects a model from the %s catalog using its native route',
+    async (id, catalog, endpoint, protocol) => {
+      vi.mocked(clack.select).mockResolvedValueOnce(id);
+      vi.mocked(clack.autocomplete).mockResolvedValueOnce('fixture-model');
+      const anthropic = protocol === 'anthropic';
+      const api = anthropic ? 'messages' : 'generate-content';
+      const baseUrl = `${endpoint}/${anthropic ? 'anthropic/v1' : 'google/v1beta'}`;
+      const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async () =>
+        Response.json({
+          data: [{ id: 'fixture-model', recommended_api: api, api: { [api]: { base_url: baseUrl } } }],
+        }),
+      );
+
+      await runProviderCommand(['add'], {
+        env: { ...env, OPENCODE_API_KEY: secret },
+        root,
+        probe: (url, key, options) => probeProviderEndpoint(url, key, { ...options, fetch }),
+      });
+
+      expect(fetch).toHaveBeenCalledExactlyOnceWith(
+        catalog,
+        expect.objectContaining({
+          headers: { Authorization: `Bearer ${secret}`, 'x-opencode-client': 'saturn' },
+        }),
+      );
+      expect(clack.password).not.toHaveBeenCalled();
+      expect(clack.autocomplete).toHaveBeenCalledWith(
+        expect.objectContaining({
+          options: [{ value: 'fixture-model', label: 'fixture-model', hint: protocol }],
+        }),
+      );
+      expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({
+        default_profile: `${id}/fixture-model`,
+        providers: {
+          [id]: {
+            credential_ref: 'env:OPENCODE_API_KEY',
+            models: { 'fixture-model': { protocol, base_url: baseUrl } },
+          },
+        },
+      });
+    },
+  );
+
+  it('keeps flag-based commands non-interactive on a TTY', async () => {
+    await run('add', '--provider=openai', '--api-key=' + secret, '--model=demo');
+    expect(clack.intro).not.toHaveBeenCalled();
+    expect(parse(await readFile(configPath, 'utf8'))).toMatchObject({ default_profile: 'openai/demo' });
+  });
 });

@@ -29,7 +29,7 @@ import {
 } from './usage.js';
 import type { InitUserConfigResult, UserConfigInspection } from './user-config.js';
 
-const SATURN_CLI_VERSION = '0.1.2-dev.1';
+const SATURN_CLI_VERSION = '0.1.2-dev.2';
 
 export type ToolBlock =
   | { readonly kind: 'fact'; readonly id?: string; readonly category?: string }
