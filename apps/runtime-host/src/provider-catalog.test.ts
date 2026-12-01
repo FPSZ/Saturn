@@ -53,6 +53,16 @@ describe('configured run budgets', () => {
   };
   const modeRef = 'review@1';
 
+  it.each([0, 7_200_001, 'unlimited'])('rejects invalid tool_timeout_ms %j in both layers', (value) => {
+    const limits = { tool_timeout_ms: value };
+    expect(() => parseProviderCatalog({ ...catalog, run_defaults: limits })).toThrow(
+      expect.objectContaining({ code: 'INVALID_CONFIG' }),
+    );
+    expect(() => parseProviderCatalog({ ...catalog, modes: { [modeRef]: { limits } } })).toThrow(
+      expect.objectContaining({ code: 'INVALID_CONFIG' }),
+    );
+  });
+
   it.each([
     ['max_model_attempts', 'maxModelAttempts'],
     ['max_tool_calls', 'maxToolCalls'],

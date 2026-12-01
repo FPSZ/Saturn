@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { expect, it, describe } from 'vitest';
+import { expect, it, describe, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import type {
   CommandId,
@@ -36,6 +36,49 @@ const definition: ToolBinding['definition'] = {
 };
 const success = { status: 'success' as const, content: [], data: { count: 1 } };
 const quiet = { info() {}, error() {} };
+
+it.each([
+  { kind: 'plugin', declared: 120_000, configured: 30_000, wallTimeMs: 0, expected: 120_000 },
+  { kind: 'builtin', declared: 120_000, configured: 30_000, wallTimeMs: 0, expected: 30_000 },
+  { kind: 'builtin', declared: 120_000, configured: 180_000, wallTimeMs: 0, expected: 120_000 },
+  { kind: 'plugin', declared: 120_000, configured: 180_000, wallTimeMs: 0, expected: 120_000 },
+  { kind: 'plugin', declared: 8_000_000, configured: 30_000, wallTimeMs: 0, expected: 7_200_000 },
+  { kind: 'plugin', declared: 120_000, configured: 30_000, wallTimeMs: 45_000, expected: 45_000 },
+] as const)(
+  'schedules a $expected ms timeout for a $kind tool with declared $declared ms, configured $configured ms, and wall budget $wallTimeMs ms',
+  async ({ kind, declared, configured, wallTimeMs, expected }) => {
+    const f = await toolHarness({
+      config: {
+        ...config,
+        limits: { ...config.limits, toolTimeoutMs: configured, wallTimeMs },
+      },
+      bindings: [
+        {
+          definition: {
+            ...definition,
+            source: kind === 'plugin' ? { kind, sourceId: 'fixture' } : { kind },
+            timeoutMs: declared,
+          },
+          handler: {
+            async invoke() {
+              return { effect: 'applied', outcome: success };
+            },
+          },
+        },
+      ],
+      calls: [{ name: 'audit', args: '{}' }],
+    });
+    const timer = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      expect(await f.executor.executeBatch(f.input)).toMatchObject({ status: 'settled' });
+      expect(timer).toHaveBeenCalledWith(expect.any(Function), expected);
+      expect((await f.store.toolReader.read(f.toolCalls[0]!.id)).result?.outcome.status).toBe('success');
+    } finally {
+      timer.mockRestore();
+      await f.close();
+    }
+  },
+);
 
 for (const type of ['image', 'file'] as const)
   for (const effect of ['none', 'applied'] as const)

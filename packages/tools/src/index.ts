@@ -1,5 +1,5 @@
 export { Registry } from './registry.js';
-export { createToolExecutor } from './executor.js';
+export { createToolExecutor, maxPluginTimeoutMs } from './executor.js';
 export type { Executor, ExecutorDependencies } from './executor.js';
 export { createCounterTool } from './counter.js';
 export { createPlannerTool, plannerToolName } from './planner.js';

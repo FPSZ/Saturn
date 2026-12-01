@@ -27,7 +27,7 @@ import type {
   RunConfig,
   RuntimeLimits,
 } from '@saturn-universe/core';
-import { maxShellTimeoutMs } from '@saturn-universe/tools';
+import { maxPluginTimeoutMs, maxShellTimeoutMs } from '@saturn-universe/tools';
 import { capabilities, defaultCapabilities } from './configuration.js';
 import { mcpServersSchema } from './mcp-configuration.js';
 import { modeDefinitionsSchema, skillDefinitionsSchema } from './context-extensions.js';
@@ -71,7 +71,7 @@ export const hardLimits: Required<RuntimeLimits> = {
   modelTimeoutMs: 600000,
   streamIdleTimeoutMs: 600000,
   requestTotalTimeoutMs: 600000,
-  toolTimeoutMs: 600000,
+  toolTimeoutMs: maxPluginTimeoutMs,
   shellTimeoutMs: maxShellTimeoutMs,
   maxParallelTools: 64,
 };
@@ -89,7 +89,6 @@ const runDefaults = z.strictObject({
   model_timeout_ms: positive.max(hardLimits.modelTimeoutMs).optional(),
   model_idle_timeout_ms: positive.max(hardLimits.streamIdleTimeoutMs).optional(),
   model_total_timeout_ms: positive.max(hardLimits.requestTotalTimeoutMs).optional(),
-  tool_timeout_ms: positive.max(hardLimits.toolTimeoutMs).optional(),
   max_parallel_tools: positive.max(hardLimits.maxParallelTools).optional(),
 });
 const teamPresetSchema = z.strictObject({
@@ -502,6 +501,7 @@ export function resolveRunDefaults(
   options?: ResolveRunDefaultsOptions,
 ): RunConfig {
   const reasoning = resolveDefaultReasoning(defaults, options);
+  const { toolTimeoutMs, ...budget } = resolveRunBudget(defaults, options?.modeBudget);
   return {
     model,
     modeRef: defaults?.mode_ref ?? DEFAULT_MODE_REF,
@@ -515,7 +515,7 @@ export function resolveRunDefaults(
     },
     retry: { modelMaxAttemptsPerCall: 3, toolMaxAttemptsPerCall: 1, baseDelayMs: 2000, maxDelayMs: 5000 },
     limits: {
-      ...resolveRunBudget(defaults, options?.modeBudget),
+      ...budget,
       modelTimeoutMs: defaults?.model_timeout_ms ?? 300000,
       ...(defaults?.model_idle_timeout_ms !== undefined
         ? { streamIdleTimeoutMs: defaults.model_idle_timeout_ms }
@@ -523,8 +523,8 @@ export function resolveRunDefaults(
       ...(defaults?.model_total_timeout_ms !== undefined
         ? { requestTotalTimeoutMs: defaults.model_total_timeout_ms }
         : {}),
-      toolTimeoutMs: defaults?.tool_timeout_ms ?? 30000,
-      ...(defaults?.tool_timeout_ms === undefined ? { shellTimeoutMs: maxShellTimeoutMs } : {}),
+      toolTimeoutMs: toolTimeoutMs ?? 30000,
+      ...(toolTimeoutMs === undefined ? { shellTimeoutMs: maxShellTimeoutMs } : {}),
       maxParallelTools: defaults?.max_parallel_tools ?? 4,
     },
   };

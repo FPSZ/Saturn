@@ -50,6 +50,9 @@ import type {
 } from '@saturn-universe/core';
 import type { Registry } from './registry.js';
 import { outsideWorkspacePrefix, processTimeoutMs } from './workspace.js';
+
+export const maxPluginTimeoutMs = 7_200_000;
+
 export interface ExecutorDependencies {
   logger: LoggerPort;
   registry: Registry;
@@ -900,6 +903,8 @@ async function invokeObservation(
     const shellLimit =
       typeof requested === 'number' ? Math.max(requested, processTimeoutMs) : processTimeoutMs;
     invocationLimit = Math.min(shellLimit, shellTimeoutMs ?? toolTimeoutMs);
+  } else if (definition.source.kind === 'plugin') {
+    invocationLimit = maxPluginTimeoutMs;
   }
   const timeout = Math.max(1, Math.min(definition.timeoutMs, invocationLimit, remaining));
   const timeoutController = new AbortController();
