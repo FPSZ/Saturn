@@ -1,6 +1,8 @@
 import type { ProjectionState, ProjectionChanges, ProjectionCollection } from '@saturn-universe/projections';
 import { coreProjectionName, coreProjectionVersion } from '@saturn-universe/projections';
-import type { Database, SqlValue } from './driver.js';
+import type { Database, SqlValue, Statement } from './driver.js';
+
+const projectionWrites = new WeakMap<Database, Map<string, Statement>>();
 export function writeProjectionRows(
   db: Database,
   s: ProjectionState,
@@ -14,8 +16,13 @@ export function writeProjectionRows(
       ? [...changes[name]].flatMap((key) => (values[key] === undefined ? [] : [values[key]!]))
       : Object.values(values);
   };
+  let statements = projectionWrites.get(db);
+  if (!statements) {
+    statements = new Map();
+    projectionWrites.set(db, statements);
+  }
   const put = (table: string, columns: Record<string, SqlValue>) =>
-    upsert(db, table, { generation, ...columns });
+    upsert(db, statements, table, { generation, ...columns });
   for (const w of rows('workspaces'))
     put('workspaces', { workspace_id: w.id, root_uri: w.rootUri, status: w.status, created_at: w.createdAt });
   for (const a of rows('agents'))
@@ -224,9 +231,20 @@ export function writeProjectionRows(
 function json(value: unknown): string | null {
   return value === undefined || value === null ? null : JSON.stringify(value);
 }
-function upsert(db: Database, table: string, values: Record<string, SqlValue>): void {
+function upsert(
+  db: Database,
+  statements: Map<string, Statement>,
+  table: string,
+  values: Record<string, SqlValue>,
+): void {
   const columns = Object.keys(values);
-  db.prepare(
-    `INSERT INTO ${table} (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')}) ON CONFLICT DO UPDATE SET ${columns.map((key) => `${key}=excluded.${key}`).join(',')}`,
-  ).run(...Object.values(values));
+  const key = table + ':' + columns.join(',');
+  let statement = statements.get(key);
+  if (!statement) {
+    statement = db.prepare(
+      `INSERT INTO ${table} (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')}) ON CONFLICT DO UPDATE SET ${columns.map((key) => `${key}=excluded.${key}`).join(',')}`,
+    );
+    statements.set(key, statement);
+  }
+  statement.run(...Object.values(values));
 }

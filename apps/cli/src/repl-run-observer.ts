@@ -54,6 +54,7 @@ export function createReplRunObserver(workdir: string, runCursors: Map<string, s
             {
               runId,
               ...(interactiveProgress ? { interactiveProgress } : {}),
+              initialPollMs: 16,
               values: { after: cursor, 'poll-ms': '100', 'timeout-ms': '0', reconnect: true },
               commandId: randomUUID(),
             },

@@ -10,7 +10,7 @@ import type { CliOutput } from './results.js';
 
 export async function attach(
   root: string,
-  args: RunProgressArguments,
+  args: RunProgressArguments & { readonly initialPollMs?: number },
   output: (frame: CliOutput) => void,
   signal: AbortSignal,
 ): Promise<{
@@ -20,6 +20,7 @@ export async function attach(
   detached?: boolean;
 }> {
   const pollMs = integer(args.values['poll-ms'], 250, 60000);
+  let nextPollMs = Math.min(args.initialPollMs ?? pollMs, pollMs);
   const rawTimeout = args.values['timeout-ms'];
   const unlimited = rawTimeout === '0';
   const timeoutMs = unlimited ? Infinity : integer(rawTimeout, 300000, 2147483647);
@@ -66,6 +67,7 @@ export async function attach(
     } catch (error) {
       if (finished()) break;
       if (!(args.values.reconnect && reconnectable(error))) throw error;
+      nextPollMs = pollMs;
       if (last !== error.code)
         output({
           ok: false,
@@ -77,7 +79,8 @@ export async function attach(
     }
     const remaining = deadline - performance.now();
     if (remaining <= 0) break;
-    await delay(Math.min(pollMs, remaining), undefined, { signal: observation }).catch(() => {});
+    await delay(Math.min(nextPollMs, remaining), undefined, { signal: observation }).catch(() => {});
+    nextPollMs = Math.min(pollMs, nextPollMs * 2);
   }
   if (!signal.aborted) throw new CliError('HOST_TIMEOUT');
   return { cursor, detached: true };
