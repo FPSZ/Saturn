@@ -37,7 +37,7 @@ const call = (name: string, args: object, id: string) => ({
 
 async function setupTeamHost(
   handler: Parameters<typeof modelFixture>[0],
-  options: { workspaceTools?: boolean; asyncCoordinator?: boolean } = {},
+  options: { workspaceTools?: boolean; asyncCoordinator?: boolean; maxDepth?: number } = {},
 ) {
   const fixture = await modelFixture(handler);
   const root = await mkdtemp(path.resolve('.tmp/v01-team-'));
@@ -60,7 +60,11 @@ async function setupTeamHost(
             'async@1': {
               display_name: 'Async Team Mode',
               sandbox: { backend: 'host', scope: 'none' },
-              team: { async_coordinator: true, default_concurrency: 4 },
+              team: {
+                async_coordinator: true,
+                default_concurrency: 4,
+                ...(options.maxDepth !== undefined ? { max_depth: options.maxDepth } : {}),
+              },
             },
           },
         }
@@ -1232,6 +1236,114 @@ it('keeps four async worker slots when an incremental spawn requests concurrency
     await f.close();
   }
 }, 20000);
+
+it('lets distinct Host workSubpaths write in parallel and queues an inherited subpath', async () => {
+  const allowWrites = deferred();
+  const f = await setupTeamHost(
+    async (body, index) => {
+      const input = body.input as { type: string; call_id?: string }[];
+      const task = JSON.stringify(input[0]);
+      const toolReturned = (id: string) =>
+        input.some((item) => item.type === 'function_call_output' && item.call_id === id);
+      if (task.includes('SUBPATH_HOLDER_TASK')) {
+        if (toolReturned('subpath_hold')) return final('Released sub-a', 'subpath_holder_done');
+        return call(
+          'run_process',
+          { program: process.execPath, args: ['hold.cjs'], cwd: 'sub-a' },
+          'subpath_hold',
+        );
+      }
+      if (task.includes('SUBPATH_WRITE_B') || task.includes('SUBPATH_WRITE_C')) {
+        const id = task.includes('SUBPATH_WRITE_B') ? 'b' : 'c';
+        if (toolReturned(`subpath_write_${id}`)) return final(`Worker ${id} finished`, `subpath_done_${id}`);
+        await allowWrites.promise;
+        const dir = id === 'b' ? 'sub-b' : 'sub-a';
+        return call('write_file', { path: `${dir}/${id}.txt`, content: `from ${id}` }, `subpath_write_${id}`);
+      }
+      if (index === 0) {
+        return call(
+          'spawn_team',
+          {
+            reason: 'Write in independent and inherited workspaces',
+            members: [
+              { id: 'a', parent: 'main', task: 'SUBPATH_HOLDER_TASK', workSubpath: 'sub-a' },
+              { id: 'b', parent: 'main', task: 'SUBPATH_WRITE_B', workSubpath: 'sub-b' },
+              { id: 'parent', parent: 'main', task: 'Synthesize the helper report', workSubpath: 'sub-a/' },
+              { id: 'c', parent: 'parent', task: 'SUBPATH_WRITE_C' },
+            ],
+          },
+          'subpath_spawn',
+        );
+      }
+      return final('Reviewed subpath work', `subpath_ack_${index}`);
+    },
+    { workspaceTools: true, asyncCoordinator: true, maxDepth: 2 },
+  );
+  const holder = path.join(f.root, 'sub-a');
+  const releaseFile = path.join(holder, 'release');
+  try {
+    await mkdir(holder);
+    await mkdir(path.join(f.root, 'sub-b'));
+    await writeFile(
+      path.join(holder, 'hold.cjs'),
+      [
+        "const fs = require('node:fs');",
+        "fs.writeFileSync('started', 'holding');",
+        "const timer = setInterval(() => { if (fs.existsSync('release')) clearInterval(timer); }, 20);",
+      ].join('\n'),
+    );
+    const { runId } = (await f.send({
+      type: 'run.submit',
+      input: {
+        workspaceId: f.workspaceId,
+        sessionId: f.sessionId,
+        permissionMode: 'full',
+        content: [{ type: 'text', text: 'Run the subpath permit test.' }],
+      },
+    })) as { runId: RunId };
+    await expect
+      .poll(() => readFile(path.join(holder, 'started'), 'utf8').catch(() => ''), { timeout: 5000 })
+      .toBe('holding');
+    allowWrites.resolve();
+    await expect
+      .poll(() => readFile(path.join(f.root, 'sub-b', 'b.txt'), 'utf8').catch(() => ''), { timeout: 5000 })
+      .toBe('from b');
+    await expect
+      .poll(
+        async () => (await f.store.stateReader.team?.(runId))?.members.find(({ id }) => id === 'b')?.status,
+      )
+      .toBe('completed');
+    await expect
+      .poll(
+        async () => {
+          const progress = (await f.send({
+            type: 'run.progress',
+            runId,
+            after: '0' as EventPosition,
+            limit: 1,
+          })) as {
+            liveAgents: Record<string, { currentTool?: string }>;
+          };
+          return progress.liveAgents.c?.currentTool;
+        },
+        { timeout: 5000 },
+      )
+      .toBe('write_file (queued)');
+    await expect(readFile(path.join(holder, 'c.txt'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+
+    await writeFile(releaseFile, '');
+    await expect
+      .poll(() => readFile(path.join(holder, 'c.txt'), 'utf8').catch(() => ''), { timeout: 5000 })
+      .toBe('from c');
+    await expect
+      .poll(async () => (await f.store.stateReader.run(runId)).status, { timeout: 5000 })
+      .toBe('completed');
+  } finally {
+    allowWrites.resolve();
+    await writeFile(releaseFile, '').catch(() => {});
+    await f.close();
+  }
+}, 25000);
 
 it('stops one worker after progress, waits for tool cleanup, and backfills while another worker continues', async () => {
   const releaseB = deferred();

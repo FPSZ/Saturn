@@ -49,10 +49,16 @@ import type {
   ToolPermissionRequest,
 } from '@saturn-universe/core';
 import type { Registry } from './registry.js';
-import { isTeamMemberControlTool } from './team.js';
+import { dataReviewToolName } from './data-review.js';
+import { isTeamMemberControlTool, spawnTeamToolName, teamNotifyParentToolName } from './team.js';
 import { outsideWorkspacePrefix, processTimeoutMs } from './workspace.js';
 
 export const maxPluginTimeoutMs = 7_200_000;
+
+interface ToolPermitScope {
+  readonly key: string;
+  readonly workspaceWriteDirectory?: string;
+}
 
 export interface ExecutorDependencies {
   logger: LoggerPort;
@@ -64,6 +70,7 @@ export interface ExecutorDependencies {
   journal: RuntimeJournal;
   policy: ToolPermissionPolicy;
   hooks?: (config: RunConfig, environment: ExecutionEnvironment) => RuntimeHooks;
+  toolPermitScope?: (env: ExecutionEnvironment) => Promise<ToolPermitScope | undefined>;
   isAgentIsolated?: (runId: RunId, agentSessionId: AgentSessionId) => boolean;
   clock: RuntimeClock;
   hash: Hash;
@@ -73,6 +80,7 @@ export interface ExecutorDependencies {
 }
 export interface Executor extends ToolExecutor {
   clearFileSnapshots(runId: RunId): void;
+  clearRun(runId: RunId): void;
   resolveApproval(decision: ToolApprovalDecision, commandId: CommandId, resume?: boolean): Promise<void>;
   reconcile(callId: ToolCallId, decision: ReconciliationDecision, commandId: CommandId): Promise<void>;
 }
@@ -97,7 +105,7 @@ const observationSchema = z.strictObject({
   ]),
 });
 export function createToolExecutor(d: ExecutorDependencies): Executor {
-  const teamPermits = new Map<string, ToolPermits>();
+  const permitsByRun = new Map<RunId, Map<string, ToolPermits>>();
   const fileSnapshotsByRun = new Map<RunId, Map<string, Map<string, string>>>();
   function fileSnapshots(input: ToolBatchInput) {
     let sessions = fileSnapshotsByRun.get(input.runId);
@@ -407,9 +415,15 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
     let cursor = 0;
     let blocked = false;
     let serial = Promise.resolve();
-    const snapshots = fileSnapshots(input);
-    const isolated = Boolean(d.isAgentIsolated?.(input.runId, input.agentSessionId));
-    const permitKey = isolated ? `${input.runId}:${input.agentSessionId}` : input.runId;
+    const scope =
+      (await d.toolPermitScope?.(env)) ??
+      (d.isAgentIsolated?.(input.runId, input.agentSessionId)
+        ? { key: `${input.runId}:${input.agentSessionId}` }
+        : undefined);
+    const toolState = {
+      fileSnapshots: fileSnapshots(input),
+      ...(scope?.workspaceWriteDirectory ? { workspaceWriteDirectory: scope.workspaceWriteDirectory } : {}),
+    };
     const workers = Array.from(
       { length: Math.min(env.config.limits.maxParallelTools, pending.length) },
       async () => {
@@ -420,29 +434,40 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
           // Member controls must remain available while workers hold the team tool permits.
           const coordinatorControl =
             definition.source.kind === 'builtin' && isTeamMemberControlTool(definition.name);
-          if (env.config.team && !coordinatorControl) {
-            let permits = teamPermits.get(permitKey);
+          const runScoped =
+            definition.source.kind === 'builtin'
+              ? [spawnTeamToolName, teamNotifyParentToolName, dataReviewToolName].includes(definition.name)
+              : scope?.workspaceWriteDirectory !== undefined;
+          if ((env.config.team || scope || runScoped) && !coordinatorControl) {
+            let runPermits = permitsByRun.get(input.runId);
+            if (!runPermits) permitsByRun.set(input.runId, (runPermits = new Map()));
+            const permitKey = runScoped ? input.runId : (scope?.key ?? input.runId);
+            let permits = runPermits.get(permitKey);
             if (!permits) {
               permits = new ToolPermits(env.config.limits.maxParallelTools);
-              teamPermits.set(permitKey, permits);
+              runPermits.set(permitKey, permits);
             }
             if (permits.wouldWait(serialCall)) {
               input.onToolWaiting?.(call.call.toolName, d.clock.now());
             }
             const release = await permits.acquire(serialCall);
             try {
-              await invoke(d, env, input, call, validated.get(call.call.id)!, deadlineAt, snapshots);
+              await invoke(d, env, input, call, validated.get(call.call.id)!, deadlineAt, toolState);
             } finally {
               release();
-              if (permits.idle) teamPermits.delete(permitKey);
+              if (permits.idle) {
+                runPermits.delete(permitKey);
+                if (runPermits.size === 0 && permitsByRun.get(input.runId) === runPermits)
+                  permitsByRun.delete(input.runId);
+              }
             }
           } else if (serialCall) {
             const work = serial.then(() =>
-              invoke(d, env, input, call, validated.get(call.call.id)!, deadlineAt, snapshots),
+              invoke(d, env, input, call, validated.get(call.call.id)!, deadlineAt, toolState),
             );
             serial = work;
             await work;
-          } else await invoke(d, env, input, call, validated.get(call.call.id)!, deadlineAt, snapshots);
+          } else await invoke(d, env, input, call, validated.get(call.call.id)!, deadlineAt, toolState);
           if ((await d.reader.read(call.call.id)).status === 'outcome_unknown') blocked = true;
         }
       },
@@ -616,6 +641,10 @@ export function createToolExecutor(d: ExecutorDependencies): Executor {
     resolveApproval,
     reconcile,
     clearFileSnapshots: (runId) => fileSnapshotsByRun.delete(runId),
+    clearRun(runId) {
+      permitsByRun.delete(runId);
+      fileSnapshotsByRun.delete(runId);
+    },
   };
 }
 
@@ -657,6 +686,8 @@ class ToolPermits {
   }
 }
 
+type ToolBatchState = Pick<ToolContext, 'fileSnapshots' | 'workspaceWriteDirectory'>;
+
 async function invoke(
   d: ExecutorDependencies,
   env: ExecutionEnvironment,
@@ -664,7 +695,7 @@ async function invoke(
   original: ToolExecution,
   value: import('@saturn-universe/core').JsonValue,
   deadlineAt: string | undefined,
-  fileSnapshots: Map<string, string>,
+  toolState: ToolBatchState,
 ): Promise<void> {
   let call = original;
   const { handler } = await d.registry.resolveFrozen(call.definition!);
@@ -748,7 +779,7 @@ async function invoke(
       deadlineAt,
       handler,
       attemptId,
-      fileSnapshots,
+      toolState,
       resources,
     );
     if (!observation) return;
@@ -884,7 +915,7 @@ async function invokeObservation(
   deadlineAt: string | undefined,
   handler: ToolHandler,
   attemptId: AttemptId,
-  fileSnapshots: Map<string, string>,
+  toolState: ToolBatchState,
   resources?: readonly string[],
 ): Promise<ToolObservation | undefined> {
   const remaining = deadlineAt !== undefined ? Date.parse(deadlineAt) - Date.parse(d.clock.now()) : Infinity;
@@ -923,7 +954,7 @@ async function invokeObservation(
     observation = await abortable(
       handler.invoke(value, {
         ...context(d, env, call, signal),
-        fileSnapshots,
+        ...toolState,
         ...(resources ? { resources } : {}),
       }),
       signal,
