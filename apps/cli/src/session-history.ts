@@ -29,7 +29,12 @@ export function historyEntryKey(message: SessionHistoryMessage): string {
   return messageEntryKey(message.id);
 }
 
-export function createSessionHistoryLoader(workdir: string, route: HistoryRoute, output: HistoryOutput) {
+export function createSessionHistoryLoader(
+  workdir: string,
+  route: HistoryRoute,
+  output: HistoryOutput,
+  firstPageLimit = MAX_SESSION_HISTORY_PAGE_SIZE,
+) {
   let controller = new AbortController();
   let closed = false;
   let paused: Promise<void> | undefined;
@@ -68,7 +73,7 @@ export function createSessionHistoryLoader(workdir: string, route: HistoryRoute,
         {
           type: 'session.history',
           ...route,
-          limit: MAX_SESSION_HISTORY_PAGE_SIZE,
+          limit: cursor?.before ? MAX_SESSION_HISTORY_PAGE_SIZE : firstPageLimit,
           ...(cursor ? { through: cursor.through } : {}),
           ...(cursor?.before ? { before: cursor.before } : {}),
         },

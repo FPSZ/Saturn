@@ -40,6 +40,7 @@ import {
   handleSlashCommand,
 } from './slash-commands.js';
 import type { ReplHooks, ReplState, SubmitRunOptions } from './slash-commands.js';
+import type { CliResult } from './results.js';
 import { createOrbitalTui } from './tui.js';
 import type {
   HostPhase,
@@ -715,6 +716,11 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
   let navigationPausesHistory = false;
   let lastHostConnectedAt = 0;
   const liveMemberSessions = new Map<string, string>();
+  let liveParentSessionId: string | undefined;
+  let liveStatus: string | undefined;
+  let liveAgents: CliResult['liveAgents'];
+  // Keep only a small tail of the first history page for recently viewed sessions.
+  const recentPages = new Map<string, readonly OrbitalEntry[]>();
   let interruptingRun: string | undefined;
   let latestRunPausedOrCheckpoint = false;
 
@@ -944,18 +950,58 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     if (history?.sessionId === sessionId && history.agentSessionId === agentSessionId) return history.loader;
     history?.loader.close();
     const route = agentSessionId === undefined ? { sessionId } : { sessionId, agentSessionId };
-    const loader = createSessionHistoryLoader(state.workdir, route, {
-      onPage: (messages) =>
-        tui.prependHistory(
-          messages.map((message) => ({
+    const cached = recentPages.get(targetId);
+    const agent = member && liveAgents?.[member.id];
+    if (cached?.length) tui.showHistoryPreview(cached);
+    else if (agent?.agentSessionId && agent.agentSessionId === agentSessionId) {
+      if (agent.reasoningSummary && (agent.phase === 'thinking' || agent.phase === 'streaming')) {
+        tui.showHistoryPreview([
+          { kind: 'thinking', text: agent.reasoningSummary, streaming: agent.phase === 'thinking' },
+        ]);
+      } else if (agent.phase === 'tool' && agent.currentTool) {
+        tui.showHistoryPreview([{ kind: 'tool', text: agent.currentTool }]);
+      }
+    }
+    let firstPage = true;
+    const loader = createSessionHistoryLoader(
+      state.workdir,
+      route,
+      {
+        onPage: (messages) => {
+          const entries = messages.map((message) => ({
             ...formatHistoryEntry(message, member?.id),
             key: historyEntryKey(message),
-          })),
-        ),
-      onMessage: (message, text) =>
-        tui.setEntry(formatHistoryEntry(message, member?.id, text), historyEntryKey(message)),
-      onError: (error) => tui.appendEntry('error', `历史加载失败 · ${formatCliError(error)}`),
-    });
+          }));
+          if (firstPage) {
+            firstPage = false;
+            recentPages.delete(targetId);
+            if (entries.length) {
+              if (recentPages.size >= 16) recentPages.delete(recentPages.keys().next().value!);
+              recentPages.set(
+                targetId,
+                entries
+                  .slice(-8)
+                  .map((entry) =>
+                    entry.text.length <= 2048 &&
+                    (entry.detail?.length ?? 0) <= 2048 &&
+                    (entry.header?.length ?? 0) <= 2048
+                      ? entry
+                      : { kind: entry.kind, text: entry.text.slice(0, 2048) },
+                  ),
+              );
+            }
+          }
+          tui.prependHistory(entries);
+        },
+        onMessage: (message, text) =>
+          tui.setEntry(formatHistoryEntry(message, member?.id, text), historyEntryKey(message)),
+        onError: (error) => {
+          tui.showHistoryPreview([]);
+          tui.appendEntry('error', `历史加载失败 · ${formatCliError(error)}`);
+        },
+      },
+      navigationPausesHistory ? 8 : MAX_SESSION_HISTORY_PAGE_SIZE,
+    );
     if (navigationPausesHistory) loader.pause();
     history = { sessionId, agentSessionId, loader };
     return loader;
@@ -969,8 +1015,12 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     void (async () => {
       const info = sessionSummary?.id === targetId ? sessionSummary : await refreshSummary(true);
       if (signal.aborted || exiting || state.sessionId !== targetId) return;
+      const hadFollowingRun = Boolean(followingRun);
       await bindHistory(targetId).load();
-      if (signal.aborted || exiting || followingRun || openingMember) return;
+      if (signal.aborted || exiting) return;
+      // Live membership identifies the route; only the Host summary carries a storage cursor.
+      if (hadFollowingRun && info?.member && !info.cursor) void refreshSummary();
+      if (hadFollowingRun || followingRun || openingMember) return;
       const followStatuses = state.member
         ? ['created', 'running', 'paused', 'cancelling']
         : ['created', 'running', 'cancelling'];
@@ -1082,9 +1132,19 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     }
   }
 
-  async function followRun(runId: string, initialAfter = '0', initialInputKey?: string): Promise<void> {
+  async function followRun(
+    runId: string,
+    initialAfter = '0',
+    initialInputKey?: string,
+    submittedSessionId?: string,
+  ): Promise<void> {
     if (followingRun) throw new Error('当前正在跟随一个任务');
     followingRun = runId;
+    liveParentSessionId =
+      submittedSessionId ??
+      (sessionSummary?.latestRun?.id === runId
+        ? (state.member?.parentSessionId ?? state.sessionId)
+        : undefined);
     let pendingInputKey = initialInputKey;
     let terminalAt: number | undefined;
     const satellites: OrbitalSatellite[] = [{ id: 'main', role: 'main', status: 'running' }];
@@ -1489,6 +1549,8 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
             });
             telemetryDirty = true;
           }
+          liveStatus = page.status;
+          liveAgents = page.liveAgents;
           for (const [memberId, agent] of Object.entries(page.liveAgents ?? {})) {
             if (memberId === 'planner') continue;
             if (agent.agentSessionId) liveMemberSessions.set(memberId, agent.agentSessionId);
@@ -1659,6 +1721,9 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       if (interruptingRun === runId) interruptingRun = undefined;
       followingRun = undefined;
       liveMemberSessions.clear();
+      liveParentSessionId = undefined;
+      liveStatus = undefined;
+      liveAgents = undefined;
       runningModel = undefined;
       if (!exiting) {
         const startedAt = runStarts.get(runId);
@@ -1745,7 +1810,7 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
     const inputKey = `input:${result.runId}`;
     tui.setEntry({ kind: 'user', text: runOptions.text }, inputKey);
     tui.setEntry({ kind: 'system', text: '', detail: `Run ${result.runId} submitted.` });
-    await followRun(result.runId, '0', inputKey);
+    await followRun(result.runId, '0', inputKey, sessionId);
   }
 
   const hooks: ReplHooks = {
@@ -1790,7 +1855,23 @@ async function runTtyRepl(options: ReplOptions, hostOptions: HostLaunchOptions):
       if (followingRun && info.latestRun?.id !== followingRun)
         throw new Error('请先按 Ctrl+C 分离当前任务，再切换到其他任务的会话');
     },
+    getLiveMemberSession(sessionId) {
+      if (!followingRun || !liveParentSessionId || liveStatus !== 'running') return;
+      for (const [id, agentSessionId] of liveMemberSessions) {
+        if (id !== 'main' && agentSessionId === sessionId)
+          return {
+            id: sessionId,
+            member: { id, agentSessionId, parentSessionId: liveParentSessionId },
+            latestRun: { id: followingRun, status: liveStatus },
+            ...(state.sessionModeRef ? { modeRef: state.sessionModeRef } : {}),
+          };
+      }
+    },
     onSessionChanged(info) {
+      if (followingRun && info.latestRun?.id === followingRun) {
+        liveParentSessionId = info.member?.parentSessionId ?? info.id;
+        if (info.member) liveMemberSessions.set(info.member.id, info.member.agentSessionId);
+      }
       latestRunPausedOrCheckpoint = info.latestRun?.status === 'paused';
       if (restoredSessionId !== info.id) {
         viewGeneration += 1;
