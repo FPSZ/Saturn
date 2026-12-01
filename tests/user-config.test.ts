@@ -205,7 +205,7 @@ it('supports zero-config Host startup and on-demand partial profile credential v
     expect(emptyHost.status).toMatchObject({
       configuredProfiles: 0,
       configSource: 'none',
-      workspaceTools: false,
+      workspaceTools: true,
       modes: [],
       skills: [],
       teamPresets: [],

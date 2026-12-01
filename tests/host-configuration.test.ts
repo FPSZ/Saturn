@@ -5,9 +5,11 @@ import path from 'node:path';
 import { openSqliteStore } from '@saturn-universe/storage';
 import { composeRuntime } from '../apps/runtime-host/src/composition.js';
 import { loadHostConfiguration, parseHostArguments } from '../apps/runtime-host/src/host-configuration.js';
+import { resolveActiveMode, resolveModeToolLayers } from '../apps/runtime-host/src/modes.js';
 import {
   formatProviderCatalog,
   parseProviderCatalog,
+  parseProviderToml,
   profileModel,
   selectProfile,
 } from '../apps/runtime-host/src/provider-catalog.js';
@@ -32,6 +34,20 @@ const catalog = parseProviderCatalog({
 });
 
 afterEach(() => vi.unstubAllEnvs());
+
+it.each([
+  ['', true],
+  ['workspace_tools = false', false],
+  ['workspace_tools = true\n[modes."default@1".tools]\nworkspace_tools = false', false],
+  ['workspace_tools = false\n[modes."default@1".tools]\nworkspace_tools = true', true],
+] as const)('resolves workspace tools for default@1 with configuration %j', (settings, enabled) => {
+  const config = parseProviderToml(`version = 1\n${settings}\n[providers]\n`);
+  const { activeMode } = resolveActiveMode(config);
+  expect(resolveModeToolLayers(activeMode, config.workspaceTools)).toMatchObject({
+    workspaceTools: enabled,
+    processManager: enabled,
+  });
+});
 
 it('validates task selection independently and places it before the Host default', () => {
   expect(selectProfile(catalog, { entryProfile: 'host', taskProfile: 'review' }).name).toBe('task');

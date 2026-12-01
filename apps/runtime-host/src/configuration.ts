@@ -29,10 +29,10 @@ export const capabilities = z.strictObject({
 });
 
 export const defaultCapabilities: ModelCapabilities = {
-  contextWindow: 32000,
-  maxOutputTokens: 1024,
+  contextWindow: 128000,
+  maxOutputTokens: 16384,
   tools: true,
-  parallelToolCalls: false,
+  parallelToolCalls: true,
   structuredOutput: false,
   streaming: true,
   images: false,

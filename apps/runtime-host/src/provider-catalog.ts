@@ -291,7 +291,9 @@ function expandProfile(
   const reasoningModel =
     override?.reasoning_model ?? model?.reasoningModel ?? Boolean(override?.reasoning_efforts?.length);
   const tools = override?.tools ?? model?.tools ?? defaultCapabilities.tools;
-  const parallelToolCalls = override?.parallel_tool_calls ?? (tools && (model?.parallelToolCalls ?? false));
+  const parallelToolCalls =
+    override?.parallel_tool_calls ??
+    (tools && (model?.parallelToolCalls ?? defaultCapabilities.parallelToolCalls));
   const protocol = value.protocol ?? 'openai-responses';
   const input = override?.pricing?.input_per_million ?? model?.pricing.inputPerMillion;
   const output = override?.pricing?.output_per_million ?? model?.pricing.outputPerMillion;

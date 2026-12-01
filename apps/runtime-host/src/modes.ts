@@ -35,6 +35,7 @@ export const BUILTIN_MODES: readonly ModeDefinition[] = [
     description: '通用编程与工程任务模式（标准系统提示词与工具层，不加载安全插件）',
     builtin: true,
     tools: {
+      workspaceTools: true,
       builtinAgentTools: true,
     },
     plugins: [],
@@ -500,6 +501,14 @@ export function resolveActiveMode(catalog: ProviderCatalog | undefined, requeste
       { definition, budget: definition.limits ? { defaults: definition.limits } : {} },
     ]),
   );
+  // The global setting overrides the built-in default; an explicit mode setting still takes precedence.
+  if (catalog?.workspaceTools !== undefined) {
+    const defaultMode = registry.get(DEFAULT_MODE_REF);
+    registry.set(
+      DEFAULT_MODE_REF,
+      configureMode(DEFAULT_MODE_REF, { tools: { workspace_tools: catalog.workspaceTools } }, defaultMode),
+    );
+  }
   for (const [ref, raw] of Object.entries(catalog?.modes ?? {})) {
     registry.set(ref, configureMode(ref, raw, registry.get(ref)));
   }
