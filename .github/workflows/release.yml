@@ -3,6 +3,12 @@ name: release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      force_docker:
+        description: Rebuild the sandbox image even if its inputs are unchanged
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -10,6 +16,7 @@ permissions:
 
 jobs:
   npm:
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -28,25 +35,88 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   docker:
+    if: github.event_name != 'push' || !contains(github.ref_name, '-')
     runs-on: ubuntu-24.04
-    env:
-      IMAGE_TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Plan sandbox image release
+        id: plan
+        shell: bash
+        env:
+          FORCE_DOCKER: ${{ inputs.force_docker }}
+        run: |
+          stable_tags() {
+            git tag --merged HEAD --sort=-version:refname | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/'
+          }
+
+          tag="$GITHUB_REF_NAME"
+          if [[ "$GITHUB_REF_TYPE" != tag ]]; then
+            # A manual run on a branch rebuilds the latest stable release from its tag.
+            tags=$(stable_tags)
+            tag=${tags%%$'\n'*}
+            if [[ -z "$tag" ]]; then
+              echo 'No stable release on this branch. Select a v* tag for the manual run.' >&2
+              exit 1
+            fi
+            git checkout --detach "refs/tags/$tag"
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo 'Select a version tag such as v1.2.3.' >&2
+            exit 1
+          fi
+
+          image_root="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/saturn"
+          build=true
+          tags="$image_root/saturn-sandbox:$tag"
+          if [[ "$tag" != *-* ]]; then
+            stable=$(stable_tags)
+            previous=''
+            found_current=false
+            while IFS= read -r candidate; do
+              if [[ "$found_current" == true ]]; then
+                previous="$candidate"
+                break
+              fi
+              if [[ "$candidate" == "$tag" ]]; then found_current=true; fi
+            done <<< "$stable"
+            if [[ -n "$previous" && "$FORCE_DOCKER" != true ]]; then
+              changed=$(git diff --name-only "refs/tags/$previous" HEAD -- docker/sandboxes/)
+              if [[ -z "$changed" ]]; then build=false; fi
+            fi
+            tags+=$'\n'"$image_root/saturn-sandbox:latest"
+          fi
+
+          {
+            echo "IMAGE_ROOT=$image_root"
+            echo "IMAGE_TAG=$tag"
+          } >> "$GITHUB_ENV"
+          {
+            echo "build=$build"
+            echo 'tags<<EOF'
+            echo "$tags"
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@v3
+        if: steps.plan.outputs.build == 'true'
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Set lowercase image path
-        shell: bash
-        run: echo "IMAGE_ROOT=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/saturn" >> "$GITHUB_ENV"
       - uses: docker/build-push-action@v6
+        if: steps.plan.outputs.build == 'true'
         with:
           context: docker/sandboxes
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: |
-            ${{ env.IMAGE_ROOT }}/saturn-sandbox:${{ env.IMAGE_TAG }}
-            ${{ env.IMAGE_ROOT }}/saturn-sandbox:latest
+          tags: ${{ steps.plan.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Tag the existing sandbox image
+        if: steps.plan.outputs.build == 'false'
+        shell: bash
+        run: |
+          docker buildx imagetools create -t "${IMAGE_ROOT}/saturn-sandbox:${IMAGE_TAG}" "${IMAGE_ROOT}/saturn-sandbox:latest"

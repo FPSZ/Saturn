@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Context } from '@deepseek-ai/cordis';
+import { SATURN_PLUGIN_SDK_VERSION } from '@saturn-universe/plugin-sdk';
 import { openSqliteStore } from '@saturn-universe/storage';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { composeRuntime } from '../composition.js';
@@ -221,7 +222,7 @@ it.each(['user', 'explicit'] as const)(
       JSON.stringify({
         name: 'saturn-fixture-package',
         exports: { '.': { import: './start.mjs' } },
-        peerDependencies: { '@saturn-universe/plugin-sdk': '^0.1.0' },
+        peerDependencies: { '@saturn-universe/plugin-sdk': `^${SATURN_PLUGIN_SDK_VERSION}` },
       }),
     );
     await writeFile(path.join(installed, 'start.mjs'), mark('a') + registrar('alpha'));

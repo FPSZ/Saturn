@@ -42,7 +42,8 @@ it('recovers a user config edit after a different process holding the lock is te
       `import { withUserConfigLock } from ${JSON.stringify(module)};
 await withUserConfigLock({ env: process.env }, async () => {
   process.stdout.write('locked');
-  await new Promise(() => setInterval(() => {}, 1000));
+  // Keep the resolver reachable so the pending callback retains the SQLite lock.
+  await new Promise(resolve => setTimeout(resolve, 30_000));
 });`,
     ],
     { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
