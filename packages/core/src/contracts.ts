@@ -126,13 +126,22 @@ export interface ModePromptsConfig {
   }>;
 }
 
-export interface ModeToolsConfig {
+export interface ModeToolFilter {
+  readonly allowedTools?: readonly string[];
+  readonly deniedTools?: readonly string[];
+}
+
+export interface ModeToolsConfig extends ModeToolFilter {
   readonly workspaceTools?: boolean;
   readonly processManager?: boolean;
   readonly builtinAgentTools?: boolean;
-  readonly allowedTools?: readonly string[];
-  readonly deniedTools?: readonly string[];
+  readonly roles?: Readonly<Partial<Record<'main' | 'worker', ModeToolFilter>>>;
   readonly permissionMode?: PermissionMode;
+}
+
+export interface ModeReasoningConfig {
+  readonly mainEffort?: string;
+  readonly workerEffort?: string;
 }
 
 export interface ModePluginToolsGrant {
@@ -234,6 +243,7 @@ export interface ModeDefinition {
   readonly builtin?: boolean;
   readonly prompts?: ModePromptsConfig;
   readonly tools?: ModeToolsConfig;
+  readonly reasoning?: ModeReasoningConfig;
   readonly plugins?: readonly ModePluginBinding[];
   readonly sandbox?: SandboxConfig;
   readonly team?: ModeTeamConfig;
@@ -260,11 +270,10 @@ export interface RunConfig {
   readonly teamHint?: TeamHintConfig;
   readonly planner?: PlannerConfig;
   readonly contextExtensions?: {
-    readonly mode?: {
+    readonly mode?: ModeToolFilter & {
       readonly ref: string;
       readonly instructions: string;
-      readonly allowedTools?: readonly string[];
-      readonly deniedTools?: readonly string[];
+      readonly toolRoles?: ModeToolsConfig['roles'];
     };
     readonly skills: readonly FrozenSkill[];
   };
@@ -276,6 +285,11 @@ export interface RunConfig {
   readonly toolSetVersion: string;
   readonly streamText?: boolean;
   readonly workerReasoningEffort?: string;
+  readonly workerReasoningDefaults?: {
+    readonly reasoning: NonNullable<ResponsesRequestOptions['reasoning']> | null;
+    readonly modeEffort?: string;
+    readonly explicitEffort?: true;
+  };
   readonly disabledSkills?: readonly string[];
   readonly limits: RuntimeLimits;
   readonly retry: RetryPolicy;
@@ -2021,7 +2035,12 @@ export type HostSubmitInput = Omit<SubmitTask, 'commandId' | 'config' | 'planner
   readonly config?: Partial<
     Omit<
       RunConfig,
-      'providerBinding' | 'contextExtensions' | 'toolSnapshot' | 'pluginBindings' | 'checkpoint'
+      | 'providerBinding'
+      | 'contextExtensions'
+      | 'toolSnapshot'
+      | 'pluginBindings'
+      | 'checkpoint'
+      | 'workerReasoningDefaults'
     >
   >;
   readonly skillRefs?: readonly string[];

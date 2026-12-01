@@ -492,6 +492,7 @@ export function selectProfile(
 export interface ResolveRunDefaultsOptions {
   readonly capabilities?: ModelCapabilities;
   readonly profileReasoningEffort?: string;
+  readonly modeMainReasoningEffort?: string;
   readonly modeBudget?: ModeBudgetLayers;
 }
 
@@ -531,21 +532,24 @@ export function resolveRunDefaults(
 }
 
 export function resolveWorkerReasoning(config: RunConfig, capabilities?: ModelCapabilities): RunConfig {
-  const effort = config.workerReasoningEffort;
+  const defaults = config.workerReasoningDefaults;
+  const effort =
+    (defaults?.explicitEffort ? undefined : defaults?.modeEffort) ?? config.workerReasoningEffort;
+  if (!effort && !defaults) return config;
+  const { reasoning, ...restResponses } = config.responses;
+  const fallback = defaults ? defaults.reasoning : reasoning;
+  const baseResponses = { ...restResponses, ...(fallback ? { reasoning: fallback } : {}) };
   const responses = capabilities?.responses;
-  if (!effort) return config;
-  if (effort === 'off' || effort === 'none') {
-    const { reasoning: _removed, ...restResponses } = config.responses;
-    return { ...config, responses: restResponses };
-  }
+  if (effort === 'off' || effort === 'none') return { ...config, responses: restResponses };
   if (
+    !effort ||
     !responses?.reasoningModel ||
     (responses.reasoningEfforts.length > 0 && !responses.reasoningEfforts.includes(effort))
   )
-    return config;
+    return { ...config, responses: baseResponses };
   return {
     ...config,
-    responses: { ...config.responses, reasoning: { ...config.responses.reasoning, effort } },
+    responses: { ...baseResponses, reasoning: { ...fallback, effort } },
   };
 }
 
@@ -556,7 +560,8 @@ function resolveDefaultReasoning(
   const caps = options?.capabilities?.responses;
   if (!caps?.reasoningModel) return undefined;
   const supportedEfforts = caps.reasoningEfforts;
-  const requestedEffort = defaults?.reasoning_effort ?? options?.profileReasoningEffort;
+  const requestedEffort =
+    options?.modeMainReasoningEffort ?? defaults?.reasoning_effort ?? options?.profileReasoningEffort;
   if (requestedEffort === 'off' || requestedEffort === 'none') return undefined;
   const effort =
     requestedEffort && (!supportedEfforts.length || supportedEfforts.includes(requestedEffort))

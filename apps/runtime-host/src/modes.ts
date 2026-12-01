@@ -254,13 +254,25 @@ function mergeTools(base: ModeToolsConfig | undefined, raw: RawModeDefinition): 
         ? [...baseDenied]
         : undefined;
   const permissionMode = raw.tools?.permission_mode ?? base?.permissionMode;
+  const roles = { ...base?.roles };
+  for (const role of ['main', 'worker'] as const) {
+    const filter = raw.tools?.roles?.[role];
+    if (!filter) continue;
+    roles[role] = {
+      ...roles[role],
+      ...(filter.allowed_tools !== undefined ? { allowedTools: [...filter.allowed_tools] } : {}),
+      ...(filter.denied_tools !== undefined ? { deniedTools: [...filter.denied_tools] } : {}),
+    };
+  }
+  const hasRoles = Object.keys(roles).length > 0;
   if (
     workspaceTools === undefined &&
     processManager === undefined &&
     builtinAgentTools === undefined &&
     allowedTools === undefined &&
     deniedTools === undefined &&
-    permissionMode === undefined
+    permissionMode === undefined &&
+    !hasRoles
   )
     return undefined;
   return {
@@ -270,6 +282,7 @@ function mergeTools(base: ModeToolsConfig | undefined, raw: RawModeDefinition): 
     ...(allowedTools !== undefined ? { allowedTools: [...allowedTools] } : {}),
     ...(deniedTools !== undefined ? { deniedTools: [...deniedTools] } : {}),
     ...(permissionMode !== undefined ? { permissionMode } : {}),
+    ...(hasRoles ? { roles } : {}),
   };
 }
 
@@ -387,6 +400,8 @@ function configureMode(ref: string, raw: RawModeDefinition, builtin?: Registered
   const base = builtin?.definition;
   const prompts = mergePrompts(base?.prompts, raw);
   const tools = mergeTools(base?.tools, raw);
+  const mainEffort = raw.reasoning?.main_effort ?? base?.reasoning?.mainEffort;
+  const workerEffort = raw.reasoning?.worker_effort ?? base?.reasoning?.workerEffort;
   const { bindings, toolGrantOverrides } = mergePlugins(base?.plugins, raw.plugins);
   let plugins = bindings;
   const ctfOptions = Object.fromEntries(
@@ -488,6 +503,9 @@ function configureMode(ref: string, raw: RawModeDefinition, builtin?: Registered
     ...(base?.builtin ? { builtin: true } : {}),
     ...(prompts ? { prompts } : {}),
     ...(tools ? { tools } : {}),
+    ...(mainEffort || workerEffort
+      ? { reasoning: { ...(mainEffort ? { mainEffort } : {}), ...(workerEffort ? { workerEffort } : {}) } }
+      : {}),
     ...(plugins ? { plugins } : {}),
     ...(sandbox ? { sandbox } : {}),
     ...(team ? { team } : {}),

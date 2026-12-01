@@ -67,14 +67,15 @@ function replSubmission(
   const config: NonNullable<RunSubmissionInput['config']> = {};
   if (target.streamText) config.streamText = target.streamText;
   if (runOptions.team) config.team = { ...runOptions.team, members: [...runOptions.team.members] };
-  const reasoningEffort = state.reasoningEffort ?? state.profileDefaultReasoningEffort;
+  const reasoningEffort = state.userMutatedDefaults?.has('effort') ? state.reasoningEffort : undefined;
   if (reasoningEffort !== undefined) {
     config.responses = {
       storage: 'local_stateless',
       ...(reasoningEffort && reasoningEffort !== 'off' ? { reasoning: { effort: reasoningEffort } } : {}),
     };
   }
-  if (state.workerReasoningEffort !== undefined) config.workerReasoningEffort = state.workerReasoningEffort;
+  if (state.userMutatedDefaults?.has('workerEffort') && state.workerReasoningEffort !== undefined)
+    config.workerReasoningEffort = state.workerReasoningEffort;
   if (state.disabledSkills?.length) config.disabledSkills = [...state.disabledSkills];
   return {
     workspaceId: target.workspaceId,

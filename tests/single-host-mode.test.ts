@@ -2747,6 +2747,123 @@ task = "Edit {{prompt}}"
   }
 });
 
+it('freezes role tool permissions and reasoning for submitted teams and rejects hidden calls', async () => {
+  const firstRequests = new Set<string>();
+  const latestUserText = (body: Record<string, unknown>) =>
+    JSON.stringify((body.input as { role?: string }[]).filter(({ role }) => role === 'user').at(-1)) ?? '';
+  const f = await createModeHarness(
+    (body) => {
+      const text = latestUserText(body);
+      const marker = ['role-defaults', 'role-explicit', 'worker-defaults', 'worker-explicit'].find((name) =>
+        text.includes(name),
+      );
+      if (!marker || firstRequests.has(marker)) return { response: nativeResponse() };
+      firstRequests.add(marker);
+      const worker = marker.startsWith('worker');
+      return {
+        response: nativeResponse([
+          callItem(
+            'write_file',
+            JSON.stringify({ path: marker + '.txt', content: marker }),
+            marker + '-write',
+          ),
+          callItem('shell', JSON.stringify({ command: 'echo fixture' }), marker + '-shell'),
+          callItem('alpha_lookup', '{}', marker + '-lookup'),
+          ...(worker ? [callItem('list_dir', '{"path":"."}', marker + '-list')] : []),
+        ]),
+      };
+    },
+    { mode: 'alpha' },
+  );
+  try {
+    await configureLiveModes(f, true);
+    const file = f.configFile!;
+    const toml =
+      (await readFile(file, 'utf8'))
+        .replace(/reasoningEfforts\s*=\s*\[[^\]]*\]/, 'reasoningEfforts = ["low", "medium", "high", "xhigh"]')
+        .replace(
+          'allowed_tools = ["read_file","alpha_lookup","spawn_team","team_stop_member"]',
+          'allowed_tools = ["read_file", "alpha_lookup", "write_file", "shell", "list_dir", "spawn_team"]',
+        )
+        .replace(
+          /(\[modes\."alpha@1"\.tools\]\s+workspace_tools = true\s+)process_manager = false/,
+          '$1process_manager = true',
+        )
+        .replace(/(model_id = "fixed"\r?\n)/, '$1default_reasoning_effort = "high"\n') +
+      `
+[modes."alpha@1".tools.roles.main]
+denied_tools = ["write_file", "shell", "alpha_lookup"]
+[modes."alpha@1".tools.roles.worker]
+allowed_tools = ["write_file", "shell", "alpha_lookup", "list_dir", "glob"]
+[modes."alpha@1".reasoning]
+main_effort = "low"
+worker_effort = "medium"
+`;
+    expect(() => parseProviderToml(toml.replace('main_effort = "low"', 'main_effort = "invalid"'))).toThrow();
+    await writeFile(file, toml);
+    await f.start();
+    const target = await f.createWorkspaceAndSession();
+    for (const [suffix, explicit] of [
+      ['defaults', false],
+      ['explicit', true],
+    ] as const) {
+      const { runId } = (await f.send({
+        type: 'run.submit',
+        input: {
+          ...target,
+          content: [{ type: 'text', text: 'role-' + suffix }],
+          config: {
+            team: { members: [{ id: 'worker', parent: 'main', task: 'worker-' + suffix }] },
+            ...(explicit
+              ? {
+                  responses: { storage: 'local_stateless', reasoning: { effort: 'high' } },
+                  workerReasoningEffort: 'xhigh',
+                }
+              : {}),
+          },
+        },
+      })) as { runId: RunId };
+      await f.waitFor(runId, 'completed');
+      const main = (await f.store.environmentReader.load(runId)).config;
+      const team = (await f.store.stateReader.team!(runId))!;
+      const worker = (await f.store.environmentReader.load(runId, team.members[1]!.agentSessionId)).config;
+      expect(main.responses.reasoning?.effort).toBe(explicit ? 'high' : 'low');
+      expect(worker.responses.reasoning?.effort).toBe(explicit ? 'xhigh' : 'medium');
+      const names = (body: Record<string, unknown>) =>
+        (body.tools as { name: string }[]).map(({ name }) => name).sort();
+      const requests = f.fixture.requests.map(({ body }) => body);
+      const mainRequest = requests.find((body) => latestUserText(body).includes('role-' + suffix))!;
+      const workerRequest = requests.find((body) => latestUserText(body).includes('worker-' + suffix))!;
+      expect(names(mainRequest)).toEqual(['read_file', 'spawn_team']);
+      expect(names(workerRequest)).toEqual(['alpha_lookup', 'shell', 'write_file']);
+      const { tools } = await f.store.runDetails(runId);
+      for (const call of ['write', 'shell', 'lookup'] as const) {
+        const blocked = tools.find(
+          ({ call: entry }) => entry.providerCallId === 'role-' + suffix + '-' + call,
+        );
+        const permitted = tools.find(
+          ({ call: entry }) => entry.providerCallId === 'worker-' + suffix + '-' + call,
+        );
+        expect(blocked?.result?.outcome.status).toBe('error');
+        expect(permitted?.result?.outcome.status, JSON.stringify(permitted?.result?.outcome)).toBe('success');
+      }
+      expect(
+        tools.find(({ call }) => call.providerCallId === 'worker-' + suffix + '-list')?.result?.outcome
+          .status,
+      ).toBe('error');
+      await expect(access(path.join(f.root, 'role-' + suffix + '.txt'))).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+      await expect(readFile(path.join(f.root, 'worker-' + suffix + '.txt'), 'utf8')).resolves.toBe(
+        'worker-' + suffix,
+      );
+    }
+    await f.store.rebuild();
+  } finally {
+    await f.close();
+  }
+});
+
 it('dispatches a worker to its selected Mode and preserves the parent and inherited worker scopes', async () => {
   let mainAttempts = 0;
   let betaAttempts = 0;
@@ -2788,6 +2905,26 @@ it('dispatches a worker to its selected Mode and preserves the parent and inheri
   );
   try {
     const lifecycle = await configureLiveModes(f, true);
+    const configFile = f.configFile!;
+    const toml = (await readFile(configFile, 'utf8'))
+      .replace(/reasoningEfforts\s*=\s*\[[^\]]*\]/, 'reasoningEfforts = ["low", "medium", "high"]')
+      .replace(
+        'allowed_tools = ["list_dir","beta_lookup"]',
+        'allowed_tools = ["list_dir","beta_lookup","glob"]',
+      );
+    await writeFile(
+      configFile,
+      toml +
+        `
+[modes."beta@1".tools.roles.worker]
+allowed_tools = ["list_dir", "beta_lookup"]
+[modes."alpha@1".reasoning]
+main_effort = "low"
+worker_effort = "high"
+[modes."beta@1".reasoning]
+worker_effort = "medium"
+`,
+    );
     await f.start();
     const { runId } = await submitModeTurn(
       f,
@@ -2802,6 +2939,7 @@ it('dispatches a worker to its selected Mode and preserves the parent and inheri
     ).toMatchObject({
       modeRef: 'beta@1',
       limits: { maxSteps: 12 },
+      responses: { reasoning: { effort: 'medium' } },
       pluginBindings: {
         contextProviders: expect.arrayContaining([expect.objectContaining({ id: 'beta-context' })]),
       },
@@ -2811,6 +2949,7 @@ it('dispatches a worker to its selected Mode and preserves the parent and inheri
     ).toMatchObject({
       modeRef: 'alpha@1',
       limits: { maxSteps: 14 },
+      responses: { reasoning: { effort: 'high' } },
     });
     const { tools } = await f.store.runDetails(runId);
     expect(tools.find(({ call }) => call.providerCallId === 'spawn-0')?.result?.outcome).toMatchObject({

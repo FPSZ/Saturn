@@ -616,9 +616,16 @@ async function assembleRuntime(
           const limit = limits.subagentWallTimeMs;
           limits.subagentWallTimeMs = isLimited(limit) ? Math.min(limit, modeWallTime) : modeWallTime;
         }
+        const { modeEffort: _sourceModeEffort, ...workerReasoning } = parent.workerReasoningDefaults ?? {
+          reasoning: parent.responses.reasoning ?? null,
+        };
+        const modeEffort = activeMode.reasoning?.workerEffort;
         config = {
           ...base,
           modeRef: activeMode.ref,
+          ...(parent.workerReasoningDefaults || modeEffort
+            ? { workerReasoningDefaults: { ...workerReasoning, ...(modeEffort ? { modeEffort } : {}) } }
+            : {}),
           toolSetVersion: tools.defaultVersion(capabilities),
           teamMaxDepth: Math.min(parent.teamMaxDepth ?? 1, activeMode.team?.maxDepth ?? 1),
           ...(activeMode.team?.workerSoftCheckpointMs !== undefined
@@ -1162,23 +1169,39 @@ async function assembleRuntime(
           const { planner: _ignoredPlanner, ...restInputConfig } = input.config ?? {};
           const effectivePermissionMode =
             input.permissionMode ?? toolLayers.permissionMode ?? defaults?.permission_mode;
+          const runDefaults =
+            defaultToolSet !== '1' ? { tool_set_version: defaultToolSet, ...defaults } : defaults;
+          const defaultOptions = {
+            capabilities: resolvedModel.capabilities,
+            ...(profileReasoningEffort ? { profileReasoningEffort } : {}),
+            modeBudget,
+          };
+          const defaultConfig = resolveRunDefaults(model, runDefaults, defaultOptions);
+          const { mainEffort, workerEffort } = activeMode.reasoning ?? {};
+          const mainResponses =
+            restInputConfig.responses ??
+            (mainEffort
+              ? resolveRunDefaults(model, runDefaults, {
+                  ...defaultOptions,
+                  modeMainReasoningEffort: mainEffort,
+                }).responses
+              : defaultConfig.responses);
+          const workerReasoning = (restInputConfig.responses ?? defaultConfig.responses).reasoning ?? null;
           const selectedConfig: RunConfig = {
-            ...resolveRunDefaults(
-              model,
-              defaultToolSet !== '1'
-                ? {
-                    tool_set_version: defaultToolSet,
-                    ...defaults,
-                  }
-                : defaults,
-              {
-                capabilities: resolvedModel.capabilities,
-                ...(profileReasoningEffort ? { profileReasoningEffort } : {}),
-                modeBudget,
-              },
-            ),
+            ...defaultConfig,
             ...restInputConfig,
+            responses: mainResponses,
             modeRef: activeMode.ref,
+            // Keep the baseline and explicit override intent for workers dispatched to another Mode.
+            ...(!previous && availableModes.some((mode) => mode.reasoning)
+              ? {
+                  workerReasoningDefaults: {
+                    reasoning: workerReasoning,
+                    ...(workerEffort ? { modeEffort: workerEffort } : {}),
+                    ...(restInputConfig.workerReasoningEffort !== undefined ? { explicitEffort: true } : {}),
+                  },
+                }
+              : {}),
             ...(activeMode.team?.maxDepth !== undefined ? { teamMaxDepth: activeMode.team.maxDepth } : {}),
             ...(activeMode.team?.asyncCoordinator !== undefined
               ? { teamAsyncCoordinator: activeMode.team.asyncCoordinator }
@@ -1339,7 +1362,9 @@ async function assembleRuntime(
                 role === 'worker'
                   ? resolveWorkerReasoning(
                       configForDerivedAgent(config, role, agentSessionId),
-                      config.workerReasoningEffort ? resolveFrozenModel(config).capabilities : undefined,
+                      config.workerReasoningEffort || config.workerReasoningDefaults
+                        ? resolveFrozenModel(config).capabilities
+                        : undefined,
                     )
                   : config,
             )) as Pick<HostCommandResults['run.submit'], 'runId'>;

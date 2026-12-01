@@ -53,12 +53,22 @@ const modePromptsSchema = z.strictObject({
     .optional(),
 });
 
+const modeToolFilterShape = {
+  allowed_tools: toolNames.optional(),
+  denied_tools: toolNames.optional(),
+};
+
+const modeRoleToolFilter = z.strictObject(modeToolFilterShape);
+const modeReasoningEffort = z.enum(['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+
 const modeToolsSchema = z.strictObject({
   workspace_tools: z.boolean().optional(),
   process_manager: z.boolean().optional(),
   builtin_agent_tools: z.boolean().optional(),
-  allowed_tools: toolNames.optional(),
-  denied_tools: toolNames.optional(),
+  ...modeToolFilterShape,
+  roles: z
+    .strictObject({ main: modeRoleToolFilter.optional(), worker: modeRoleToolFilter.optional() })
+    .optional(),
   permission_mode: z.enum(['strict', 'default', 'full']).optional(),
 });
 
@@ -173,6 +183,12 @@ export const modeDefinitionSchema = z
     denied_tools: toolNames.optional(),
     prompts: modePromptsSchema.optional(),
     tools: modeToolsSchema.optional(),
+    reasoning: z
+      .strictObject({
+        main_effort: modeReasoningEffort.optional(),
+        worker_effort: modeReasoningEffort.optional(),
+      })
+      .optional(),
     plugins: modePluginsSchema.optional(),
     sandbox: modeSandboxSchema.optional(),
     team: modeTeamSchema.optional(),
@@ -212,9 +228,12 @@ export async function freezeContextExtensions(
 ): Promise<Pick<RunConfig, 'contextExtensions'>> {
   if (skillRefs.length > 16) throw invalid();
   const modeInstructions = mode.prompts?.instructions ?? '';
-  const { allowedTools, deniedTools } = mode.tools ?? {};
+  const { allowedTools, deniedTools, roles } = mode.tools ?? {};
   const hasFrozenMode =
-    Boolean(modeInstructions.trim()) || allowedTools !== undefined || deniedTools !== undefined;
+    Boolean(modeInstructions.trim()) ||
+    allowedTools !== undefined ||
+    deniedTools !== undefined ||
+    roles !== undefined;
   if (!hasFrozenMode && !skillRefs.length) return {};
   if (new Set(skillRefs.map((value) => value.split('@')[0])).size !== skillRefs.length) throw invalid();
   const skills: FrozenSkill[] = [];
@@ -247,6 +266,7 @@ export async function freezeContextExtensions(
               instructions: modeInstructions,
               ...(allowedTools !== undefined ? { allowedTools: [...allowedTools] } : {}),
               ...(deniedTools !== undefined ? { deniedTools: [...deniedTools] } : {}),
+              ...(roles !== undefined ? { toolRoles: structuredClone(roles) } : {}),
             },
           }
         : {}),
