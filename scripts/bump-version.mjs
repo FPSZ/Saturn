@@ -14,7 +14,6 @@ const root = path.resolve(import.meta.dirname, '..');
 const manifests = [
   'package.json',
   ...workspacePackageDirectories(root).map((directory) => path.join(directory, 'package.json')),
-  'plugins/saturn-plugin-ctf/package.json',
 ];
 
 const updates = manifests.map((file) => {
@@ -23,7 +22,6 @@ const updates = manifests.map((file) => {
   return { filename, content: JSON.stringify({ ...manifest, version }, null, 2) + '\n' };
 });
 for (const [file, fields] of [
-  ['plugins/saturn-plugin-ctf/index.mjs', [/^(  version: )'[^']+'(,)$/gm, /^(  sdkVersion: )'[^']+'(,)$/gm]],
   ['packages/plugin-sdk/src/index.ts', [/^(export const SATURN_PLUGIN_SDK_VERSION = )'[^']+'(;)$/gm]],
 ]) {
   const filename = path.join(root, file);

@@ -36,9 +36,9 @@ it('validates team_steer_member input and returns the runtime acceptance status'
 });
 
 describe('spawn_team tool', () => {
-  it('accepts v1 schema input without workSubpath for a CTF coordinator', async () => {
+  it('accepts v1 schema input without workSubpath for a coordinator', async () => {
     const { definition, handler } = createSpawnTeamTool({
-      resolveCaller: async () => ({ memberId: 'main', depth: 0, maxDepth: 2, modeRef: 'ctf@1' }),
+      resolveCaller: async () => ({ memberId: 'main', depth: 0, maxDepth: 2, modeRef: 'review@1' }),
     });
     const registry = new Registry('1');
     registry.register(definition, handler);
@@ -323,18 +323,18 @@ describe('spawn_team tool', () => {
     });
   });
 
-  it('defaults omitted parent to caller, normalizes main aliases, and requires workSubpath for Depth-1 in ctf@1', async () => {
-    const ctfTool = createSpawnTeamTool({
+  it('defaults omitted parent to caller and normalizes main aliases', async () => {
+    const teamTool = createSpawnTeamTool({
       includeSandboxProfile: true,
       includeWorkSubpath: true,
       resolveCaller: async (ctx) =>
         ctx.agentSessionId === 'as_worker_1'
-          ? { memberId: 'w1', depth: 1, maxDepth: 2, modeRef: 'ctf@1' }
-          : { memberId: 'main', depth: 0, maxDepth: 2, modeRef: 'ctf@1' },
+          ? { memberId: 'w1', depth: 1, maxDepth: 2, modeRef: 'review@1' }
+          : { memberId: 'main', depth: 0, maxDepth: 2, modeRef: 'review@1' },
     });
 
     const registry = new Registry('8', ['8']);
-    registry.register(ctfTool.definition, ctfTool.handler, ['8']);
+    registry.register(teamTool.definition, teamTool.handler, ['8']);
     expect(
       registry.validateInput(spawnTeamToolName, '2', {
         reason: 'omitted parent is valid in schema',
@@ -342,23 +342,10 @@ describe('spawn_team tool', () => {
       }),
     ).toBe(true);
 
-    // Main omits workSubpath in ctf@1 -> rejected with INVALID_TEAM_CONFIG
-    const missingSubpath = await ctfTool.handler.invoke(
-      {
-        reason: 'missing workSubpath',
-        members: [{ id: 'w1', parent: 'coordinator', task: 'Solve task_01' }],
-      },
-      { ...dummyContext, agentSessionId: 'as_main' as ToolContext['agentSessionId'] },
-    );
-    expect(missingSubpath.outcome).toMatchObject({
-      status: 'error',
-      error: { code: 'INVALID_TEAM_CONFIG', message: expect.stringContaining('workSubpath') },
-    });
-
     // Main omits parent or uses coordinator/root/self aliases -> normalized to 'main'
-    const normalizedMain = await ctfTool.handler.invoke(
+    const normalizedMain = await teamTool.handler.invoke(
       {
-        reason: 'dispatch ctf challenges',
+        reason: 'dispatch project tasks',
         members: [
           { id: 'w1', task: 'Solve 1', workSubpath: 'task_01' },
           { id: 'w2', parent: 'coordinator', task: 'Solve 2', workSubpath: 'task_02' },
@@ -382,8 +369,8 @@ describe('spawn_team tool', () => {
       },
     });
 
-    // Depth-1 worker in ctf@1 omits both parent and workSubpath -> succeeds and defaults parent to 'w1'
-    const helperSpawn = await ctfTool.handler.invoke(
+    // Depth-1 worker omits both parent and workSubpath -> succeeds and defaults parent to 'w1'
+    const helperSpawn = await teamTool.handler.invoke(
       {
         reason: 'spawn helper',
         members: [{ id: 'h1', task: 'Assist w1' }],
@@ -478,7 +465,7 @@ describe('spawn_team tool', () => {
         memberId: 'main',
         depth: 0,
         maxDepth: 2,
-        modeRef: 'ctf@1',
+        modeRef: 'review@1',
         maxActiveDepth1: 3,
         activeDepth1Count,
         maxConcurrentWorkers: 4,
@@ -554,7 +541,7 @@ describe('spawn_team tool', () => {
         memberId: 'main',
         depth: 0,
         maxDepth: 2,
-        modeRef: 'ctf@1',
+        modeRef: 'review@1',
         maxActiveDepth1: 5,
         activeDepth1Count: 4,
         maxConcurrentWorkers: 9,
@@ -564,7 +551,7 @@ describe('spawn_team tool', () => {
     const res = await backfillTool.handler.invoke(
       {
         reason: 'Backfill one slot',
-        members: [{ id: 'w2-re-maze', task: 'Solve maze', workSubpath: 'ctfplus-20' }],
+        members: [{ id: 'w2-re-maze', task: 'Solve maze', workSubpath: 'project-20' }],
       },
       { ...dummyContext, agentSessionId: 'as_main' as ToolContext['agentSessionId'] },
     );
@@ -573,7 +560,7 @@ describe('spawn_team tool', () => {
       status: 'success',
       data: {
         team: {
-          members: [{ id: 'w2-re-maze', parent: 'main', workSubpath: 'ctfplus-20' }],
+          members: [{ id: 'w2-re-maze', parent: 'main', workSubpath: 'project-20' }],
         },
       },
     });

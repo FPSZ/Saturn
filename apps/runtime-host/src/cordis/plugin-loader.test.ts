@@ -10,7 +10,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { composeRuntime } from '../composition.js';
 import * as envProbe from '../env-probe.js';
 import { loadHostConfiguration } from '../host-configuration.js';
-import { resolveActiveMode, resolveBuiltinPluginEntry } from '../modes.js';
+import { resolveActiveMode } from '../modes.js';
 import { formatProviderCatalog, parseProviderCatalog } from '../provider-catalog.js';
 import type { RawModeDefinition } from '../context-extensions.js';
 import { startHostContext } from './host-context.js';
@@ -510,7 +510,3 @@ it.each(['throw', 'stall', 'stall effect', 'stall class', 'missing injection'] a
     expect(events).toEqual(['storage']);
   },
 );
-
-it('resolves built-in ctf plugin entry without external config', () => {
-  expect(resolveBuiltinPluginEntry('ctf')).toMatch(/saturn-plugin-ctf[\\/]index\.mjs$/);
-});

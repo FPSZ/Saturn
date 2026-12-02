@@ -935,9 +935,8 @@ describe('/mode slash command', () => {
     }
   });
 
-  it('resolves short names and versioned refs, switches Host via switchMode, and preserves session state', async () => {
+  it('resolves short names and versioned refs, resolves the workspace default and switches an existing session in place', async () => {
     const state = createState();
-    state.sessionId = 'sess-keep';
     state.activeMode = defaultMode;
     state.modeRef = defaultMode.ref;
     state.host = {
@@ -960,7 +959,6 @@ describe('/mode slash command', () => {
 
     expect(await handleSlashCommand('/mode security', state, hooks)).toBe('continue');
     expect(switchMode).toHaveBeenCalledWith('security@1');
-    expect(state.sessionId).toBe('sess-keep');
     expect(state.activeMode).toEqual(securityMode);
     expect(state.modeRef).toBe('security@1');
     expect(lines.at(-1)).toContain('已切换至模式: 通用安全任务模式 (security@1)');
@@ -970,6 +968,18 @@ describe('/mode slash command', () => {
     expect(await handleSlashCommand('/mode security@1', state, hooks)).toBe('continue');
     expect(switchMode).not.toHaveBeenCalled();
     expect(lines.at(-1)).toContain('当前已处于模式: 通用安全任务模式 (security@1)');
+
+    state.sessionId = 'sess-keep';
+    vi.mocked(client.request).mockResolvedValueOnce({
+      requestId: 'select-mode',
+      ok: true,
+      result: { mode: defaultMode },
+    });
+    expect(await handleSlashCommand('/mode default', state, hooks)).toBe('continue');
+    expect(switchMode).not.toHaveBeenCalled();
+    expect(state.sessionId).toBe('sess-keep');
+    expect(state.sessionModeRef).toBe(defaultMode.ref);
+    expect(state.activeMode).toEqual(defaultMode);
   });
 
   it('blocks /mode switching when a Run is active or paused on Host', async () => {
@@ -1399,7 +1409,7 @@ describe('/board slash command', () => {
       owned: true,
       status: hostStatusFixture({
         epoch: 1,
-        activeMode: { ref: 'ctf@1', displayName: '多题并行编排模式', description: '' },
+        activeMode: { ref: 'review@1', displayName: 'Review', description: '' },
         boardUrl: 'http://127.0.0.1:41234',
       }),
     };
@@ -1415,7 +1425,7 @@ describe('/board slash command', () => {
       owned: true,
       status: hostStatusFixture({
         epoch: 1,
-        activeMode: { ref: 'ctf@1', displayName: '多题并行编排模式', description: '' },
+        activeMode: { ref: 'review@1', displayName: 'Review', description: '' },
       }),
     };
     vi.mocked(client.request).mockResolvedValueOnce({
@@ -1423,7 +1433,7 @@ describe('/board slash command', () => {
       ok: true,
       result: hostStatusFixture({
         epoch: 2,
-        activeMode: { ref: 'ctf@1', displayName: '多题并行编排模式', description: '' },
+        activeMode: { ref: 'review@1', displayName: 'Review', description: '' },
         boardUrl: 'http://127.0.0.1:49999',
       }),
     });
@@ -1453,25 +1463,25 @@ describe('/board slash command', () => {
     });
 
     expect(await handleSlashCommand('/board', state, hooks)).toBe('continue');
-    expect(lines.at(-1)).toContain('/mode ctf@1');
+    expect(lines.at(-1)).toContain('default@1');
 
     state.host = {
       owned: true,
       status: hostStatusFixture({
         epoch: 1,
-        activeMode: { ref: 'ctf@1', displayName: '多题并行编排模式', description: '' },
+        activeMode: { ref: 'review@1', displayName: 'Review', description: '' },
       }),
     };
     vi.mocked(client.request).mockResolvedValueOnce({
-      requestId: 'req-status-ctf',
+      requestId: 'req-status-review',
       ok: true,
       result: hostStatusFixture({
         epoch: 1,
-        activeMode: { ref: 'ctf@1', displayName: '多题并行编排模式', description: '' },
+        activeMode: { ref: 'review@1', displayName: 'Review', description: '' },
       }),
     });
     expect(await handleSlashCommand('/board', state, hooks)).toBe('continue');
-    expect(lines.at(-1)).toContain('暂未就绪');
+    expect(lines.at(-1)).toContain('没有可用的插件看板 WebUI 地址');
 
     expect(SLASH_COMMAND_HINTS.some((item) => item.command === '/board')).toBe(true);
     expect(renderReplHelp()).toContain('/board');

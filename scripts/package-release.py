@@ -14,7 +14,6 @@ ROOT = Path(__file__).resolve().parent.parent
 MODULES = Path('node_modules')
 PLUGIN_SDK = '@saturn-universe/plugin-sdk'
 CORDIS = '@deepseek-ai/cordis'
-BUILTIN_PLUGINS = ('saturn-plugin-ctf',)
 WORKSPACE_GENERATED_DIRS = {
     '.tmp', 'coverage', '.vite', '.vite-temp', '.vitest', '.vitest-cache',
     '.pnpm-store', '.npm-cache', '.saturn', '__pycache__',
@@ -62,8 +61,6 @@ def release_source_files(workspace):
         )
         files.update(filename for filename in children
                      if not filename.name.endswith(WORKSPACE_GENERATED_SUFFIXES))
-    for plugin in BUILTIN_PLUGINS:
-        files.update(package_files(ROOT / 'plugins' / plugin))
     return files
 
 
@@ -222,10 +219,6 @@ def package(output, node, verify_workspace=False):
                     continue
                 built = source.relative_to(host / 'src').with_suffix('.js')
                 archive.getinfo((top / '@saturn-universe/runtime-host' / 'dist' / built).as_posix())
-            for plugin in BUILTIN_PLUGINS:
-                destination = Path('plugins') / plugin
-                add_package(archive, ROOT / destination, destination)
-                archive.getinfo((destination / 'index.mjs').as_posix())
             archive.write(ROOT / 'scripts/release-entry.mjs', 'saturn.mjs')
             archive.writestr('saturn.cmd', '@echo off\r\nsetlocal\r\nnode "%~dp0saturn.mjs" %*\r\n')
             archive.writestr(

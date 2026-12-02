@@ -26,11 +26,8 @@ export function isTeamNotifyMessageId(messageId: string): boolean {
   return messageId.startsWith(teamNotifyMessagePrefix);
 }
 
-export function isAsyncCoordinatorConfig(
-  config: Pick<RunConfig, 'modeRef' | 'teamAsyncCoordinator'>,
-): boolean {
-  if (config.teamAsyncCoordinator !== undefined) return config.teamAsyncCoordinator;
-  return config.modeRef === 'ctf@1' || config.modeRef.startsWith('ctf@');
+export function isAsyncCoordinatorConfig(config: Pick<RunConfig, 'teamAsyncCoordinator'>): boolean {
+  return config.teamAsyncCoordinator === true;
 }
 
 /** Resolve the total concurrent non-root worker limit consistently across scheduler and projection. */
@@ -42,9 +39,7 @@ export function resolveEffectiveTeamConcurrency(
   return Math.max(1, Math.min(concurrency, config?.teamMaxConcurrency ?? concurrency));
 }
 
-export function maxRunTeamWorkers(
-  config: Pick<RunConfig, 'modeRef' | 'teamAsyncCoordinator' | 'teamHint'>,
-): number {
+export function maxRunTeamWorkers(config: Pick<RunConfig, 'teamAsyncCoordinator' | 'teamHint'>): number {
   if (config.teamHint?.maxMembers !== undefined) return config.teamHint.maxMembers;
   return isAsyncCoordinatorConfig(config) ? maxAsyncTeamMembers : maxTeamMembers - 1;
 }

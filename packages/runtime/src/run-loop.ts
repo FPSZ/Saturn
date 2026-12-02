@@ -539,17 +539,6 @@ export function createRunLoop(
             const parentSubpath = byId.get(member.parent)?.workSubpath;
             return parentSubpath !== undefined ? { ...member, workSubpath: parentSubpath } : member;
           });
-          if (env.config.modeRef === 'ctf@1' || env.config.modeRef.startsWith('ctf@')) {
-            for (const member of normalizedMembers) {
-              if (member.parent !== 'main') continue;
-              if (typeof member.workSubpath !== 'string' || !member.workSubpath.trim()) {
-                throw new RuntimeError(
-                  'INVALID_TEAM_CONFIG',
-                  `In ctf@1 mode, Depth-1 worker "${member.id}" must provide a non-empty workSubpath`,
-                );
-              }
-            }
-          }
           const concurrency = spawnReq.team.concurrency ?? env.config.teamHint?.concurrency;
           const candidate: TeamConfig = {
             members: normalizedMembers,

@@ -10,7 +10,7 @@ import tempfile
 from zipfile import ZipFile
 
 
-def verify(archive, node, scenarios, core_only=False):
+def verify(archive, node, scenarios):
     # Keep socket paths below the POSIX sockaddr_un length limit.
     with tempfile.TemporaryDirectory(prefix='saturn-dist-') as temp:
         root = Path(temp)
@@ -40,22 +40,6 @@ def verify(archive, node, scenarios, core_only=False):
             else:
                 shim_command = ['cmd.exe', '/d', '/c', 'saturn.cmd', 'help']
             shim_help = subprocess.run(shim_command, cwd=package, env=env, timeout=30, capture_output=True, check=True)
-        for rel in (
-            'plugins/saturn-plugin-ctf/package.json',
-            'plugins/saturn-plugin-ctf/index.mjs',
-            'plugins/saturn-plugin-ctf/src/board.mjs',
-            'plugins/saturn-plugin-ctf/src/ledger.mjs',
-            'plugins/saturn-plugin-ctf/src/server.mjs',
-            'plugins/saturn-plugin-ctf/src/view.mjs',
-            'plugins/saturn-plugin-ctf/src/platform/index.mjs',
-            'plugins/saturn-plugin-ctf/src/platform/lease.mjs',
-            'plugins/saturn-plugin-ctf/src/platform/http.mjs',
-            'plugins/saturn-plugin-ctf/src/platform/ctfd.mjs',
-            'plugins/saturn-plugin-ctf/src/platform/ctfplus.mjs',
-            'plugins/saturn-plugin-ctf/src/platform/gzctf.mjs',
-        ):
-            if not (package / rel).is_file():
-                raise RuntimeError(f'Missing bundled plugin file {rel} in archive')
         def command(*args, success=True, cwd=root):
             proc = subprocess.run([*launcher, *map(str, args)], cwd=cwd, env=env, capture_output=True,
                                   timeout=30, encoding='utf-8')
@@ -64,6 +48,9 @@ def verify(archive, node, scenarios, core_only=False):
             return proc.stdout
 
         top_help = command('--help')
+        builtins = json.loads(command('mode', 'list', '--json'))['builtins']
+        if builtins != ['default@1']:
+            raise RuntimeError(f'Unexpected packaged built-in Modes: {builtins}')
         if top_help != command('help') or top_help != command('-h') or 'saturn mcp' not in top_help:
             raise RuntimeError('Packaged CLI help aliases disagree')
         if node == 'node' and shim_help.stdout.decode('utf-8').replace('\r\n', '\n') != top_help:
@@ -129,22 +116,8 @@ def verify(archive, node, scenarios, core_only=False):
         with_host(dashed, lambda: cli(dashed, 'status'), dashed.name, '--mode', 'default@1')
 
         plugin_results = {}
-        if not core_only:
-            subprocess.run([node, '--input-type=module', '-e',
-                            'const { default: plugin } = await import(process.argv[1]); '
-                            'if (plugin.id !== "ctf" || typeof plugin.setup !== "function") process.exit(1);',
-                            (package / 'plugins/saturn-plugin-ctf/index.mjs').as_uri()],
-                           cwd=root, env=env, timeout=30, check=True)
-            ctf = with_host(work, lambda: cli(work, 'status'), work, '--mode', 'ctf@1',
-                            '--allow-unsafe-sandbox-fallback')
-            if (ctf.get('activeMode', {}).get('ref') != 'ctf@1'
-                    or not any(plugin.get('id') == 'ctf' and plugin.get('status') == 'active'
-                               for plugin in ctf.get('plugins', []))):
-                raise RuntimeError('Packaged Host did not activate the bundled CTF mode')
-            plugin_results['ctfMode'] = True
         checkout = Path(__file__).resolve().parent.parent
-        if core_only or scenarios:
-            subprocess.run([node, 'scripts/verify-release-compat.mjs', str(package)], cwd=checkout, env=env, check=True)
+        subprocess.run([node, 'scripts/verify-release-compat.mjs', str(package)], cwd=checkout, env=env, check=True)
         if scenarios:
             vitest = [node, 'node_modules/vitest/vitest.mjs', 'run']
             release_env = {**env, 'SATURN_TEST_RELEASE': str(package)}
@@ -183,4 +156,4 @@ if __name__ == '__main__':
     checks.add_argument('--scenarios', action='store_true',
                         help='Run single-agent, MCP, team and external plugin CLI tests against the extracted release')
     args = parser.parse_args()
-    verify(args.archive, args.node, args.scenarios, args.core_only)
+    verify(args.archive, args.node, args.scenarios)

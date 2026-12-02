@@ -489,14 +489,14 @@ function hasExternalBlocker(
 
 function matchesPartialGoalSurrender(text: string): boolean {
   if (!text.trim()) return false;
-  return /(没有确认可实现|不足以证明|现有证据不足|现有实验没有证明|未能(?:实现|完成|建立|打通|达成|获得|拿到|取得|构造|找到|验证).{0,16}(?:代码执行|控制流|任意写|利用链|shell|flag|漏洞利用|完整)|(?:仅|只)(?:完成|实现|验证|确认).{0,14}(?:信息泄露|泄露|部分|初步)|而不是.{0,8}(?:代码执行|控制流|获取|shell|flag|完整利用)|不是完整.{0,8}(?:利用|脚本|方案|解决)|仅(?:是|为).{0,8}(?:漏洞验证|诊断|验证)脚本|无法稳定(?:获得|实现|控制|利用)|(?:尚未|没有|未)(?:实现|完成|建立|打通|达成|获得|拿到|取得|构造出?).{0,14}(?:代码执行|控制流劫持|控制流|任意地址写|利用链|shell|RCE|flag)|不能(?:把这题|据此)?(?:称为已解|声称获得)|本地验证到此为止|\bnot\s+code\s+execution\b|\bonly\s+confirms?\s+information\s+disclosure\b|\binsufficient\s+evidence\s+to\s+prove\b|\b(?:could\s+not|did\s+not|unable\s+to|failed\s+to)\s+(?:achieve|complete|establish|confirm|obtain|get)\s+(?:code\s+execution|rce|a?\s*shell|arbitrary\s+write|control[- ]flow|exploit\s+chain|the\s+flag)\b|\binstead\s+of\s+(?:code\s+execution|rce|a?\s*shell|capturing\s+the\s+flag)\b|\bnot\s+a\s+(?:full|complete)\s+exploit\b|\bpartial\s+(?:solution|exploit|result)\s+only\b)/i.test(
+  return /(?:没有确认可实现|不足以证明|现有证据不足|现有实验没有证明|(?:未能|尚未|没有)(?:实现|完成|验证).{0,16}(?:完整|全部|最终)|(?:仅|只)(?:完成|实现|验证|确认).{0,14}(?:部分|初步)|\binsufficient\s+evidence\s+to\s+prove\b|\bpartial\s+(?:solution|result)\s+only\b)/i.test(
     text,
   );
 }
 
 function matchesPrematureBailout(text: string): boolean {
   if (!text.trim()) return false;
-  return /(还需要(?:继续)?(?:确定|确认|检查|调查|分析|排查|验证|查看|定位|测试|补充|完成)|(?:目前|现在|我)?还不能(?:给出|确定|确认|完成|下结论|验证)|尚未(?:完成|建立|打通|验证|确认|检查|测试|实现|修复)|还未(?:完成|建立|验证|确认|检查|测试)|(?:暂时)?无法(?:确定|确认|完成|给出|验证|取得|继续)|仅凭(?:目前|当前|本地)|要继续完成|需要提供|请提供|补充.{0,12}(?:源码|源代码|代码|地址|端口)|拿到.{0,12}(?:后|再).{0,12}(?:继续|分析|验证)|需要进一步(?:调查|分析|检查|确认|验证|排查|测试)|下一步(?:需要|可以|将|是)|(?:\bneed|\bneeds|\bhave)\s+to\s+(?:further\s+)?(?:investigate|check|verify|inspect|confirm|determine|test|complete|finish)\b|\b(?:haven't|have\s+not|not\s+yet)\s+(?:verified|checked|tested|completed|finished|confirmed|established|investigated)\b|\bnext\s+steps?\s+(?:would\s+be|are|include)\b|\b(?:cannot|can't|unable\s+to)\s+(?:determine|confirm|conclude|complete|verify|exploit|solve)\b|\bto\s+be\s+(?:verified|confirmed|checked|completed)\b|\bstill\s+(?:need|needs)\s+to\s+(?:check|verify|investigate|test|complete)\b|\bplease\s+provide\b|\bonce\s+you\s+provide\b|\bwith\s+only\s+the\s+(?:current|local)\b)/i.test(
+  return /(还需要(?:继续)?(?:确定|确认|检查|调查|分析|排查|验证|查看|定位|测试|补充|完成)|(?:目前|现在|我)?还不能(?:给出|确定|确认|完成|下结论|验证)|尚未(?:完成|建立|打通|验证|确认|检查|测试|实现|修复)|还未(?:完成|建立|验证|确认|检查|测试)|(?:暂时)?无法(?:确定|确认|完成|给出|验证|取得|继续)|仅凭(?:目前|当前|本地)|要继续完成|需要提供|请提供|补充.{0,12}(?:源码|源代码|代码|地址|端口)|拿到.{0,12}(?:后|再).{0,12}(?:继续|分析|验证)|需要进一步(?:调查|分析|检查|确认|验证|排查|测试)|下一步(?:需要|可以|将|是)|(?:\bneed|\bneeds|\bhave)\s+to\s+(?:further\s+)?(?:investigate|check|verify|inspect|confirm|determine|test|complete|finish)\b|\b(?:haven't|have\s+not|not\s+yet)\s+(?:verified|checked|tested|completed|finished|confirmed|established|investigated)\b|\bnext\s+steps?\s+(?:would\s+be|are|include)\b|\b(?:cannot|can't|unable\s+to)\s+(?:determine|confirm|conclude|complete|verify|solve)\b|\bto\s+be\s+(?:verified|confirmed|checked|completed)\b|\bstill\s+(?:need|needs)\s+to\s+(?:check|verify|investigate|test|complete)\b|\bplease\s+provide\b|\bonce\s+you\s+provide\b|\bwith\s+only\s+the\s+(?:current|local)\b)/i.test(
     text,
   );
 }
@@ -523,7 +523,7 @@ function buildIncompleteTodosPrompt(todos: readonly RecordedTodo[], continuation
   return [
     'Your todo_write checklist still has unfinished items while local tools and budget remain available:',
     summary,
-    'Continue working autonomously to complete the remaining items (write and execute scripts/exploits/fixes locally and verify empirically), then update todo_write before giving your final answer.',
+    'Continue working autonomously to complete the remaining items (implement and verify the work using the available tools), then update todo_write before giving your final answer.',
     ...pivotProtocolHint(continuationTurnsUsed),
   ].join('\n');
 }
@@ -537,16 +537,16 @@ function buildCancelledTodosPrompt(
     'You marked core todo_write item(s) as cancelled without a concrete, tool-verified external blocker:',
     summary,
     'Self-cancelling unfinished user objectives is not permitted while local workspace files, debugging/execution tools, and budget remain available.',
-    'Restore the unfinished item(s) to in_progress in todo_write and continue working autonomously using the available tools (e.g., gdb dynamic memory/pointer-chain inspection, iterative script/code development, end-to-end empirical testing) until the original goal is genuinely achieved and verified.',
+    'Restore the unfinished item(s) to in_progress in todo_write and continue working autonomously using the available implementation and verification tools until the original goal is genuinely achieved and verified.',
     ...pivotProtocolHint(continuationTurnsUsed),
   ].join('\n');
 }
 
 function buildPartialGoalSurrenderPrompt(continuationTurnsUsed: number): string {
   return [
-    'Your previous response settled for a partial result (such as information disclosure only) or concluded that full exploitation/completion was not confirmed while local tools and budget remain available.',
+    'Your previous response reported a partial result or found that the full outcome could not yet be verified while local tools and budget remain available.',
     'Do NOT downgrade the user goal, self-cancel or rewrite todo_write items to mark partial progress as completed, or give up based on static analysis alone.',
-    'Continue using the available tools to perform deep dynamic debugging and iterative exploitation/implementation locally: use gdb (-batch or start_process) to inspect live registers, stack frames, saved rbp/pointer chains, loop counters, and binary/libc memory layout; test concrete primitives (e.g., partial %hhn/%hn overwrites via existing stack pointer chains, loop-counter extension, ROP/one_gadget with local libc.so.6, or alternative execution paths); and iterate on your script until you empirically prove full end-to-end completion (or exhaust dynamic attempts with concrete failed debugging evidence).',
+    'Continue using the available tools to address the missing requirements and verify the complete outcome against the original goal.',
     ...pivotProtocolHint(continuationTurnsUsed),
   ].join('\n');
 }
@@ -556,11 +556,10 @@ function buildPrematureBailoutPrompt(readonlyOnly: boolean, continuationTurnsUse
     'Your previous response stopped at partial analysis or deferred work to the user while local workspace files, tools, and budget are still available.',
     ...(readonlyOnly
       ? [
-          'You have only performed read-only reconnaissance so far. Do NOT ask the user for remote host:port or source code when local binaries, Dockerfiles, or scripts exist in the workspace.',
-          'Continue using the available tools: read any truncated tool output with read_tool_result, finish reverse-engineering/analysis, write a concrete local solution or exploit script (e.g., solve.py) with write_file, and verify it end-to-end against the local target using shell, run_process (python3/gdb/bash/stdin), or start_process.',
+          'You have only performed read-only reconnaissance so far. Use the available workspace files to identify a concrete next step.',
+          'Read any relevant truncated tool output and use the available tools to implement and verify the remaining work.',
         ]
       : [
-          'Do NOT ask the user for optional remote endpoints or source code when you can solve and empirically verify against the local binary or service.',
           'Continue using the available tools to implement and verify a complete working solution locally, or produce concrete failed tool output proving an unresolvable external blocker.',
         ]),
     ...pivotProtocolHint(continuationTurnsUsed),

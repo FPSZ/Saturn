@@ -272,7 +272,7 @@ export function createAgentLoop(d: AgentLoopDependencies) {
                   content: [
                     {
                       type: 'text',
-                      text: `[Soft Checkpoint · ${elapsedMin}m elapsed] Pause briefly to persist verified facts/hypotheses into the challenge ledger (\`ctf_record_fact\` / \`ctf_record_hypothesis\`). If you hit a heavy sub-problem you can isolate cleanly, consider spawning a focused Depth-2 Helper via \`spawn_team\`; if holding an unused remote container lease while analyzing offline, call \`ctf_platform_instance(action="stop")\`. If you have made no new verified progress (no new \`ctf_record_fact\` or distinct exploit primitive) since the previous checkpoint, do NOT continue open-ended trial-and-error: persist exact dead ends to the ledger, release any remote lease, mark the challenge \`blocked\` on the board, and return a concise summary immediately so the Coordinator can reallocate the slot.`,
+                      text: `[Soft Checkpoint · ${elapsedMin}m elapsed] Record the results you have verified and any remaining blockers. If progress has stalled, return a concise summary so the coordinator can decide how to proceed.`,
                     },
                   ],
                 },

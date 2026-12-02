@@ -153,7 +153,6 @@ export interface ModePluginToolsGrant {
 export interface ModePluginBinding {
   readonly id: string;
   readonly entry?: string;
-  readonly builtin?: 'ctf';
   readonly enabled?: boolean;
   readonly config?: Readonly<Record<string, JsonValue>>;
   readonly tools?: ModePluginToolsGrant;

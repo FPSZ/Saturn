@@ -424,17 +424,6 @@ export async function driveTeam(
                 const parentSubpath = byId.get(member.parent)?.workSubpath;
                 return parentSubpath !== undefined ? { ...member, workSubpath: parentSubpath } : member;
               });
-              if (mainEnv.config.modeRef === 'ctf@1' || mainEnv.config.modeRef.startsWith('ctf@')) {
-                for (const member of normalizedMembers) {
-                  if (member.parent !== teamRootId) continue;
-                  if (typeof member.workSubpath !== 'string' || !member.workSubpath.trim()) {
-                    throw new RuntimeError(
-                      'INVALID_TEAM_CONFIG',
-                      `In ctf@1 mode, Depth-1 worker "${member.id}" must provide a non-empty workSubpath`,
-                    );
-                  }
-                }
-              }
               const candidate: TeamConfig = {
                 members: normalizedMembers,
                 ...(spawnReq.team.concurrency !== undefined
@@ -964,7 +953,7 @@ export async function driveTeam(
                   `User steering directive received while ${activeWorkers.length} worker(s) remain active:`,
                   formatActiveWorkersList(),
                   '',
-                  'Act on the user directive above (including any `spawn_team` dispatch/reallocation or platform actions), then end your turn to return to Idle / Watching mode.',
+                  'Act on the user directive above (including any `spawn_team` dispatch or reallocation), then end your turn to return to Idle / Watching mode.',
                 ].join('\n')}`;
               } else if (asyncCoordinator && activeWorkers.length > 0 && unreadReports.length > 0) {
                 taskText = `${steerHeader}${reportsBlock}${[
@@ -980,7 +969,7 @@ export async function driveTeam(
                   `Active workers (${activeWorkers.length}):`,
                   formatActiveWorkersList(),
                   '',
-                  'Check progress via `ctf_board_status` / `ctf_query_ledger` if needed, resolve any stalled leases or backfill freed slots via `spawn_team`, then end your turn to return to Idle / Watching mode.',
+                  'Review worker progress and fill open slots if needed via `spawn_team`, then end your turn to return to Idle / Watching mode.',
                 ].join('\n');
               } else {
                 taskText = `${steerHeader}${reportsBlock}${[

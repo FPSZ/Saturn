@@ -6,7 +6,7 @@ import { openSqliteStore } from '@saturn-universe/storage';
 import { discoverAgentSkills } from '@saturn-universe/protocol';
 import { composeRuntime } from '../apps/runtime-host/src/composition.js';
 import { loadHostConfiguration, parseHostArguments } from '../apps/runtime-host/src/host-configuration.js';
-import { resolveActiveMode, resolveModeToolLayers } from '../apps/runtime-host/src/modes.js';
+import { BUILTIN_MODES, resolveActiveMode, resolveModeToolLayers } from '../apps/runtime-host/src/modes.js';
 import { loadModePlugins } from '../apps/runtime-host/src/cordis/plugin-loader.js';
 import {
   formatProviderCatalog,
@@ -202,6 +202,10 @@ it.each([
     expect(limits.shellTimeoutMs).toBeUndefined();
   },
 );
+
+it('exposes only default@1 before external packages are discovered', () => {
+  expect(BUILTIN_MODES.map(({ ref }) => ref)).toEqual(['default@1']);
+});
 
 it('discovers sorted Mode packages and loads their local or legacy plugin entries', async () => {
   const root = await mkdtemp(path.resolve('.tmp/discovered-mode-'));

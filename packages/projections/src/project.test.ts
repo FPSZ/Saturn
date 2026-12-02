@@ -1842,7 +1842,7 @@ it('preserves high-water team concurrency in asyncCoordinator incremental backfi
   const asst2Id = 'asst-async-2' as MessageId;
 
   const asyncConfig: RunConfig = {
-    modeRef: 'ctf@1',
+    modeRef: 'review@1',
     teamAsyncCoordinator: true,
     teamMaxConcurrency: 5,
     model: { providerId: 'p', modelId: 'm', profileRef: 'prof' },
@@ -1974,7 +1974,7 @@ it('preserves high-water team concurrency in asyncCoordinator incremental backfi
             workspaceId,
             role: 'main',
             defaultScope: 'session',
-            modeRef: 'ctf@1',
+            modeRef: 'review@1',
             createdAt: '2026-01-01T00:00:00Z',
           },
         },
@@ -2140,7 +2140,7 @@ it('preserves high-water team concurrency in asyncCoordinator incremental backfi
             workspaceId,
             role: 'worker',
             defaultScope: 'run',
-            modeRef: 'ctf@1',
+            modeRef: 'review@1',
             createdAt: '2026-01-01T00:00:02Z',
           },
         },
@@ -2295,7 +2295,7 @@ it('preserves high-water team concurrency in asyncCoordinator incremental backfi
             workspaceId,
             role: 'worker',
             defaultScope: 'run',
-            modeRef: 'ctf@1',
+            modeRef: 'review@1',
             createdAt: '2026-01-01T00:00:04Z',
           },
         },
@@ -2372,7 +2372,7 @@ it('preserves high-water team concurrency in asyncCoordinator incremental backfi
               workspaceId,
               role: 'worker',
               defaultScope: 'run',
-              modeRef: 'ctf@1',
+              modeRef: 'review@1',
               createdAt: '2026-01-01T00:00:05Z',
             },
           },
@@ -2438,7 +2438,7 @@ it('uses teamMaxConcurrency ceiling in projectTeamTurn under asyncCoordinator wh
     agentSessionId: mainAs,
     role: 'main',
     config: {
-      modeRef: 'ctf@1',
+      modeRef: 'review@1',
       teamAsyncCoordinator: true,
       teamMaxConcurrency: 3,
       model: { providerId: 'p', modelId: 'm', profileRef: 'prof' },

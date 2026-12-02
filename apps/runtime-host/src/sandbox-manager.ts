@@ -928,11 +928,11 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           (params.parentAgentSessionId
             ? sessionsByAgentSession.get(params.parentAgentSessionId)?.workSubpath
             : undefined);
-        const isCtfMode = mode.ref === 'ctf@1' || mode.ref.startsWith('ctf@');
-        if (isCtfMode && params.role === 'worker' && !inheritedSubpath?.trim()) {
+        const asyncCoordinator = mode.team?.asyncCoordinator === true;
+        if (asyncCoordinator && params.role === 'worker' && !inheritedSubpath?.trim()) {
           throw new RuntimeError(
             'SANDBOX_CONFIG_INVALID',
-            `Worker "${params.memberId}" in ctf@1 mode requires a non-empty workSubpath; refusing to snapshot the entire workspace root`,
+            `Worker "${params.memberId}" in an async container team requires a non-empty workSubpath`,
           );
         }
         const mainWorkDir =
@@ -946,7 +946,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
             : undefined;
         if (resolvedSubpath) {
           await snapshotWorkspaceToWorkDir(resolvedSubpath.sourceDir, workDir, softLimitBytes);
-        } else if (isCtfMode && params.role === 'main' && effectiveSessionId) {
+        } else if (asyncCoordinator && params.role === 'main' && effectiveSessionId) {
           const assetsDir = resolveSessionPaths(root, effectiveSessionId).assetsDir;
           if (existsSync(assetsDir) && (await lstat(assetsDir).catch(() => undefined))?.isDirectory()) {
             await snapshotWorkspaceToWorkDir(assetsDir, workDir, softLimitBytes);

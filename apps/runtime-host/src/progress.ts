@@ -506,8 +506,6 @@ function bounded(text: string, limit = 12 * 1024) {
 const blockTools = new Set([
   'security_record_fact',
   'security_record_hypothesis',
-  'ctf_record_fact',
-  'ctf_record_hypothesis',
   'security_skill',
   'skill',
   'web_search',
@@ -553,7 +551,7 @@ function toolBlock(
       url: field(input.url, 2048),
     };
   }
-  if (name === 'security_record_fact' || name === 'ctf_record_fact') {
+  if (name === 'security_record_fact') {
     return {
       kind: 'fact',
       id: field(data.id, 80),
@@ -562,7 +560,7 @@ function toolBlock(
       summary: field(data.summary, 2048),
     };
   }
-  if (name === 'security_record_hypothesis' || name === 'ctf_record_hypothesis') {
+  if (name === 'security_record_hypothesis') {
     return {
       kind: 'hypothesis',
       id: field(data.id, 80),

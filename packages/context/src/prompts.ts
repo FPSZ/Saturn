@@ -146,8 +146,8 @@ export function buildEnvironmentContext(env: HostEnvironmentInfo): string {
           : []),
       ];
       const boundaryGuidance = env.sandbox.targetServicesAvailable
-        ? 'The main sandbox stays unprivileged; for simple single-binary checks use a minimal local equivalent stub (e.g., LD_PRELOAD), or when real CAP_SYS_CHROOT, isolated read-only files (such as /flag), or multi-connection TCP service testing is needed, call sandbox_target_up to launch an isolated target container on a per-run internal network and connect via the returned host:port (clean up with sandbox_target_down). Skip probing host privileges, setuid binaries, or host listening ports.'
-        : 'If a target requires privileged syscalls or an unavailable remote service, immediately switch to a minimal local equivalent stub (e.g., LD_PRELOAD) instead of probing container capabilities, setuid binaries, or local listening ports.';
+        ? 'Use sandbox_target_up to start an isolated test service on a per-run internal network. Connect to the returned host:port and stop it with sandbox_target_down when finished.'
+        : 'Use local fixtures for dependencies that are unavailable inside the sandbox.';
       envDetails.push(`Sandbox boundaries: ${boundaryParts.join('; ')}. ${boundaryGuidance}`);
     }
   }

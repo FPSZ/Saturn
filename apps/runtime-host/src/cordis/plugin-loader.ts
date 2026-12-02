@@ -15,7 +15,6 @@ import type { SaturnCordisPluginV1, SaturnPluginV1 } from '@saturn-universe/plug
 import { resolve } from 'import-meta-resolve';
 import semver from 'semver';
 import type { loadHostConfiguration } from '../host-configuration.js';
-import { resolveBuiltinPluginEntry } from '../modes.js';
 import { isRecord, readManifest, resolvePluginEntry } from '../mode-plugin-entry.js';
 import { HOST_PLUGIN_STARTUP_TIMEOUT_MS } from './plugin-sdk-adapter.js';
 
@@ -66,17 +65,6 @@ export async function loadModePlugins(
     for (const binding of bindings) {
       const id = binding.id;
       if (sources?.has(id)) continue;
-      if (binding.builtin) {
-        if (binding.enabled === false) continue;
-        if (binding.entry) {
-          logger.error(
-            { code: 'PLUGIN_TRUST_REQUIRED', configSource, pluginId: id, enabled: true },
-            'Executable plugins require a user or explicit Host configuration',
-          );
-          hasEnabledUntrusted = true;
-        }
-        continue;
-      }
       const enabled = binding.enabled ?? Boolean(binding.entry);
       logger.error(
         { code: 'PLUGIN_TRUST_REQUIRED', configSource, pluginId: id, enabled },
@@ -96,24 +84,6 @@ export async function loadModePlugins(
   for (const binding of bindings) {
     const id = binding.id;
     if (reload?.pluginId !== undefined && reload.pluginId !== id) continue;
-
-    if (binding.builtin) {
-      if (binding.enabled === false) continue;
-      let filename: string;
-      let directoryManifest: string | undefined;
-      if (binding.entry) {
-        const resolved = await resolveBinding(id, binding.entry);
-        filename = resolved.filename;
-        directoryManifest = resolved.directoryManifest;
-      } else {
-        filename = resolveBuiltinPluginEntry(binding.builtin);
-        directoryManifest = path.join(path.dirname(filename), 'package.json');
-      }
-
-      const mergedConfig = binding.config ? ({ ...binding.config } as PluginConfig) : undefined;
-      loaded.push(await loadPluginFromEntry(id, filename, directoryManifest, mergedConfig, reload));
-      continue;
-    }
 
     const enabled = binding.enabled ?? Boolean(binding.entry);
     if (!enabled) continue;

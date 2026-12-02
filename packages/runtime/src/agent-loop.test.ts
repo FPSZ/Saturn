@@ -60,7 +60,7 @@ describe('workerSoftCheckpointMs reminder', () => {
     const turnId = 'turn-sc' as TurnId;
     const route = { kind: 'agent_session' as const, workspaceId, sessionId, runId, agentId, agentSessionId };
     const config: RunConfig = {
-      modeRef: 'ctf@1',
+      modeRef: 'review@1',
       model: { providerId: 'fixture', modelId: 'fixed', profileRef: 'prof' },
       agentDepth,
       workerSoftCheckpointMs: 900_000,
