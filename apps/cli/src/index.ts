@@ -15,6 +15,7 @@ import { runConfigCommand } from './config-cli.js';
 import { startRepl } from './repl.js';
 import type { CliOutput, CliResult } from './results.js';
 import { inspectUserConfig } from './user-config.js';
+import { SATURN_CLI_VERSION } from './version.js';
 
 const argv = process.argv.slice(2);
 if (argv[0] === '--json' && argv.length > 1) argv.push(argv.shift()!);
@@ -26,6 +27,11 @@ async function executeProvider(args: string[], root?: string): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  if (argv.length === 1 && (argv[0] === '--version' || argv[0] === '-v')) {
+    process.stdout.write(SATURN_CLI_VERSION + '\n');
+    return;
+  }
+
   if (
     shouldEnableEnvProxy(process.env) &&
     'setGlobalProxyFromEnv' in http &&

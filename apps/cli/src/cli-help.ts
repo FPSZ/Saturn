@@ -102,6 +102,7 @@ export const help = [
   '  saturn                 打开工作台',
   '  saturn provider add    连接 AI 服务',
   '  saturn --session ID    打开已有对话',
+  '  saturn --version, -v   显示版本',
   '',
   ...Object.entries(topics).map(([name, { summary }]) => '  saturn ' + name.padEnd(16) + summary),
   '',
