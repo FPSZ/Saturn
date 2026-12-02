@@ -374,7 +374,13 @@ Modes can combine three complementary Skill mechanisms:
 
 `saturn mode list` shows the built-in refs and each installed bundle's directory name, version, refs, and Skills. `saturn mode check [path]` checks manifests, prompts, plugin entry paths, and Skills offline. It reports warnings separately from validation errors. With no path it scans installed bundles.
 
-`saturn mode install <local-dir> [--name <dir-name>] [--force]` validates the local bundle and prints its refs, plugin entries, and sandbox backends before copying it. The target name comes from `--name`, then `bundle.name`, then the source directory name. Use `--force` to replace an existing bundle. The copy excludes `.git`, `node_modules`, `.saturn`, `.tmp`, and `.env` files. `saturn mode remove <name>` removes the bundle by its installed directory name. Both commands leave `$SATURN_HOME/config.toml` intact.
+`saturn mode install <source> [--ref <branch-or-tag>] [--name <dir-name>] [--force]` takes a local directory or a Git URL (`https://`, `http://`, `ssh://`, `git@host:path`, or `file://`). Git sources require Git and are shallow-cloned into a temporary directory. You can select a branch or tag with `--ref`; otherwise Git checks out the default branch. The bundle's `mode.toml` must be at the repository root.
+
+For both sources, Saturn validates the bundle offline and prints its refs, plugin entries, and sandbox backends. The target name comes from `--name`, then `bundle.name`, then the local directory name or repository name with any `.git` suffix removed. Use `--force` to replace an existing bundle. The copy excludes `.git`, `node_modules`, `.saturn`, `.tmp`, and `.env` files. `saturn mode remove <name>` removes the bundle by its installed directory name. Both commands leave `$SATURN_HOME/config.toml` intact.
+
+```sh
+saturn mode install https://github.com/example/code-audit.git --ref v1.2.0
+```
 
 ### Automated Testing
 

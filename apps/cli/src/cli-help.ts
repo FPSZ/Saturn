@@ -66,7 +66,10 @@ const topics: Readonly<Record<string, HelpTopic>> = {
     actions: {
       list: ['[--json]', '列出内置 Mode 和已安装的 Mode 包。'],
       check: ['[path]', '离线检查指定目录或所有已安装的 Mode 包。'],
-      install: ['<local-dir> [--name <dir-name>] [--force]', '从本地目录检查并安装 Mode 包。'],
+      install: [
+        '<local-dir | git-url> [--ref <branch-or-tag>] [--name <dir-name>] [--force]',
+        '从本地目录或 Git 仓库安装 Mode 包。--ref 仅用于 Git 仓库。',
+      ],
       remove: ['<name>', '按目录名移除已安装的 Mode 包。'],
     },
   },
