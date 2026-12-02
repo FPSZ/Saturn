@@ -24,12 +24,19 @@ const { version: sdkVersion } = JSON.parse(
   await readFile(new URL('../packages/plugin-sdk/package.json', import.meta.url), 'utf8'),
 );
 const files = {
-  'mode.toml': `[modes."${name}@1"]
+  'mode.toml': `[bundle]
+schema_version = 1
+name = "${name}"
+version = "0.1.0"
+min_saturn_version = "${sdkVersion}"
+description = "A Saturn workflow for ${name}"
+
+[modes."${name}@1"]
 display_name = "${name} Mode"
 description = "A Saturn workflow for ${name}"
 
 [modes."${name}@1".prompts]
-instructions = "Describe the evidence, workflow, and completion criteria for this Mode."
+instructions_file = "prompts/instructions.md"
 
 [modes."${name}@1".tools]
 builtin_agent_tools = false
@@ -46,6 +53,8 @@ read_only_tools = ["${name}_status"]
 backend = "host"
 scope = "none"
 fallback_policy = "fail_closed"
+`,
+  'prompts/instructions.md': `Describe the evidence, workflow, and completion criteria for this Mode.
 `,
   'plugin/index.mjs': `export default {
   id: '${name}',
@@ -87,9 +96,9 @@ fallback_policy = "fail_closed"
 
 This directory contains one Mode and the Plugin owned by that Mode.
 
-1. Run saturn config init to find or create your user config.toml.
-2. Put this directory at modes/${name}, relative to that config.toml.
-3. Run saturn config check to verify that Saturn discovers the Mode.
+1. Run saturn mode check . from this directory.
+2. Run saturn mode install . to install the bundle.
+3. Run saturn mode list to verify that Saturn discovers the Mode.
 4. In a fresh workspace, run saturn host --mode ${name}@1.
 5. In a second terminal in the same workspace, run saturn status --json. Check that the active Mode is ${name}@1 and the ${name} Plugin is active, then run saturn shutdown.
 
@@ -97,9 +106,9 @@ Keep the Plugin binding under [modes."${name}@1".plugins.${name}]. A Plugin beco
 `,
 };
 
-await mkdir(path.join(target, 'plugin'), { recursive: true });
 for (const [relative, content] of Object.entries(files)) {
   const filename = path.join(target, relative);
+  await mkdir(path.dirname(filename), { recursive: true });
   try {
     await writeFile(filename, content, { encoding: 'utf8', flag: values.force ? 'w' : 'wx' });
   } catch (error) {
@@ -110,5 +119,5 @@ for (const [relative, content] of Object.entries(files)) {
 }
 console.log(`Created ${target}`);
 console.log(
-  `Place this directory under your Saturn home's modes directory, then run saturn --mode ${name}@1.`,
+  `Run saturn mode check "${target}" and saturn mode install "${target}", then saturn --mode ${name}@1.`,
 );

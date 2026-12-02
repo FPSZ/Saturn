@@ -19,6 +19,8 @@ import type { RenderProgressEvent } from './renderer.js';
 import type { CliResult } from './results.js';
 import { help } from './cli-help.js';
 
+export const settingsSubcommands = new Set(['config', 'skill', 'mcp', 'sandbox', 'mode']);
+
 export const knownSubcommands = new Set([
   'init',
   'session',

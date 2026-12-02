@@ -5,7 +5,7 @@ import { parseArgs } from 'node:util';
 import { contextExtensionRefPattern, modeSelectorPattern } from '@saturn-universe/protocol';
 import { workspaceRoot } from './client.js';
 import { AuthError, CliError, UsageError, exitCode, formatDiagnosticReference } from './cli-diagnostics.js';
-import { argumentsFor, execute, knownSubcommands } from './commands.js';
+import { argumentsFor, execute, knownSubcommands, settingsSubcommands } from './commands.js';
 import { helpTarget, requestedHelp } from './cli-help.js';
 import { attach } from './attach.js';
 import { sendHostCommand } from './host-command.js';
@@ -52,12 +52,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (argv[0] === 'config') {
-    await runFlagFirst(argv);
-    return;
-  }
-
-  if (argv[0] === 'skill' || argv[0] === 'mcp' || argv[0] === 'sandbox') {
+  if (head && settingsSubcommands.has(head)) {
     await runFlagFirst(argv);
     return;
   }
@@ -188,6 +183,14 @@ async function runFlagFirst(args: string[]): Promise<void> {
       ...stripped.rest.slice(1),
       ...(stripped.workspace ? ['--workspace', stripped.workspace] : []),
     ]);
+    return;
+  }
+  if (group === 'mode') {
+    const { runModeCommand } = await import('./mode-cli.js');
+    process.exitCode = await runModeCommand(
+      action === '--json' ? ['list', ...stripped.rest.slice(1)] : stripped.rest.slice(1),
+      await rootForGroup(),
+    );
     return;
   }
   if (stripped.rest[0] === 'skill') {

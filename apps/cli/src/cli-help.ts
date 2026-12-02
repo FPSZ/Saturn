@@ -61,6 +61,15 @@ const topics: Readonly<Record<string, HelpTopic>> = {
       remove: ['<name> [--scope user|project] [--json]', '移除技能。'],
     },
   },
+  mode: {
+    summary: '查看和管理 Mode 包',
+    actions: {
+      list: ['[--json]', '列出内置 Mode 和已安装的 Mode 包。'],
+      check: ['[path]', '离线检查指定目录或所有已安装的 Mode 包。'],
+      install: ['<local-dir> [--name <dir-name>] [--force]', '从本地目录检查并安装 Mode 包。'],
+      remove: ['<name>', '按目录名移除已安装的 Mode 包。'],
+    },
+  },
   sandbox: {
     summary: '查看和清理隔离环境',
     actions: {

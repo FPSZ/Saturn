@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { constants, type Stats } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { z } from 'zod';
 import { contextExtensionRefPattern, RuntimeError } from '@saturn-universe/core';
@@ -24,35 +25,62 @@ const toolNames = z
   .max(256)
   .refine((items) => new Set(items).size === items.length);
 
+const promptMode = z.enum(['append', 'replace']);
+const promptText = z.string().max(16384);
+const instructionsText = z.string().trim().min(1).max(16384);
+const rolePromptSectionShape = {
+  id: identifier.optional(),
+  priority: z.number().int().min(-1000).max(1000).optional(),
+  required: z.boolean().optional(),
+  mode: promptMode.optional(),
+};
+
 const promptOverrideSchema = z
-  .strictObject({
-    mode: z.enum(['append', 'replace']),
-    text: z.string().max(16384),
-  })
+  .strictObject({ mode: promptMode, text: promptText })
   .refine((value) => value.mode === 'replace' || value.text.trim().length > 0);
 
 const rolePromptSectionSchema = z
-  .strictObject({
-    id: identifier.optional(),
-    text: z.string().max(16384),
-    priority: z.number().int().min(-1000).max(1000).optional(),
-    required: z.boolean().optional(),
-    mode: z.enum(['append', 'replace']).optional(),
-  })
+  .strictObject({ ...rolePromptSectionShape, text: promptText })
   .refine((value) => (value.mode ?? 'append') === 'replace' || value.text.trim().length > 0);
 
+function promptRolesSchema<T extends z.ZodType>(section: T) {
+  return z.strictObject({
+    main: z.array(section).max(32).optional(),
+    planner: z.array(section).max(32).optional(),
+    worker: z.array(section).max(32).optional(),
+  });
+}
+
 const modePromptsSchema = z.strictObject({
-  instructions: z.string().trim().min(1).max(16384).optional(),
+  instructions: instructionsText.optional(),
   core: promptOverrideSchema.optional(),
   execution_policy: promptOverrideSchema.optional(),
-  roles: z
-    .strictObject({
-      main: z.array(rolePromptSectionSchema).max(32).optional(),
-      planner: z.array(rolePromptSectionSchema).max(32).optional(),
-      worker: z.array(rolePromptSectionSchema).max(32).optional(),
-    })
-    .optional(),
+  roles: promptRolesSchema(rolePromptSectionSchema).optional(),
 });
+
+const promptFile = z.string().min(1).max(1024);
+const bundleTextFields = { text: promptText.optional(), text_file: promptFile.optional() };
+const onePromptText = ({ text, text_file }: { text?: string | undefined; text_file?: string | undefined }) =>
+  (text === undefined) !== (text_file === undefined);
+const onePromptTextMessage = 'Specify exactly one of text or text_file';
+const bundlePromptOverride = z
+  .strictObject({ mode: promptMode, ...bundleTextFields })
+  .refine(onePromptText, onePromptTextMessage);
+const bundleRolePrompt = z
+  .strictObject({ ...rolePromptSectionShape, ...bundleTextFields })
+  .refine(onePromptText, onePromptTextMessage);
+const bundlePromptsSchema = z
+  .strictObject({
+    instructions: instructionsText.optional(),
+    instructions_file: promptFile.optional(),
+    core: bundlePromptOverride.optional(),
+    execution_policy: bundlePromptOverride.optional(),
+    roles: promptRolesSchema(bundleRolePrompt).optional(),
+  })
+  .refine(
+    ({ instructions, instructions_file }) => instructions === undefined || instructions_file === undefined,
+    'instructions and instructions_file are mutually exclusive',
+  );
 
 const modeToolFilterShape = {
   allowed_tools: toolNames.optional(),
@@ -175,50 +203,73 @@ const modeTeamSchema = z.strictObject({
 
 const modeLimitsSchema = z.strictObject(configuredRunBudgetShape());
 
-export const modeDefinitionSchema = z
-  .strictObject({
-    display_name: z.string().trim().min(1).max(200).optional(),
-    description: z.string().trim().min(1).max(1000).optional(),
-    instructions: z.string().trim().min(1).max(16384).optional(),
-    allowed_tools: toolNames.optional(),
-    denied_tools: toolNames.optional(),
-    prompts: modePromptsSchema.optional(),
-    tools: modeToolsSchema.optional(),
-    reasoning: z
-      .strictObject({
-        main_effort: modeReasoningEffort.optional(),
-        worker_effort: modeReasoningEffort.optional(),
-      })
-      .optional(),
-    plugins: modePluginsSchema.optional(),
-    sandbox: modeSandboxSchema.optional(),
-    team: modeTeamSchema.optional(),
-    limits: modeLimitsSchema.optional(),
-    retry: modeRetrySchema.optional(),
-    compaction: modeCompactionSchema.optional(),
-    max_active_challenges: z.number().int().min(1).optional(),
-    max_helpers_per_challenge: z.number().int().min(0).optional(),
-    per_challenge_wall_time_ms: unlimitedInt().optional(),
-    worker_soft_checkpoint_ms: unlimitedInt().optional(),
-    board_port: z.number().int().min(0).max(65535).optional(),
-    board_token: z.string().min(1).optional(),
-    board_public_host: z.string().min(1).optional(),
-    coordinator_poll_interval_ms: z.number().int().min(0).optional(),
-    auto_submit: z.boolean().optional(),
-    max_remote_instances: z.number().int().min(1).max(16).optional(),
-    instance_cooldown_ms: z.number().int().min(0).optional(),
-    auto_stop_on_solve: z.boolean().optional(),
-  })
-  .refine(
-    (value) =>
-      !(value.allowed_tools !== undefined && value.tools?.allowed_tools !== undefined) &&
-      !(value.denied_tools !== undefined && value.tools?.denied_tools !== undefined) &&
-      !(value.instructions !== undefined && value.prompts?.instructions !== undefined),
+const modeDefinitionShape = {
+  display_name: z.string().trim().min(1).max(200).optional(),
+  description: z.string().trim().min(1).max(1000).optional(),
+  instructions: instructionsText.optional(),
+  allowed_tools: toolNames.optional(),
+  denied_tools: toolNames.optional(),
+  prompts: modePromptsSchema.optional(),
+  tools: modeToolsSchema.optional(),
+  reasoning: z
+    .strictObject({
+      main_effort: modeReasoningEffort.optional(),
+      worker_effort: modeReasoningEffort.optional(),
+    })
+    .optional(),
+  plugins: modePluginsSchema.optional(),
+  sandbox: modeSandboxSchema.optional(),
+  team: modeTeamSchema.optional(),
+  limits: modeLimitsSchema.optional(),
+  retry: modeRetrySchema.optional(),
+  compaction: modeCompactionSchema.optional(),
+  max_active_challenges: z.number().int().min(1).optional(),
+  max_helpers_per_challenge: z.number().int().min(0).optional(),
+  per_challenge_wall_time_ms: unlimitedInt().optional(),
+  worker_soft_checkpoint_ms: unlimitedInt().optional(),
+  board_port: z.number().int().min(0).max(65535).optional(),
+  board_token: z.string().min(1).optional(),
+  board_public_host: z.string().min(1).optional(),
+  coordinator_poll_interval_ms: z.number().int().min(0).optional(),
+  auto_submit: z.boolean().optional(),
+  max_remote_instances: z.number().int().min(1).max(16).optional(),
+  instance_cooldown_ms: z.number().int().min(0).optional(),
+  auto_stop_on_solve: z.boolean().optional(),
+};
+
+type LegacyModeFields = Pick<z.output<typeof modeToolsSchema>, 'allowed_tools' | 'denied_tools'> & {
+  instructions?: string | undefined;
+  tools?: z.output<typeof modeToolsSchema> | undefined;
+  prompts?: { instructions?: string | undefined } | undefined;
+};
+
+function hasUniqueModeFields(value: LegacyModeFields) {
+  return (
+    !(value.allowed_tools !== undefined && value.tools?.allowed_tools !== undefined) &&
+    !(value.denied_tools !== undefined && value.tools?.denied_tools !== undefined) &&
+    !(value.instructions !== undefined && value.prompts?.instructions !== undefined)
   );
+}
+
+const uniqueModeFieldsMessage = 'Do not specify the same prompt or tool field at both levels';
+
+export const modeDefinitionSchema = z
+  .strictObject(modeDefinitionShape)
+  .refine(hasUniqueModeFields, uniqueModeFieldsMessage);
 
 export type RawModeDefinition = z.output<typeof modeDefinitionSchema>;
 
 export const modeDefinitionsSchema = z.record(ref, modeDefinitionSchema);
+export const bundleModeDefinitionsSchema = z.record(
+  ref,
+  z
+    .strictObject({ ...modeDefinitionShape, prompts: bundlePromptsSchema.optional() })
+    .refine(hasUniqueModeFields, uniqueModeFieldsMessage)
+    .refine(
+      ({ instructions, prompts }) => instructions === undefined || prompts?.instructions_file === undefined,
+      'instructions and instructions_file are mutually exclusive',
+    ),
+);
 export const skillDefinitionsSchema = z.record(
   ref,
   z.strictObject({ path: resourceName, resources: z.array(resourceName).max(16).optional() }),
@@ -320,13 +371,15 @@ function skillInstructions(manifest: string): string {
   return body.trim();
 }
 
-async function readText(file: string, remaining: number): Promise<string> {
+export async function readText(file: string, remaining: number, expected?: Stats): Promise<string> {
   try {
-    const handle = await open(file, 'r');
+    const flags = expected && process.platform !== 'win32' ? constants.O_RDONLY | constants.O_NOFOLLOW : 'r';
+    const handle = await open(file, flags);
     try {
       const limit = Math.min(maxFileBytes, remaining);
       const info = await handle.stat();
       if (!info.isFile() || info.nlink !== 1 || info.size > limit) throw invalid();
+      if (expected && (expected.dev !== info.dev || expected.ino !== info.ino)) throw invalid();
       const data = await readFileWindow(handle, 0, limit + 1);
       if (data.length > limit) throw invalid();
       const text = new TextDecoder('utf-8', { fatal: true }).decode(data);
