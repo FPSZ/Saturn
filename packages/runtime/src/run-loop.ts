@@ -246,7 +246,8 @@ export function createRunLoop(
     };
     if (worker.stopRequest)
       return { status: 'accepted', message: `Stop already requested for worker "${memberId}".` };
-    if (!wake || !controller || worker.status !== 'running' || !worker.turnId) return inactive;
+    if (!wake || !worker.turnId) return inactive;
+    if (worker.status !== 'paused' && (worker.status !== 'running' || !controller)) return inactive;
 
     const { workspaceId, sessionId, runId } = await d.environment
       .load(caller.runId)
@@ -281,10 +282,15 @@ export function createRunLoop(
       if (latest && isFinishedWorker(latest)) return endedMember(memberId);
       if (latest?.stopRequest)
         return { status: 'accepted', message: `Stop already requested for worker "${memberId}".` };
-      if (latest?.status !== 'running' || (await d.state.run(runId)).status !== 'running') return inactive;
+      if (
+        !latest ||
+        !['running', 'paused'].includes(latest.status) ||
+        (await d.state.run(runId)).status !== 'running'
+      )
+        return inactive;
       throw error;
     }
-    controller.abort(workerStopReason);
+    controller?.abort(workerStopReason);
     wake.target.dispatchEvent(new Event('wake'));
     return {
       status: 'accepted',
