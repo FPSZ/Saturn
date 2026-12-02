@@ -226,6 +226,11 @@ describe('real worker SQLite commits', () => {
           UPDATE events SET payload_json=(SELECT d.payload_json FROM events_decoded d WHERE d.position=events.position);
           DROP VIEW events_decoded;
           DROP TABLE blobs;
+          DROP VIEW session_messages_decoded;
+          DROP VIEW model_requests_decoded;
+          DROP VIEW tool_calls_decoded;
+          DROP VIEW tool_executions_decoded;
+          DROP TABLE projection_payload_sources;
           UPDATE checkpoints SET snapshot_json=saturn_unpack_json(snapshot_json);
           DELETE FROM schema_migrations WHERE version>=3;`);
         db.exec(guard);

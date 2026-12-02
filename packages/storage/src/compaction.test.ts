@@ -657,14 +657,17 @@ describe('storage & projection compaction regression', () => {
           expect(block.maxOutputTokens).toBe(1024);
         }
 
-        const modelReqRows = db.prepare('SELECT request_json FROM model_requests').all() as {
-          request_json: string;
-        }[];
+        const modelReqRows = db
+          .prepare(
+            'SELECT m.request_json,d.request_json AS decoded FROM model_requests m JOIN model_requests_decoded d USING(generation,request_id)',
+          )
+          .all() as { decoded: string; request_json: string }[];
         expect(modelReqRows).toHaveLength(steps);
+        expect(modelReqRows.some((row) => row.request_json.startsWith('['))).toBe(true);
         let modelReqBytes = 0;
         for (const row of modelReqRows) {
           modelReqBytes += Buffer.byteLength(row.request_json, 'utf8');
-          const parsed = JSON.parse(unpackStoredJson(row.request_json));
+          const parsed = JSON.parse(row.decoded);
           expect(parsed.messages).toBeUndefined();
           expect(parsed.tools).toBeUndefined();
           expect(parsed.responses.fullInput).toBeUndefined();

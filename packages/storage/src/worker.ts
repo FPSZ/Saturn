@@ -1,4 +1,5 @@
 import { storeEventPayload } from './event-payload.js';
+import { indexProjectionPayloads } from './projection-payload.js';
 import { parentPort, workerData } from 'node:worker_threads';
 import { existsSync } from 'node:fs';
 import { copyFile, mkdtemp, mkdir, rename, rm } from 'node:fs/promises';
@@ -561,6 +562,7 @@ function insertEvent(e: RuntimeEvent): void {
     JSON.stringify(e.metadata.actor),
     storeEventPayload(db, JSON.stringify(e.payload)),
   );
+  indexProjectionPayloads(db, BigInt(e.position), e.type, e.payload);
 }
 function eventFromRow(row: Row): RuntimeEvent {
   if (row.envelope_version !== 1n || row.event_version !== 1n)

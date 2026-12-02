@@ -1,4 +1,4 @@
-import { packStoredJson } from './stored-json.js';
+import { storeProjectionPayload } from './projection-payload.js';
 import type { ProjectionState, ProjectionChanges, ProjectionCollection } from '@saturn-universe/projections';
 import { coreProjectionName, coreProjectionVersion } from '@saturn-universe/projections';
 import type { Database, SqlValue, Statement } from './driver.js';
@@ -24,6 +24,10 @@ export function writeProjectionRows(
   }
   const put = (table: string, columns: Record<string, SqlValue>) =>
     upsert(db, statements, table, { generation, ...columns });
+  const packedJson = (value: unknown) => {
+    const text = json(value);
+    return text === null ? null : storeProjectionPayload(db, text);
+  };
   for (const w of rows('workspaces'))
     put('workspaces', { workspace_id: w.id, root_uri: w.rootUri, status: w.status, created_at: w.createdAt });
   for (const a of rows('agents'))
@@ -147,7 +151,7 @@ export function writeProjectionRows(
       order_part: item.orderPart,
       active: Number(item.active),
       superseded_by: item.supersededBy ?? null,
-      message_json: packStoredJson(JSON.stringify(m)),
+      message_json: storeProjectionPayload(db, JSON.stringify(m)),
     });
   }
   for (const c of rows('calls')) {
@@ -162,7 +166,7 @@ export function writeProjectionRows(
       execution_key: c.executionKey,
       policy_version: c.policyVersion,
       status: c.status,
-      call_json: JSON.stringify(c.call),
+      call_json: storeProjectionPayload(db, JSON.stringify(c.call)),
       definition_json: packedJson(c.definition),
       result_message_id:
         resultIds.get(c.call.id) ??
@@ -210,7 +214,7 @@ export function writeProjectionRows(
       turn_id: m.request.turnId,
       step_id: m.stepId,
       status: m.status,
-      request_json: packStoredJson(JSON.stringify(m.request)),
+      request_json: storeProjectionPayload(db, JSON.stringify(m.request)),
       response_json: packedJson(m.response),
       assistant_message_id: m.assistantMessageId ?? null,
       failure_json: json(m.failure),
@@ -228,10 +232,6 @@ export function writeProjectionRows(
       last_position: BigInt(s.streamPositions[scope_key]!),
     });
   }
-}
-function packedJson(value: unknown): string | null {
-  const text = json(value);
-  return text === null ? null : packStoredJson(text);
 }
 function json(value: unknown): string | null {
   return value === undefined || value === null ? null : JSON.stringify(value);

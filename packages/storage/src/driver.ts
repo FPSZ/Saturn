@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import { decodeEventPayload } from './event-payload.js';
+import { decodeProjectionPayload } from './projection-payload.js';
 import { packStoredJson, unpackStoredJson } from './stored-json.js';
 
 export type Row = Record<string, string | number | bigint | null>;
@@ -35,5 +36,6 @@ export class Sqlite extends NativeSqlite {
     this.function('saturn_pack_json', { deterministic: true }, packStoredJson);
     this.function('saturn_unpack_json', { deterministic: true }, unpackStoredJson);
     this.function('saturn_decode_event', { deterministic: true }, decodeEventPayload);
+    this.function('saturn_decode_projection', { deterministic: true }, decodeProjectionPayload);
   }
 }

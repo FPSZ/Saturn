@@ -639,7 +639,7 @@ const visibleHistory = `(
     WHERE json_extract(p.value,'$.type')='text' AND trim(json_extract(p.value,'$.text'), char(9,10,13,32))!=''
   )) OR
   (e.event_type='tool.call.settled' AND EXISTS (
-    SELECT 1 FROM tool_calls tc WHERE tc.generation=? AND tc.tool_call_id=json_extract(e.payload_json,'$.message.result.toolCallId')
+    SELECT 1 FROM tool_calls_decoded tc WHERE tc.generation=? AND tc.tool_call_id=json_extract(e.payload_json,'$.message.result.toolCallId')
       AND json_extract(tc.call_json,'$.toolName') IN (${[...blockHistoryTools].map((name) => `'${name}'`).join(',')})
   )) OR
   (e.event_type IN ('model.responded', 'model.failed') AND (

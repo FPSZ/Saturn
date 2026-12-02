@@ -3,6 +3,7 @@ import type { Database } from './driver.js';
 import { storeEventPayload } from './event-payload.js';
 import { unpackStoredJson } from './stored-json.js';
 import { canonicalDigest } from './integrity.js';
+import { migrateProjectionPayloads, projectionPayloadMigration } from './projection-payload.js';
 import { migration } from './migration.js';
 import { teamProjectionMigration } from './team-migration.js';
 
@@ -48,6 +49,7 @@ const schemaLedger = (
     [2, teamProjectionMigration],
     [3, packedJsonMigration],
     [4, eventPayloadMigration],
+    [5, projectionPayloadMigration],
   ] as const
 ).map(([version, sql]) => ({
   version,
@@ -82,6 +84,7 @@ export function initializeDatabaseSchema(database: Database) {
   for (const { version, sql } of pending) {
     database.exec(sql);
     if (version === 4) migrateEventPayloads(database);
+    if (version === 5) migrateProjectionPayloads(database);
   }
   const record = database.prepare(
     'INSERT INTO schema_migrations (version,checksum,applied_at) VALUES(?,?,?)',
