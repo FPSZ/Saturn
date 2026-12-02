@@ -1,9 +1,7 @@
 import { createHash } from 'node:crypto';
-import { RuntimeError } from '@saturn-universe/core';
 import type { Database, Statement } from './driver.js';
-import { compressStoredJson, decompressStoredJson, largeJsonBytes, unpackStoredJson } from './stored-json.js';
+import { compressStoredJson, eventBlobPrefix, largeJsonBytes } from './stored-json.js';
 
-const prefix = '"sha256:';
 const statements = new WeakMap<Database, { find: Statement; insert: Statement }>();
 
 export function storeEventPayload(db: Database, text: string): string {
@@ -19,14 +17,5 @@ export function storeEventPayload(db: Database, text: string): string {
     statements.set(db, queries);
   }
   if (!queries.find.get(hash)) queries.insert.run(hash, compressStoredJson(input));
-  return prefix + hash.toString('hex') + '"';
-}
-
-export function decodeEventPayload(text: string, compressed: Buffer | null): string {
-  if (!text.startsWith(prefix)) return unpackStoredJson(text);
-  if (!compressed) throw new RuntimeError('CORRUPT_DATABASE', 'missing event payload blob');
-  const bytes = decompressStoredJson(compressed);
-  if (prefix + createHash('sha256').update(bytes).digest('hex') + '"' !== text)
-    throw new RuntimeError('CORRUPT_DATABASE', 'event payload blob digest mismatch');
-  return bytes.toString('utf8');
+  return eventBlobPrefix + hash.toString('hex') + '"';
 }

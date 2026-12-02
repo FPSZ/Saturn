@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
-import { RuntimeError } from '@saturn-universe/core';
 import type { Database, Statement } from './driver.js';
-import { largeJsonBytes, packStoredJson, unpackStoredJson } from './stored-json.js';
+import { largeJsonBytes, packStoredJson, unpackStoredJson, valueAtPath } from './stored-json.js';
 
 const sourcePaths: Record<string, readonly (readonly string[])[] | undefined> = {
   'message.user.added': [['message']],
@@ -16,15 +15,6 @@ const sourcePaths: Record<string, readonly (readonly string[])[] | undefined> = 
   'tool.call.outcome_unknown': [[]],
   'tool.call.reconciled': [[], ['decision', 'result']],
 };
-
-function valueAtPath(payload: unknown, path: readonly string[]): unknown {
-  let value = payload;
-  for (const key of path) {
-    if (typeof value !== 'object' || value === null || !Object.hasOwn(value, key)) return undefined;
-    value = (value as Record<string, unknown>)[key];
-  }
-  return value;
-}
 
 function jsonDigest(text: string): Buffer {
   return createHash('sha256').update(text).digest();
@@ -75,17 +65,6 @@ export function storeProjectionPayload(db: Database, text: string): string {
     if (original === text) return JSON.stringify([String(parent.position), ...path]);
   }
   return packStoredJson(text);
-}
-
-export function decodeProjectionPayload(text: string | null, parent: string | null): string | null {
-  if (text === null) return null;
-  if (!text.startsWith('[')) return unpackStoredJson(text);
-  if (parent === null) throw new RuntimeError('CORRUPT_DATABASE', 'missing projection payload event');
-  const [, ...path] = JSON.parse(text) as string[];
-  if (!path.length) return parent;
-  const result = valueAtPath(JSON.parse(parent), path);
-  if (result === undefined) throw new RuntimeError('CORRUPT_DATABASE', 'missing projection payload path');
-  return JSON.stringify(result);
 }
 
 const projectionColumns = [

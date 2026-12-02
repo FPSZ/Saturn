@@ -1,7 +1,10 @@
 import { createRequire } from 'node:module';
-import { decodeEventPayload } from './event-payload.js';
-import { decodeProjectionPayload } from './projection-payload.js';
-import { packStoredJson, unpackStoredJson } from './stored-json.js';
+import {
+  decodeEventPayload,
+  decodeProjectionPayload,
+  packStoredJson,
+  unpackStoredJson,
+} from './stored-json.js';
 
 export type Row = Record<string, string | number | bigint | null>;
 export type SqlValue = string | number | bigint | Buffer | null;
