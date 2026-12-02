@@ -27,6 +27,52 @@ A `ModeDefinition` controls these layers:
 
 ## 2. `ModeDefinition` & TOML Schema Reference
 
+### Mode Bundle v1
+
+A bundle can declare one or more Mode refs in a single `mode.toml`. Put the prompts, plugins, and Skills the bundle uses alongside that manifest.
+
+```text
+code-audit/
+  mode.toml
+  prompts/
+    instructions.md
+    core.md
+    worker.md
+  plugin/
+    index.mjs
+  skills/
+    review/
+      SKILL.md
+```
+
+```toml
+[bundle]
+schema_version = 1
+name = "code-audit"
+version = "1.0.0"
+min_saturn_version = "0.1.2-dev.14"
+license = "AGPL-3.0-only"
+homepage = "https://example.com/code-audit"
+description = "Static review and reporting"
+
+[modes."code-audit@1".prompts]
+instructions_file = "prompts/instructions.md"
+
+[modes."code-audit@1".prompts.core]
+mode = "append"
+text_file = "prompts/core.md"
+
+[[modes."code-audit@1".prompts.roles.worker]]
+id = "review-worker"
+text_file = "prompts/worker.md"
+```
+
+`[bundle]` and all its fields are optional. `schema_version` accepts `1`, `name` uses 1–64 lowercase ASCII letters, digits, dots, underscores, or hyphens and starts with a letter or digit. `version` and `min_saturn_version` use SemVer, including prereleases. Saturn reports a configuration error if it is older than the required version. `license`, `homepage`, and `description` are strings. Existing manifests with inline prompts and the legacy top-level `version = 1` remain supported.
+
+`instructions_file` replaces `instructions`. `text_file` replaces `text` in `prompts.core`, `prompts.execution_policy`, and the `main`, `planner`, and `worker` prompt arrays. Choose one field in each section. Paths are relative to `mode.toml` and must point to regular `.md` files inside the bundle. Each file can contain up to 16 KiB of valid UTF-8 without NUL bytes. Use inline `instructions` and `text` for local `config.toml` overrides.
+
+### Mode fields
+
 Custom Modes are declared under `[modes."<name>@<version>"]` (validated by `modeDefinitionSchema` in `apps/runtime-host/src/context-extensions.ts`):
 
 ```toml
@@ -309,10 +355,13 @@ Modes can combine three complementary Skill mechanisms:
 
 ### Local Registration & Launch
 
-1. Save `[modes."code-audit@1"]` to `$SATURN_HOME/modes/code-audit/mode.toml` with its `plugin/` directory. Put bundled Agent Skills under `skills/<skill-name>/SKILL.md` in the same directory so the Host discovers them when this Mode is active.
-2. Validate your configuration:
+1. Create a starter with `pnpm mode:create code-audit` from the Saturn repository, then edit the bundle under `modes/code-audit/`. Put each bundled Skill in `skills/<skill-name>/SKILL.md` with `name` and `description` frontmatter and a Markdown body.
+2. Check and install the bundle, then verify it appears in the list.
    ```bash
-   saturn config check
+   saturn mode check ./modes/code-audit
+   saturn mode install ./modes/code-audit
+   saturn mode list --json
+   saturn mode check
    ```
 3. Build any custom sandbox image if using `docker`/`gvisor`/`sysbox`, then launch:
    ```bash
@@ -322,6 +371,10 @@ Modes can combine three complementary Skill mechanisms:
    ```bash
    saturn status --json
    ```
+
+`saturn mode list` shows the built-in refs and each installed bundle's directory name, version, refs, and Skills. `saturn mode check [path]` checks manifests, prompts, plugin entry paths, and Skills offline. It reports warnings separately from validation errors. With no path it scans installed bundles.
+
+`saturn mode install <local-dir> [--name <dir-name>] [--force]` validates the local bundle and prints its refs, plugin entries, and sandbox backends before copying it. The target name comes from `--name`, then `bundle.name`, then the source directory name. Use `--force` to replace an existing bundle. The copy excludes `.git`, `node_modules`, `.saturn`, `.tmp`, and `.env` files. `saturn mode remove <name>` removes the bundle by its installed directory name. Both commands leave `$SATURN_HOME/config.toml` intact.
 
 ### Automated Testing
 

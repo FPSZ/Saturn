@@ -228,13 +228,13 @@ function firstFallbackDescription(body: string): string {
   return 'Agent skill.';
 }
 
-function parseSkillMetadata(markdown: string): { frontmatter: Record<string, string>; description: string } {
+function parseSkillMetadata(markdown: string) {
   const { body, frontmatter: block } = splitSkillMarkdown(markdown);
   const frontmatter = parseSkillFrontmatterLines(block?.lines ?? []);
   const description = (frontmatter.description?.trim() || firstFallbackDescription(body))
     .replace(/\s+/g, ' ')
     .trim();
-  return { frontmatter, description };
+  return { frontmatter, description, body };
 }
 
 async function listSubtreeFiles(skillRootReal: string, subdirName: string): Promise<string[]> {
@@ -316,7 +316,10 @@ async function listTopLevelSiblingFiles(skillRootReal: string): Promise<string[]
   return siblings;
 }
 
-export async function inspectSkillDirectory(skillDir: string): Promise<{
+export async function inspectSkillDirectory(
+  skillDir: string,
+  { requireManifest = false } = {},
+): Promise<{
   readonly name: string;
   readonly description: string;
   readonly rootDir: string;
@@ -338,11 +341,16 @@ export async function inspectSkillDirectory(skillDir: string): Promise<{
   if (!mdInfo.isFile()) {
     throw new Error(`Missing SKILL.md in ${skillDir}`);
   }
-  const markdown = await readFile(skillMdReal, 'utf8');
+  const markdown = requireManifest
+    ? new TextDecoder('utf-8', { fatal: true }).decode(await readFile(skillMdReal))
+    : await readFile(skillMdReal, 'utf8');
   if (markdown.includes('\0')) {
     throw new Error(`SKILL.md contains invalid null bytes in ${skillDir}`);
   }
-  const { frontmatter, description } = parseSkillMetadata(markdown);
+  const { frontmatter, description, body } = parseSkillMetadata(markdown);
+  if (requireManifest && (!frontmatter.name?.trim() || !frontmatter.description?.trim() || !body.trim())) {
+    throw new Error('SKILL.md requires name and description frontmatter and a Markdown body.');
+  }
   const name = frontmatter.name?.trim() || path.basename(skillDir);
   if (!skillNamePattern.test(name)) {
     throw new Error(`Invalid skill name "${name}" in ${skillMdPath}`);

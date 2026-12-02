@@ -1,0 +1,209 @@
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { runModeCommand } from './mode-cli.js';
+
+const execFileAsync = promisify(execFile);
+const cli = new URL('../dist/index.js', import.meta.url);
+const manifest = `
+[bundle]
+schema_version = 1
+name = "review-bundle"
+version = "1.2.3"
+
+[modes."review@1".prompts]
+instructions_file = "prompts/instructions.md"
+
+[modes."review@1".sandbox]
+backend = "host"
+
+[modes."review@1".tools]
+process_manager = true
+
+[modes."review@1".tools.roles.worker]
+denied_tools = ["start_process"]
+
+[modes."review@1".plugins.local]
+entry = "./plugin/index.mjs"
+
+[modes."second@1"]
+display_name = "Second Mode"
+`;
+const originalConfig = 'version = 1\n# User configuration\n';
+
+let workdir: string;
+let home: string;
+
+beforeEach(async () => {
+  workdir = await mkdtemp(path.join(os.tmpdir(), 'saturn-mode-cli-'));
+  home = path.join(workdir, 'home');
+  await mkdir(home);
+  await writeFile(path.join(home, 'config.toml'), originalConfig);
+});
+
+afterEach(async () => {
+  await rm(workdir, { recursive: true, force: true });
+});
+
+async function run(...args: string[]) {
+  let stdout = '';
+  let stderr = '';
+  const output = vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+    stdout += String(chunk);
+    return true;
+  });
+  const diagnostic = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+    stderr += String(chunk);
+    return true;
+  });
+  try {
+    const code = await runModeCommand(args, workdir, { SATURN_HOME: home });
+    return { code, stdout, stderr };
+  } finally {
+    output.mockRestore();
+    diagnostic.mockRestore();
+  }
+}
+
+async function write(relative: string, text: string) {
+  const filename = path.join(workdir, relative);
+  await mkdir(path.dirname(filename), { recursive: true });
+  await writeFile(filename, text);
+}
+
+async function bundle(directory: string, modeToml = manifest) {
+  await write(`${directory}/mode.toml`, modeToml);
+  await write(`${directory}/prompts/instructions.md`, '# Review instructions\n');
+  await write(`${directory}/plugin/index.mjs`, 'throw new Error("Static checks must never import plugins");');
+  await write(
+    `${directory}/skills/review/SKILL.md`,
+    '---\nname: review\ndescription: Review changes\n---\nInspect the changes.\n',
+  );
+}
+
+it('lists built-ins and installed bundles through the CLI with version, Mode refs, and Skills', async () => {
+  await bundle('home/modes/installed-name');
+  await mkdir(path.join(home, 'modes', 'no-manifest'));
+  const { stdout } = await execFileAsync(process.execPath, [fileURLToPath(cli), 'mode', 'list', '--json'], {
+    cwd: workdir,
+    env: { ...process.env, SATURN_HOME: home },
+    windowsHide: true,
+  });
+  expect(JSON.parse(stdout)).toEqual({
+    ok: true,
+    builtins: ['default@1', 'ctf@1'],
+    bundles: [
+      {
+        directory: 'installed-name',
+        version: '1.2.3',
+        modeRefs: ['review@1', 'second@1'],
+        skills: ['review'],
+      },
+    ],
+    errors: [],
+  });
+  expect((await run('list')).stdout).toContain('[bundle] installed-name');
+});
+
+it('checks installed and local bundles offline and reports a non-blocking run_process warning', async () => {
+  await bundle('home/modes/installed');
+  await bundle('source', manifest.replace('["start_process"]', '["start_process", "run_process"]'));
+  const installed = await run('check');
+  expect(installed).toMatchObject({
+    code: 0,
+    stdout: expect.stringContaining('OK installed'),
+    stderr: expect.stringMatching(/Warning: .*worker.*start_process.*run_process/),
+  });
+  expect(await run('check', 'source')).toMatchObject({
+    code: 0,
+    stdout: expect.stringContaining('OK source'),
+    stderr: '',
+  });
+});
+
+it.each([
+  ['prompts/instructions.md', 'prompts/missing.md', 'instructions_file'],
+  ['./plugin/index.mjs', './plugin/missing.mjs', 'plugins.local.entry'],
+  ['schema_version = 1', 'schema_version = 2', 'bundle.schema_version'],
+  ['schema_version = 1', 'min_saturn_version = "0.1.2-dev.99"', 'Upgrade Saturn'],
+  ['process_manager = true', 'process_manager = "yes"', 'tools.process_manager'],
+])('reports from the CLI when %s becomes %s', async (from, to, error) => {
+  await bundle('source', manifest.replace(from, to));
+  expect(await run('check', 'source')).toMatchObject({ code: 1, stderr: expect.stringContaining(error) });
+});
+
+it('rejects an invalid Skill manifest', async () => {
+  await bundle('source');
+  await write('source/skills/review/SKILL.md', '---\nname: review\n---\nNo description.\n');
+  expect(await run('check', 'source')).toMatchObject({
+    code: 1,
+    stderr: expect.stringContaining('skills/review/SKILL.md'),
+  });
+});
+
+it('checks, installs, replaces, and recognizes an in-place installation', async () => {
+  await bundle('source');
+  for (const excluded of ['.git', 'node_modules', '.saturn', '.tmp']) {
+    await write(`source/${excluded}/ignored`, 'omit');
+  }
+  const installed = await run('install', 'source');
+  expect(installed).toMatchObject({
+    code: 0,
+    stdout: expect.stringMatching(/review@1.*plugins: local=\.\/plugin\/index\.mjs.*sandbox\.backend: host/),
+  });
+  const target = path.join(home, 'modes', 'review-bundle');
+  expect((await readdir(target)).sort()).toEqual(['mode.toml', 'plugin', 'prompts', 'skills']);
+  await write('source/prompts/instructions.md', '# Updated instructions\n');
+  expect(await run('install', 'source')).toMatchObject({
+    code: 1,
+    stderr: expect.stringContaining('--force'),
+  });
+  expect(await run('install', 'source', '--force')).toMatchObject({ code: 0 });
+  expect(await run('install', target, '--force')).toMatchObject({
+    code: 0,
+    stdout: expect.stringContaining('Checked existing Mode bundle'),
+  });
+  expect(await readFile(path.join(target, 'prompts', 'instructions.md'), 'utf8')).toBe(
+    '# Updated instructions\n',
+  );
+  expect(await run('install', 'source', '--name', 'Local-copy')).toMatchObject({ code: 0 });
+  expect(await readdir(path.join(home, 'modes'))).toEqual(
+    expect.arrayContaining(['Local-copy', 'review-bundle']),
+  );
+  expect(await readFile(path.join(home, 'config.toml'), 'utf8')).toBe(originalConfig);
+});
+
+it('rejects a bad install before changing modes and preserves an existing bundle on failed force', async () => {
+  await bundle('bad', manifest.replace('prompts/instructions.md', '../outside.md'));
+  expect(await run('install', 'bad')).toMatchObject({
+    code: 1,
+    stderr: expect.stringContaining('instructions_file'),
+  });
+  expect(await readdir(home)).toEqual(['config.toml']);
+  await bundle('home/modes/review-bundle');
+  expect(await run('install', 'bad', '--force')).toMatchObject({ code: 1 });
+  expect(await readFile(path.join(home, 'modes', 'review-bundle', 'mode.toml'), 'utf8')).toBe(manifest);
+});
+
+it('removes a bundle safely and rejects traversal and linked destinations', async () => {
+  await bundle('home/modes/installed');
+  await bundle('outside');
+  await symlink(path.join(workdir, 'outside'), path.join(home, 'modes', 'linked'), 'junction');
+  expect(await run('remove', '../outside')).toMatchObject({
+    code: 1,
+    stderr: expect.stringContaining('Invalid Mode directory name'),
+  });
+  expect(await run('remove', 'linked')).toMatchObject({ code: 1, stderr: expect.stringContaining('linked') });
+  expect(await run('install', 'outside', '--name', 'linked', '--force')).toMatchObject({ code: 1 });
+  expect(await run('remove', 'installed')).toMatchObject({
+    code: 0,
+    stdout: expect.stringContaining('Removed Mode bundle'),
+  });
+  expect(await readdir(path.join(home, 'modes'))).toEqual(['linked']);
+  expect(await readFile(path.join(workdir, 'outside', 'mode.toml'), 'utf8')).toBe(manifest);
+  expect(await readFile(path.join(home, 'config.toml'), 'utf8')).toBe(originalConfig);
+});
