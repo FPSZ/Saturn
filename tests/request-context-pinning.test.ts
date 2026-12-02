@@ -504,17 +504,18 @@ const hasOutput = (body: Record<string, unknown>, id: string) =>
 // SHA-256 of the instructions and tools JSON values captured over HTTP.
 const coreInstructions = '150df82393975982e2ddf1943bb6afa8a16df58bcff1478d1f7443cf61d4886c';
 const workerInstructions = 'a6bb05e035d211bbc897aad38aa55f20bd822dba2f909eeb5c49be2ff75645d7';
-const v6Tools = 'ba1ae9ffe70208565dd0d06401d5648899171bc3f855f876e6f448e8c2cb539b';
+// The main tool hashes include the worker Mode selector and the generic workSubpath description.
+const v6Tools = '18f3c013514b8131d9210c2e9e8f11f224ce7e347c75ac60803664c1daea5049';
 const workerTools = 'b22bb705ae2a79a0fed68be67496a958f5696838772aa23161e903d5f004f190';
-const previousV6Tools = {
-  main: '1230053c89444d7a7227c15d2633575d8e06123db5f4ab8d609be57c1491fc3c',
+const normalizedV6Tools = {
+  main: '3e172f64f473c882e09bb986701be62865de85fe40024a3eaa1e2cf74d78c7f9',
   worker: 'f5537fa19e501585309fea62ce5c721bc32f7bd2495d5b8a8d0bd7eb37a0cc12',
 };
 const plannerInstructions = 'e11e264d2e707b9923b1f21264622e4b9e2eea4f64c889882c653eca6be1634d';
 const plannerTools = 'd4caea34281002ccc57a8a2aab4aac35a010d5a8ae344e2c71aa625783662172';
 const mcpInstructions = 'cd2c0efacd7f44d9247c993388205240d3ea848d4bb287cd1d3c8194068f6a3e';
-const mcpTools = '8fbe605721af68a1b4e122ceda6f35fa7f50accd70d4a5c30e5677b503cedb81';
-const previousMcpTools = '77bf985162d9618cbe6710e80138d74df73a55348792c3bd3cdae481d5bb82ff';
+const mcpTools = '3c14502d56feb28b82623a757f15435c7047f796fa38f1544b04bba34bd98adb';
+const normalizedMcpTools = '7ae94e8119d0412e4029bd9af881e8c38860cec5bd3f52ccd890a2832d451048';
 const toolTurn = [
   'user',
   'user function_call function_call_output',
@@ -679,7 +680,7 @@ it.each(['single', 'team', 'planner', 'mcp'] as const)(
             expect(args.maxItems).toBe(128);
             args.maxItems = 32;
           }
-          expect(bytes(JSON.stringify(restored))).toBe(previousV6Tools[role]);
+          expect(bytes(JSON.stringify(restored))).toBe(normalizedV6Tools[role]);
         }
         if (mode === 'mcp') {
           const restored = structuredClone(toolsOf(body));
@@ -690,7 +691,7 @@ it.each(['single', 'team', 'planner', 'mcp'] as const)(
           expect(task.maxLength).toBe(8000);
           wait.maximum = 1000;
           task.maxLength = 4000;
-          expect(bytes(JSON.stringify(restored))).toBe(previousMcpTools);
+          expect(bytes(JSON.stringify(restored))).toBe(normalizedMcpTools);
         }
         const sections = String(body.instructions).split('\n\n');
         expect(sections.slice(0, 2)).toEqual(staticCore);
