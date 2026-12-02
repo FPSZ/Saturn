@@ -38,6 +38,7 @@ export const knownSubcommands = new Set([
   'reconcile',
   'approval',
   'status',
+  'doctor',
   'shutdown',
   'help',
 ]);

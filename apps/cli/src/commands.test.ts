@@ -1,6 +1,10 @@
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import type { HostCommandResults } from '@saturn-universe/protocol';
 import { beforeEach, expect, expectTypeOf, it, vi } from 'vitest';
 import { CliError } from './cli-diagnostics.js';
@@ -14,6 +18,26 @@ vi.mock('./client.js', async (original) => ({
   ...(await original<typeof import('./client.js')>()),
   request: vi.fn(),
 }));
+
+it.each(['--version', '-v'])(
+  'prints the package version for saturn %s without creating state',
+  async (flag) => {
+    const cwd = await mkdtemp(path.join(os.tmpdir(), 'saturn-version-'));
+    try {
+      const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+      const cli = fileURLToPath(new URL('../dist/index.js', import.meta.url));
+      const result = await promisify(execFile)(process.execPath, [cli, flag], {
+        cwd,
+        env: { ...process.env, SATURN_HOME: path.join(cwd, 'home') },
+        windowsHide: true,
+      });
+      expect(result).toEqual({ stdout: manifest.version + '\n', stderr: '' });
+      expect(await readdir(cwd)).toEqual([]);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  },
+);
 
 const mockedRequest = vi.mocked(request);
 const runId = 'run-1';

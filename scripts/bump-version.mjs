@@ -25,7 +25,6 @@ const updates = manifests.map((file) => {
 for (const [file, fields] of [
   ['plugins/saturn-plugin-ctf/index.mjs', [/^(  version: )'[^']+'(,)$/gm, /^(  sdkVersion: )'[^']+'(,)$/gm]],
   ['packages/plugin-sdk/src/index.ts', [/^(export const SATURN_PLUGIN_SDK_VERSION = )'[^']+'(;)$/gm]],
-  ['apps/cli/src/renderer.ts', [/^(const SATURN_CLI_VERSION = )'[^']+'(;)$/gm]],
 ]) {
   const filename = path.join(root, file);
   let content = readFileSync(filename, 'utf8');

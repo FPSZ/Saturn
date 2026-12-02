@@ -1,6 +1,8 @@
+import { execFile } from 'node:child_process';
 import { cp, lstat, mkdir, mkdtemp, readdir, readlink, realpath, rename, rm, rmdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { parseArgs } from 'node:util';
+import { parseArgs, promisify } from 'node:util';
 import {
   inspectSkillDirectory,
   isInsideSkillDir,
@@ -25,6 +27,9 @@ interface ModeBundleSummary {
 
 const excludedNames = new Set(['.git', 'node_modules', '.saturn', '.tmp']);
 const portableDirectoryName = new RegExp(modeBundleNamePattern.source, 'i');
+const gitUrl = /^(?:https?|ssh|file):\/\//i;
+const gitScpUrl = /^git@(?:\[[^\]]+\]|[^:/\s]+):(.+)$/;
+const execFileAsync = promisify(execFile);
 
 function missing(error: unknown) {
   return (error as NodeJS.ErrnoException).code === 'ENOENT';
@@ -130,6 +135,21 @@ async function checkModeBundle(directory: string, legacy = false) {
 
 type ModeCheck = Awaited<ReturnType<typeof checkModeBundle>>;
 
+export async function* checkModePackages(env: NodeJS.ProcessEnv, explicitDirectory?: string) {
+  const directories = await userModeDirectories(env);
+  for (const directory of explicitDirectory ? [explicitDirectory] : directories) {
+    try {
+      const canonical = await realpath(directory);
+      if (!explicitDirectory && !(await lstatIfPresent(path.join(canonical, 'mode.toml')))) continue;
+      const installed =
+        !explicitDirectory || directories.some((entry) => path.relative(entry, canonical) === '');
+      yield { ok: true as const, directory, check: await checkModeBundle(canonical, installed) };
+    } catch (error) {
+      yield { ok: false as const, directory, error };
+    }
+  }
+}
+
 function directoryName(name: string) {
   if (
     !portableDirectoryName.test(name) ||
@@ -209,7 +229,12 @@ async function copyModeTree(source: string, destination: string) {
 
 async function installModeBundle(
   source: string,
-  options: { name?: string | undefined; force?: boolean | undefined; env: NodeJS.ProcessEnv },
+  options: {
+    name?: string | undefined;
+    force?: boolean | undefined;
+    sourceName?: string;
+    env: NodeJS.ProcessEnv;
+  },
   report: (check: ModeCheck) => void,
 ) {
   const home = saturnHomeDir(options.env);
@@ -220,7 +245,9 @@ async function installModeBundle(
   });
   const root = path.join(canonicalHome, 'modes');
   const checked = await checkModeBundle(sourceDir, path.relative(root, path.dirname(sourceDir)) === '');
-  const name = directoryName(options.name ?? checked.bundle.metadata?.name ?? checked.summary.directory);
+  const name = directoryName(
+    options.name ?? checked.bundle.metadata?.name ?? options.sourceName ?? checked.summary.directory,
+  );
   const destination = path.join(root, name);
   if (path.relative(sourceDir, destination) === '') {
     await modesRoot(options.env);
@@ -273,6 +300,31 @@ async function installModeBundle(
   }
 }
 
+async function cloneModeSource(
+  source: string,
+  destination: string,
+  ref: string | undefined,
+  env: NodeJS.ProcessEnv,
+) {
+  try {
+    await execFileAsync(
+      'git',
+      ['clone', '--depth', '1', ...(ref === undefined ? [] : ['--branch', ref]), '--', source, destination],
+      {
+        windowsHide: true,
+        timeout: 60_000,
+        env: { ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' },
+      },
+    );
+  } catch (error) {
+    const failure = error as NodeJS.ErrnoException & { killed?: boolean };
+    // Git's command line and stderr can include credentials embedded in a URL.
+    if (failure.code === 'ENOENT') throw new Error('Git is required to install a Mode from a Git URL.');
+    if (failure.killed) throw new Error('Cloning the Mode repository timed out.');
+    throw new Error('Could not clone the Mode repository. Check the Git URL, access, and branch or tag.');
+  }
+}
+
 async function removeModeBundle(rawName: string, env: NodeJS.ProcessEnv) {
   const name = directoryName(rawName);
   const root = await modesRoot(env).catch((error: unknown) => {
@@ -304,7 +356,9 @@ export async function runModeCommand(
       allowPositionals: action !== 'list',
       options: {
         ...(action === 'list' ? { json: { type: 'boolean' } } : {}),
-        ...(action === 'install' ? { name: { type: 'string' }, force: { type: 'boolean' } } : {}),
+        ...(action === 'install'
+          ? { name: { type: 'string' }, force: { type: 'boolean' }, ref: { type: 'string' } }
+          : {}),
       },
     });
   } catch {
@@ -319,14 +373,34 @@ export async function runModeCommand(
   const report = (check: ModeCheck) => {
     for (const warning of check.warnings) diagnostic(`Warning: ${warning}`);
   };
+  let cloneRoot: string | undefined;
   try {
     if (action === 'install') {
+      const source = argument!;
+      const scpPath = gitScpUrl.exec(source)?.[1];
+      const remote = gitUrl.test(source) || scpPath !== undefined;
+      const ref = parsed.values.ref as string | undefined;
+      if (ref !== undefined && (!remote || !ref.trim() || ref.startsWith('-'))) {
+        throw new CliError('USAGE');
+      }
+      let sourceDir: string;
+      let sourceName: string | undefined;
+      if (remote) {
+        const repoPath = scpPath ?? decodeURIComponent(new URL(source).pathname);
+        sourceName = path.posix.basename(repoPath).replace(/\.git$/i, '');
+        cloneRoot = await mkdtemp(path.join(tmpdir(), 'saturn-mode-clone-'));
+        sourceDir = path.join(cloneRoot, 'repository');
+        await cloneModeSource(source, sourceDir, ref, env);
+      } else {
+        sourceDir = path.resolve(workdir, source);
+      }
       const installed = await installModeBundle(
-        path.resolve(workdir, argument!),
+        sourceDir,
         {
           env,
           name: parsed.values.name as string | undefined,
           force: parsed.values.force as boolean | undefined,
+          ...(sourceName === undefined ? {} : { sourceName }),
         },
         (check) => {
           report(check);
@@ -344,12 +418,11 @@ export async function runModeCommand(
       return 0;
     }
 
-    const directories = await userModeDirectories(env);
     if (action === 'list') {
       const builtins = BUILTIN_MODES.map(({ ref }) => ref);
       const bundles: ModeBundleSummary[] = [];
       const errors: { directory: string; message: string }[] = [];
-      for (const directory of directories) {
+      for (const directory of await userModeDirectories(env)) {
         try {
           const bundle = await readModeBundle(directory);
           if (bundle) bundles.push(await summarize(bundle, false));
@@ -372,22 +445,24 @@ export async function runModeCommand(
     }
 
     let failed = false;
-    for (const directory of argument ? [path.resolve(workdir, argument)] : directories) {
-      try {
-        const canonical = await realpath(directory);
-        if (!argument && !(await lstatIfPresent(path.join(canonical, 'mode.toml')))) continue;
-        const installed = !argument || directories.some((entry) => path.relative(entry, canonical) === '');
-        const checked = await checkModeBundle(canonical, installed);
-        output(`OK ${checked.summary.directory} · ${checked.summary.modeRefs.join(', ')}`);
-        report(checked);
-      } catch (error) {
-        diagnostic(`Error: ${directory}: ${message(error)}`);
+    for await (const result of checkModePackages(
+      env,
+      argument ? path.resolve(workdir, argument) : undefined,
+    )) {
+      if (result.ok) {
+        output(`OK ${result.check.summary.directory} · ${result.check.summary.modeRefs.join(', ')}`);
+        report(result.check);
+      } else {
+        diagnostic(`Error: ${result.directory}: ${message(result.error)}`);
         failed = true;
       }
     }
     return failed ? 1 : 0;
   } catch (error) {
+    if (error instanceof CliError) throw error;
     diagnostic(`Error: ${message(error)}`);
     return 1;
+  } finally {
+    if (cloneRoot !== undefined) await rm(cloneRoot, { recursive: true, force: true, maxRetries: 3 });
   }
 }

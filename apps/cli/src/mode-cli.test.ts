@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { runModeCommand } from './mode-cli.js';
@@ -61,7 +61,7 @@ async function run(...args: string[]) {
     return true;
   });
   try {
-    const code = await runModeCommand(args, workdir, { SATURN_HOME: home });
+    const code = await runModeCommand(args, workdir, { ...process.env, SATURN_HOME: home });
     return { code, stdout, stderr };
   } finally {
     output.mockRestore();
@@ -187,6 +187,59 @@ it('rejects a bad install before changing modes and preserves an existing bundle
   await bundle('home/modes/review-bundle');
   expect(await run('install', 'bad', '--force')).toMatchObject({ code: 1 });
   expect(await readFile(path.join(home, 'modes', 'review-bundle', 'mode.toml'), 'utf8')).toBe(manifest);
+});
+
+it('installs a shallow Git checkout from the default branch, a branch, or a tag', async () => {
+  await bundle('source');
+  const source = path.join(workdir, 'source');
+  const bare = path.join(workdir, 'mode-repo.git');
+  const git = (...args: string[]) =>
+    execFileAsync(
+      'git',
+      [
+        '-c',
+        'user.name=Saturn Test',
+        '-c',
+        'user.email=saturn@example.invalid',
+        '-c',
+        'commit.gpgsign=false',
+        ...args,
+      ],
+      { cwd: source, windowsHide: true },
+    );
+  await git('init', '--initial-branch=main');
+  await git('add', '.');
+  await git('commit', '-m', 'Named bundle');
+  await git('tag', 'v1');
+  await git('branch', 'stable');
+  await write('source/mode.toml', manifest.replace('name = "review-bundle"\n', ''));
+  await write('source/prompts/instructions.md', '# Default branch\n');
+  await git('add', '.');
+  await git('commit', '-m', 'Nameless bundle');
+  await git('clone', '--bare', '.', bare);
+
+  const url = pathToFileURL(bare).href;
+  expect(await run('install', url)).toMatchObject({ code: 0 });
+  const instructions = await readFile(path.join(home, 'modes/mode-repo/prompts/instructions.md'), 'utf8');
+  expect(instructions.replaceAll('\r\n', '\n')).toBe('# Default branch\n');
+  expect(await run('install', url, '--ref', 'v1')).toMatchObject({ code: 0 });
+  expect(await run('install', url, '--ref', 'stable', '--name', 'branch-bundle')).toMatchObject({ code: 0 });
+  expect(await run('install', url, '--ref', 'missing', '--name', 'review-bundle', '--force')).toMatchObject({
+    code: 1,
+    stderr: expect.stringContaining('Could not clone the Mode repository'),
+  });
+  expect((await readdir(path.join(home, 'modes'))).sort()).toEqual([
+    'branch-bundle',
+    'mode-repo',
+    'review-bundle',
+  ]);
+  for (const name of ['branch-bundle', 'review-bundle']) {
+    const target = path.join(home, 'modes', name);
+    const installed = await readFile(path.join(target, 'mode.toml'), 'utf8');
+    expect(installed.replaceAll('\r\n', '\n')).toBe(manifest);
+    expect((await readdir(target)).sort()).toEqual(['mode.toml', 'plugin', 'prompts', 'skills']);
+  }
+  expect(await readFile(path.join(home, 'config.toml'), 'utf8')).toBe(originalConfig);
 });
 
 it('removes a bundle safely and rejects traversal and linked destinations', async () => {

@@ -28,8 +28,7 @@ import {
   type SessionUsageView,
 } from './usage.js';
 import type { InitUserConfigResult, UserConfigInspection } from './user-config.js';
-
-const SATURN_CLI_VERSION = '0.1.2-dev.14';
+import { SATURN_CLI_VERSION } from './version.js';
 
 export type ToolBlock =
   | { readonly kind: 'fact'; readonly id?: string; readonly category?: string }

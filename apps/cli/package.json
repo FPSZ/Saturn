@@ -1,6 +1,6 @@
 {
   "name": "@saturn-universe/cli",
-  "version": "0.1.2-dev.14",
+  "version": "0.1.2-dev.15",
   "description": "Saturn local multi-agent runtime CLI",
   "license": "AGPL-3.0-only",
   "type": "module",
@@ -11,6 +11,7 @@
     "@clack/prompts": "1.9.0",
     "@saturn-universe/protocol": "workspace:*",
     "@saturn-universe/runtime-host": "workspace:*",
+    "better-sqlite3": "13.0.3",
     "mdast-util-from-markdown": "^2.1.0",
     "mdast-util-gfm": "^3.1.0",
     "micromark-extension-gfm": "^3.0.0",

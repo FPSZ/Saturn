@@ -2,10 +2,16 @@ import { CliError } from './cli-diagnostics.js';
 import { compactionOptionUsage } from './compaction-command.js';
 import { reconciliationUsage } from './reconcile-command.js';
 
-interface HelpTopic {
+type HelpTopic = {
   readonly summary: string;
-  readonly actions: Readonly<Record<string, readonly [options: string, summary: string, example?: string]>>;
-}
+} & (
+  | {
+      readonly actions: Readonly<
+        Record<string, readonly [options: string, summary: string, example?: string]>
+      >;
+    }
+  | { readonly options: string }
+);
 
 const topics: Readonly<Record<string, HelpTopic>> = {
   provider: {
@@ -66,7 +72,10 @@ const topics: Readonly<Record<string, HelpTopic>> = {
     actions: {
       list: ['[--json]', '列出内置 Mode 和已安装的 Mode 包。'],
       check: ['[path]', '离线检查指定目录或所有已安装的 Mode 包。'],
-      install: ['<local-dir> [--name <dir-name>] [--force]', '从本地目录检查并安装 Mode 包。'],
+      install: [
+        '<local-dir | git-url> [--ref <branch-or-tag>] [--name <dir-name>] [--force]',
+        '从本地目录或 Git 仓库安装 Mode 包。--ref 仅用于 Git 仓库。',
+      ],
       remove: ['<name>', '按目录名移除已安装的 Mode 包。'],
     },
   },
@@ -77,6 +86,7 @@ const topics: Readonly<Record<string, HelpTopic>> = {
       clean: ['[--all | --older-than <hours>] [--session <id>] [--json]', '清理隔离环境。'],
     },
   },
+  doctor: { summary: '检查运行环境、用户配置和已安装的 Mode 包', options: '[--json]' },
   session: {
     summary: '查看或新建对话',
     actions: {
@@ -102,6 +112,7 @@ export const help = [
   '  saturn                 打开工作台',
   '  saturn provider add    连接 AI 服务',
   '  saturn --session ID    打开已有对话',
+  '  saturn --version, -v   显示版本',
   '',
   ...Object.entries(topics).map(([name, { summary }]) => '  saturn ' + name.padEnd(16) + summary),
   '',
@@ -116,14 +127,21 @@ export function hasHelpTopic(topic: string | undefined): topic is string {
 export function helpTarget(args: readonly string[]): string[] {
   const [topic, action] = args;
   if (!hasHelpTopic(topic)) return [];
-  return action && Object.hasOwn(topics[topic]!.actions, action) ? [topic, action] : [topic];
+  const entry = topics[topic]!;
+  return action && 'actions' in entry && Object.hasOwn(entry.actions, action) ? [topic, action] : [topic];
 }
 
 export function topicHelp(topic?: string, action?: string): string {
   if (topic === undefined) return help;
   if (!hasHelpTopic(topic)) throw new CliError('USAGE');
-  const { summary, actions } = topics[topic]!;
+  const entry = topics[topic]!;
+  const { summary } = entry;
   const command = `saturn ${topic}`;
+  if ('options' in entry) {
+    if (action !== undefined) throw new CliError('USAGE');
+    return [summary, '', `  ${command} ${entry.options}`].join('\n');
+  }
+  const { actions } = entry;
   if (action !== undefined) {
     if (!Object.hasOwn(actions, action)) throw new CliError('USAGE');
     const [options, description, example] = actions[action]!;

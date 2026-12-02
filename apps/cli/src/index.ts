@@ -15,6 +15,7 @@ import { runConfigCommand } from './config-cli.js';
 import { startRepl } from './repl.js';
 import type { CliOutput, CliResult } from './results.js';
 import { inspectUserConfig } from './user-config.js';
+import { SATURN_CLI_VERSION } from './version.js';
 
 const argv = process.argv.slice(2);
 if (argv[0] === '--json' && argv.length > 1) argv.push(argv.shift()!);
@@ -26,6 +27,11 @@ async function executeProvider(args: string[], root?: string): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  if (argv.length === 1 && (argv[0] === '--version' || argv[0] === '-v')) {
+    process.stdout.write(SATURN_CLI_VERSION + '\n');
+    return;
+  }
+
   if (
     shouldEnableEnvProxy(process.env) &&
     'setGlobalProxyFromEnv' in http &&
@@ -276,6 +282,11 @@ async function runFlagFirst(args: string[]): Promise<void> {
 }
 
 async function runSubcommand(root: string, subArgv: string[]): Promise<void> {
+  if (subArgv[0] === 'doctor') {
+    const { runDoctorCommand } = await import('./doctor-cli.js');
+    process.exitCode = await runDoctorCommand(subArgv.slice(1), root);
+    return;
+  }
   const args = argumentsFor(subArgv);
   if (args.values['start-host'] && args.name !== 'help' && args.name !== 'shutdown') {
     await ensureHost(root, {

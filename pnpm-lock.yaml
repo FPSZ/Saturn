@@ -244,6 +244,9 @@ importers:
       '@saturn-universe/runtime-host':
         specifier: workspace:*
         version: link:../runtime-host
+      better-sqlite3:
+        specifier: 13.0.3
+        version: 13.0.3
       mdast-util-from-markdown:
         specifier: ^2.1.0
         version: 2.1.0
