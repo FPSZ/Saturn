@@ -1,5 +1,7 @@
 import { RuntimeError } from '@saturn-universe/core';
 import type { Database } from './driver.js';
+import { storeEventPayload } from './event-payload.js';
+import { unpackStoredJson } from './stored-json.js';
 import { canonicalDigest } from './integrity.js';
 import { migration } from './migration.js';
 import { teamProjectionMigration } from './team-migration.js';
@@ -25,11 +27,27 @@ CREATE VIEW events_decoded AS SELECT
   command_id,command_hash,command_event_index,command_event_count,actor_json,traceparent,links_json,
   saturn_unpack_json(payload_json) AS payload_json FROM events;
 `;
+const eventPayloadMigration = `
+CREATE TABLE blobs (
+  hash BLOB PRIMARY KEY CHECK(length(hash)=32),
+  zstd BLOB NOT NULL
+) STRICT, WITHOUT ROWID;
+DROP VIEW events_decoded;
+CREATE VIEW events_decoded AS SELECT
+  e.position,e.event_id,e.envelope_version,e.event_type,e.event_version,e.workspace_id,e.scope_kind,e.session_id,e.run_id,
+  e.agent_id,e.agent_session_id,e.stream_id,e.stream_seq,e.occurred_at,e.recorded_at,e.correlation_id,e.causation_id,
+  e.command_id,e.command_hash,e.command_event_index,e.command_event_count,e.actor_json,e.traceparent,e.links_json,
+  saturn_decode_event(e.payload_json,b.zstd) AS payload_json
+FROM events e LEFT JOIN blobs b ON b.hash=CASE WHEN substr(e.payload_json,1,8)='"sha256:'
+  THEN unhex(substr(e.payload_json,9,64)) END;
+`;
+
 const schemaLedger = (
   [
     [1, migration],
     [2, teamProjectionMigration],
     [3, packedJsonMigration],
+    [4, eventPayloadMigration],
   ] as const
 ).map(([version, sql]) => ({
   version,
@@ -46,7 +64,8 @@ export function initializeDatabaseSchema(database: Database) {
   if (initialized) {
     const applied = database.prepare('SELECT version,checksum FROM schema_migrations ORDER BY version').all();
     if (
-      (applied.length !== 2 && applied.length !== schemaLedger.length) ||
+      applied.length < 2 ||
+      applied.length > schemaLedger.length ||
       schemaLedger.slice(0, applied.length).some(({ version, checksum }, index) => {
         const record = applied[index]!;
         return record.version !== version || record.checksum !== checksum;
@@ -60,11 +79,35 @@ export function initializeDatabaseSchema(database: Database) {
     throw new RuntimeError('MIGRATION_REQUIRED', 'database has no Saturn schema ledger');
 
   const pending = schemaLedger.slice(appliedCount);
-  database.exec(pending.map(({ sql }) => sql).join('\n'));
+  for (const { version, sql } of pending) {
+    database.exec(sql);
+    if (version === 4) migrateEventPayloads(database);
+  }
   const record = database.prepare(
     'INSERT INTO schema_migrations (version,checksum,applied_at) VALUES(?,?,?)',
   );
   const appliedAt = new Date().toISOString();
   for (const { version, checksum } of pending) record.run(version, checksum, appliedAt);
   return !initialized;
+}
+
+function migrateEventPayloads(db: Database): void {
+  const guard = String(db.prepare("SELECT sql FROM sqlite_schema WHERE name='events_no_update'").get()!.sql);
+  db.exec('DROP TRIGGER events_no_update');
+  const page = db
+    .prepare('SELECT position,payload_json FROM events WHERE position>? ORDER BY position LIMIT 128')
+    .safeIntegers();
+  const update = db.prepare('UPDATE events SET payload_json=? WHERE position=?');
+  let cursor = 0n;
+  for (;;) {
+    const rows = page.all(cursor);
+    if (!rows.length) break;
+    for (const row of rows) {
+      const text = String(row.payload_json);
+      const packed = storeEventPayload(db, unpackStoredJson(text));
+      if (packed !== text) update.run(packed, row.position!);
+    }
+    cursor = rows.at(-1)!.position as bigint;
+  }
+  db.exec(guard);
 }

@@ -222,11 +222,12 @@ describe('real worker SQLite commits', () => {
         db.prepare("SELECT sql FROM sqlite_schema WHERE name='events_no_update'").get()!.sql,
       );
       db.transaction(() => {
-        db.exec(`DROP VIEW events_decoded;
-          DROP TRIGGER events_no_update;
-          UPDATE events SET payload_json=saturn_unpack_json(payload_json);
+        db.exec(`DROP TRIGGER events_no_update;
+          UPDATE events SET payload_json=(SELECT d.payload_json FROM events_decoded d WHERE d.position=events.position);
+          DROP VIEW events_decoded;
+          DROP TABLE blobs;
           UPDATE checkpoints SET snapshot_json=saturn_unpack_json(snapshot_json);
-          DELETE FROM schema_migrations WHERE version=3;`);
+          DELETE FROM schema_migrations WHERE version>=3;`);
         db.exec(guard);
       })();
       db.exec(

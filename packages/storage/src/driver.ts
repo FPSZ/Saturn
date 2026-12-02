@@ -1,8 +1,9 @@
 import { createRequire } from 'node:module';
+import { decodeEventPayload } from './event-payload.js';
 import { packStoredJson, unpackStoredJson } from './stored-json.js';
 
 export type Row = Record<string, string | number | bigint | null>;
-export type SqlValue = string | number | bigint | null;
+export type SqlValue = string | number | bigint | Buffer | null;
 export interface Statement {
   run(...values: SqlValue[]): { lastInsertRowid: number | bigint; changes: number };
   get(...values: SqlValue[]): Row | undefined;
@@ -11,7 +12,11 @@ export interface Statement {
   safeIntegers(value?: boolean): Statement;
 }
 export interface Database {
-  function(name: string, options: { deterministic: boolean }, fn: (value: string) => string): void;
+  function<Args extends SqlValue[]>(
+    name: string,
+    options: { deterministic: boolean },
+    fn: (...args: Args) => string | null,
+  ): void;
   prepare(sql: string): Statement;
   exec(sql: string): void;
   pragma(sql: string): unknown;
@@ -29,5 +34,6 @@ export class Sqlite extends NativeSqlite {
     super(...args);
     this.function('saturn_pack_json', { deterministic: true }, packStoredJson);
     this.function('saturn_unpack_json', { deterministic: true }, unpackStoredJson);
+    this.function('saturn_decode_event', { deterministic: true }, decodeEventPayload);
   }
 }
