@@ -282,6 +282,11 @@ async function runFlagFirst(args: string[]): Promise<void> {
 }
 
 async function runSubcommand(root: string, subArgv: string[]): Promise<void> {
+  if (subArgv[0] === 'doctor') {
+    const { runDoctorCommand } = await import('./doctor-cli.js');
+    process.exitCode = await runDoctorCommand(subArgv.slice(1), root);
+    return;
+  }
   const args = argumentsFor(subArgv);
   if (args.values['start-host'] && args.name !== 'help' && args.name !== 'shutdown') {
     await ensureHost(root, {

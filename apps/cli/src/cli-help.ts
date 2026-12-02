@@ -2,10 +2,16 @@ import { CliError } from './cli-diagnostics.js';
 import { compactionOptionUsage } from './compaction-command.js';
 import { reconciliationUsage } from './reconcile-command.js';
 
-interface HelpTopic {
+type HelpTopic = {
   readonly summary: string;
-  readonly actions: Readonly<Record<string, readonly [options: string, summary: string, example?: string]>>;
-}
+} & (
+  | {
+      readonly actions: Readonly<
+        Record<string, readonly [options: string, summary: string, example?: string]>
+      >;
+    }
+  | { readonly options: string }
+);
 
 const topics: Readonly<Record<string, HelpTopic>> = {
   provider: {
@@ -80,6 +86,7 @@ const topics: Readonly<Record<string, HelpTopic>> = {
       clean: ['[--all | --older-than <hours>] [--session <id>] [--json]', '清理隔离环境。'],
     },
   },
+  doctor: { summary: '检查运行环境、用户配置和已安装的 Mode 包', options: '[--json]' },
   session: {
     summary: '查看或新建对话',
     actions: {
@@ -120,14 +127,21 @@ export function hasHelpTopic(topic: string | undefined): topic is string {
 export function helpTarget(args: readonly string[]): string[] {
   const [topic, action] = args;
   if (!hasHelpTopic(topic)) return [];
-  return action && Object.hasOwn(topics[topic]!.actions, action) ? [topic, action] : [topic];
+  const entry = topics[topic]!;
+  return action && 'actions' in entry && Object.hasOwn(entry.actions, action) ? [topic, action] : [topic];
 }
 
 export function topicHelp(topic?: string, action?: string): string {
   if (topic === undefined) return help;
   if (!hasHelpTopic(topic)) throw new CliError('USAGE');
-  const { summary, actions } = topics[topic]!;
+  const entry = topics[topic]!;
+  const { summary } = entry;
   const command = `saturn ${topic}`;
+  if ('options' in entry) {
+    if (action !== undefined) throw new CliError('USAGE');
+    return [summary, '', `  ${command} ${entry.options}`].join('\n');
+  }
+  const { actions } = entry;
   if (action !== undefined) {
     if (!Object.hasOwn(actions, action)) throw new CliError('USAGE');
     const [options, description, example] = actions[action]!;

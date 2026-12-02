@@ -135,6 +135,21 @@ async function checkModeBundle(directory: string, legacy = false) {
 
 type ModeCheck = Awaited<ReturnType<typeof checkModeBundle>>;
 
+export async function* checkModePackages(env: NodeJS.ProcessEnv, explicitDirectory?: string) {
+  const directories = await userModeDirectories(env);
+  for (const directory of explicitDirectory ? [explicitDirectory] : directories) {
+    try {
+      const canonical = await realpath(directory);
+      if (!explicitDirectory && !(await lstatIfPresent(path.join(canonical, 'mode.toml')))) continue;
+      const installed =
+        !explicitDirectory || directories.some((entry) => path.relative(entry, canonical) === '');
+      yield { ok: true as const, directory, check: await checkModeBundle(canonical, installed) };
+    } catch (error) {
+      yield { ok: false as const, directory, error };
+    }
+  }
+}
+
 function directoryName(name: string) {
   if (
     !portableDirectoryName.test(name) ||
@@ -403,12 +418,11 @@ export async function runModeCommand(
       return 0;
     }
 
-    const directories = await userModeDirectories(env);
     if (action === 'list') {
       const builtins = BUILTIN_MODES.map(({ ref }) => ref);
       const bundles: ModeBundleSummary[] = [];
       const errors: { directory: string; message: string }[] = [];
-      for (const directory of directories) {
+      for (const directory of await userModeDirectories(env)) {
         try {
           const bundle = await readModeBundle(directory);
           if (bundle) bundles.push(await summarize(bundle, false));
@@ -431,16 +445,15 @@ export async function runModeCommand(
     }
 
     let failed = false;
-    for (const directory of argument ? [path.resolve(workdir, argument)] : directories) {
-      try {
-        const canonical = await realpath(directory);
-        if (!argument && !(await lstatIfPresent(path.join(canonical, 'mode.toml')))) continue;
-        const installed = !argument || directories.some((entry) => path.relative(entry, canonical) === '');
-        const checked = await checkModeBundle(canonical, installed);
-        output(`OK ${checked.summary.directory} · ${checked.summary.modeRefs.join(', ')}`);
-        report(checked);
-      } catch (error) {
-        diagnostic(`Error: ${directory}: ${message(error)}`);
+    for await (const result of checkModePackages(
+      env,
+      argument ? path.resolve(workdir, argument) : undefined,
+    )) {
+      if (result.ok) {
+        output(`OK ${result.check.summary.directory} · ${result.check.summary.modeRefs.join(', ')}`);
+        report(result.check);
+      } else {
+        diagnostic(`Error: ${result.directory}: ${message(result.error)}`);
         failed = true;
       }
     }
