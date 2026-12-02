@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, symlink, unlink, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, symlink, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { openSqliteStore } from '@saturn-universe/storage';
 import { discoverAgentSkills } from '@saturn-universe/protocol';
@@ -37,6 +37,137 @@ const catalog = parseProviderCatalog({
 });
 
 afterEach(() => vi.unstubAllEnvs());
+
+async function modeBundleFixture(manifest: string) {
+  const root = await mkdtemp(path.resolve('.tmp/mode-bundle-'));
+  const home = path.join(root, 'home');
+  const directory = path.join(home, 'modes', 'fixture');
+  await mkdir(path.join(directory, 'prompts'), { recursive: true });
+  await writeFile(path.join(directory, 'mode.toml'), manifest);
+  return { root, home, directory, load: () => loadHostConfiguration(root, undefined, { SATURN_HOME: home }) };
+}
+
+it('expands prompt files for multiple Modes and lets user config override the expanded fields', async () => {
+  const { directory, home, load } = await modeBundleFixture(`version = 1
+[bundle]
+schema_version = 1
+name = "fixture"
+version = "1.0.0-beta.1+docs"
+min_saturn_version = "0.1.2-dev.9"
+license = "MIT"
+homepage = "https://example.com"
+description = "Two Modes"
+[modes."alpha@1".prompts]
+instructions_file = "prompts/instructions.md"
+[modes."alpha@1".prompts.core]
+mode = "append"
+text_file = "prompts/core.md"
+[modes."alpha@1".prompts.execution_policy]
+mode = "replace"
+text_file = "prompts/policy.md"
+[[modes."alpha@1".prompts.roles.main]]
+id = "main-section"
+text_file = "prompts/main.md"
+[[modes."alpha@1".prompts.roles.planner]]
+text_file = "prompts/planner.md"
+[[modes."alpha@1".prompts.roles.worker]]
+text_file = "prompts/worker.md"
+[modes."beta@1".prompts]
+instructions_file = "prompts/beta.md"
+`);
+  for (const name of ['instructions', 'core', 'policy', 'main', 'planner', 'worker', 'beta']) {
+    await writeFile(path.join(directory, 'prompts', `${name}.md`), `# ${name}\n`);
+  }
+  const { catalog } = await load();
+  expect(catalog?.modes?.['alpha@1']?.prompts).toEqual({
+    instructions: '# instructions',
+    core: { mode: 'append', text: '# core\n' },
+    execution_policy: { mode: 'replace', text: '# policy\n' },
+    roles: {
+      main: [{ id: 'main-section', text: '# main\n' }],
+      planner: [{ text: '# planner\n' }],
+      worker: [{ text: '# worker\n' }],
+    },
+  });
+  expect(catalog?.modes?.['beta@1']?.prompts?.instructions).toBe('# beta');
+
+  const config = path.join(home, 'config.toml');
+  await writeFile(
+    config,
+    `version = 1
+[modes."alpha@1".prompts]
+instructions = "User instructions"
+[[modes."alpha@1".prompts.roles.worker]]
+text = "User worker section"
+`,
+  );
+  const overridden = (await load()).catalog?.modes?.['alpha@1']?.prompts;
+  expect(overridden).toMatchObject({
+    instructions: 'User instructions',
+    core: { text: '# core\n' },
+    roles: { main: [{ text: '# main\n' }], worker: [{ text: 'User worker section' }] },
+  });
+  await writeFile(
+    config,
+    'version = 1\n[modes."alpha@1".prompts]\ninstructions_file = "prompts/instructions.md"',
+  );
+  await expect(load()).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
+  await writeFile(
+    config,
+    'version = 1\n[[modes."alpha@1".prompts.roles.main]]\ntext_file = "prompts/main.md"',
+  );
+  await expect(load()).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
+});
+
+it.each([
+  ['schema_version = 2', /bundle\.schema_version/],
+  ['name = "../escape"', /bundle\.name/],
+  ['version = "1.0"', /bundle\.version/],
+  ['min_saturn_version = "latest"', /bundle\.min_saturn_version/],
+  ['min_saturn_version = "0.1.2-dev.99"', /Upgrade Saturn to 0\.1\.2-dev\.99/],
+  ['unexpected = true', /bundle.*unexpected/],
+])('rejects invalid Bundle metadata %s', async (metadata, message) => {
+  const { load } = await modeBundleFixture(`[bundle]\n${metadata}\n[modes."fixture@1"]`);
+  await expect(load()).rejects.toMatchObject({
+    code: 'INVALID_CONFIG',
+    message: expect.stringMatching(message),
+  });
+});
+
+it.each([
+  '[modes."fixture@1".prompts]\ninstructions = "inline"\ninstructions_file = "prompt.md"',
+  '[modes."fixture@1"]\ninstructions = "inline"\n[modes."fixture@1".prompts]\ninstructions_file = "prompt.md"',
+  '[modes."fixture@1".prompts.core]\nmode = "append"\ntext = "inline"\ntext_file = "prompt.md"',
+  '[modes."fixture@1".prompts.execution_policy]\nmode = "append"\ntext = "inline"\ntext_file = "prompt.md"',
+  '[[modes."fixture@1".prompts.roles.worker]]\ntext = "inline"\ntext_file = "prompt.md"',
+])('rejects conflicting inline and external prompt fields', async (manifest) => {
+  const { load } = await modeBundleFixture(manifest);
+  await expect(load()).rejects.toMatchObject({
+    code: 'INVALID_CONFIG',
+    message: expect.stringMatching(/instructions_file|text_file/),
+  });
+});
+
+it.each(['../outside.md', 'linked/prompt.md', 'hard.md', 'large.md', 'nul.md', 'bad-utf8.md'])(
+  'rejects unsafe or invalid prompt file %s',
+  async (reference) => {
+    const { directory, home, load } = await modeBundleFixture(
+      `[modes."fixture@1".prompts]\ninstructions_file = ${JSON.stringify(reference)}`,
+    );
+    const outside = path.join(home, 'modes', 'outside.md');
+    await writeFile(outside, '# Outside');
+    await writeFile(path.join(path.dirname(outside), 'prompt.md'), '# Outside');
+    await symlink(path.dirname(outside), path.join(directory, 'linked'), 'junction');
+    await link(outside, path.join(directory, 'hard.md'));
+    await writeFile(path.join(directory, 'large.md'), '你'.repeat(6000));
+    await writeFile(path.join(directory, 'nul.md'), 'null\0byte');
+    await writeFile(path.join(directory, 'bad-utf8.md'), Buffer.from([0xc3, 0x28]));
+    await expect(load()).rejects.toMatchObject({
+      code: 'INVALID_CONFIG',
+      message: expect.stringContaining('instructions_file'),
+    });
+  },
+);
 
 it.each([
   { globalTimeout: 7_200_000, modeSettings: '', expected: 7_200_000 },
