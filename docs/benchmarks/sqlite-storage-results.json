@@ -1,0 +1,359 @@
+{
+  "baseline": {
+    "branch": "main",
+    "commit": "4cdbd25dfeee47394dbf54e2d8e74fdef146e981",
+    "version": "0.1.2-dev.12"
+  },
+  "candidate": {
+    "storageCommit": "263e400",
+    "releaseVersion": "0.1.2-dev.13"
+  },
+  "environment": {
+    "platform": "Windows x64",
+    "node": "26.13.1",
+    "pageBytes": 4096,
+    "candidateWalCheckpointBytes": 2097152
+  },
+  "method": {
+    "steps": 40,
+    "events": 447,
+    "commits": 162,
+    "eventPagesRead": 64,
+    "pageSize": 56,
+    "historyPasses": 8,
+    "largeOutputBytes": 65536,
+    "repeats": 3
+  },
+  "runs": [
+    {
+      "round": 1,
+      "workload": "ordinary",
+      "version": "main",
+      "closedFilesBytes": {
+        "runtime.sqlite": 4849664
+      },
+      "closedBytes": 4849664,
+      "committedPeakBytes": 10374640,
+      "lastCommitFilesBytes": {
+        "runtime.sqlite": 4812800,
+        "runtime.sqlite-shm": 32768,
+        "runtime.sqlite-wal": 5529072
+      },
+      "cumulativeWriteMs": 1180.03,
+      "repeatedReadMs": 206.17,
+      "reopenMs": 126.74
+    },
+    {
+      "round": 1,
+      "workload": "ordinary",
+      "version": "dev13",
+      "closedFilesBytes": {
+        "runtime.sqlite": 1105920
+      },
+      "closedBytes": 1105920,
+      "committedPeakBytes": 3417080,
+      "lastCommitFilesBytes": {
+        "runtime.sqlite": 1105920,
+        "runtime.sqlite-shm": 32768,
+        "runtime.sqlite-wal": 2278392
+      },
+      "cumulativeWriteMs": 994.58,
+      "repeatedReadMs": 282.29,
+      "reopenMs": 128.87
+    },
+    {
+      "round": 1,
+      "workload": "large",
+      "version": "main",
+      "closedFilesBytes": {
+        "runtime.sqlite": 25563136
+      },
+      "closedBytes": 25563136,
+      "committedPeakBytes": 37610072,
+      "lastCommitFilesBytes": {
+        "runtime.sqlite": 25526272,
+        "runtime.sqlite-shm": 32768,
+        "runtime.sqlite-wal": 12051032
+      },
+      "cumulativeWriteMs": 3665.07,
+      "repeatedReadMs": 289.43,
+      "reopenMs": 209.52
+    },
+    {
+      "round": 1,
+      "workload": "large",
+      "version": "dev13",
+      "closedFilesBytes": {
+        "runtime.sqlite": 3796992
+      },
+      "closedBytes": 3796992,
+      "committedPeakBytes": 6268832,
+      "lastCommitFilesBytes": {
+        "runtime.sqlite": 3796992,
+        "runtime.sqlite-shm": 32768,
+        "runtime.sqlite-wal": 2439072
+      },
+      "cumulativeWriteMs": 1757.84,
+      "repeatedReadMs": 595.05,
+      "reopenMs": 174.9
+    },
+    {
+      "round": 2,
+      "workload": "ordinary",
+      "version": "dev13",
+      "closedFilesBytes": {
+        "runtime.sqlite": 1105920
+      },
+      "closedBytes": 1105920,
+      "committedPeakBytes": 3417080,
+      "lastCommitFilesBytes": {
+        "runtime.sqlite": 1105920,
+        "runtime.sqlite-shm": 32768,
+        "runtime.sqlite-wal": 2278392
+      },
+      "cumulativeWriteMs": 963.77,
+      "repeatedReadMs": 281.49,
+      "reopenMs": 131.59
+    },
+    {
+      "round": 2,
+      "workload": "ordinary",
+      "version": "main",
+      "closedFilesBytes": {
+        "runtime.sqlite": 4849664
+      },
+      "closedBytes": 4849664,
+      "committedPeakBytes": 10374640,
+      "lastCommitFilesBytes": {
+        "runtime.sqlite": 4812800,
+        "runtime.sqlite-shm": 32768,
+        "runtime.sqlite-wal": 5529072
+      },
+      "cumulativeWriteMs": 1154.09,
+      "repeatedReadMs": 232.61,
+      "reopenMs": 139.82
+    },
+    {
+      "round": 2,
+      "workload": "large",
+      "version": "dev13",
+      "closedFilesBytes": {
+        "runtime.sqlite": 3796992
+      },
+      "closedBytes": 3796992,
+      "committedPeakBytes": 6268832,
+      "lastCommitFilesBytes": {
+        "runtime.sqlite": 3796992,
+        "runtime.sqlite-shm": 32768,
+        "runtime.sqlite-wal": 2439072
+      },
+      "cumulativeWriteMs": 1703.57,
+      "repeatedReadMs": 626.22,
+      "reopenMs": 176.15
+    },
+    {
+      "round": 2,
+      "workload": "large",
+      "version": "main",
+      "closedFilesBytes": {
+        "runtime.sqlite": 25563136
+      },
+      "closedBytes": 25563136,
+      "committedPeakBytes": 37610072,
+      "lastCommitFilesBytes": {
+        "runtime.sqlite": 25526272,
+        "runtime.sqlite-shm": 32768,
+        "runtime.sqlite-wal": 12051032
+      },
+      "cumulativeWriteMs": 3575.9,
+      "repeatedReadMs": 326.26,
+      "reopenMs": 214.39
+    },
+    {
+      "round": 3,
+      "workload": "ordinary",
+      "version": "main",
+      "closedFilesBytes": {
+        "runtime.sqlite": 4849664
+      },
+      "closedBytes": 4849664,
+      "committedPeakBytes": 10374640,
+      "lastCommitFilesBytes": {
+        "runtime.sqlite": 4812800,
+        "runtime.sqlite-shm": 32768,
+        "runtime.sqlite-wal": 5529072
+      },
+      "cumulativeWriteMs": 1128.41,
+      "repeatedReadMs": 205.09,
+      "reopenMs": 130.2
+    },
+    {
+      "round": 3,
+      "workload": "ordinary",
+      "version": "dev13",
+      "closedFilesBytes": {
+        "runtime.sqlite": 1105920
+      },
+      "closedBytes": 1105920,
+      "committedPeakBytes": 3417080,
+      "lastCommitFilesBytes": {
+        "runtime.sqlite": 1105920,
+        "runtime.sqlite-shm": 32768,
+        "runtime.sqlite-wal": 2278392
+      },
+      "cumulativeWriteMs": 972.71,
+      "repeatedReadMs": 285.42,
+      "reopenMs": 127.91
+    },
+    {
+      "round": 3,
+      "workload": "large",
+      "version": "main",
+      "closedFilesBytes": {
+        "runtime.sqlite": 25563136
+      },
+      "closedBytes": 25563136,
+      "committedPeakBytes": 37610072,
+      "lastCommitFilesBytes": {
+        "runtime.sqlite": 25526272,
+        "runtime.sqlite-shm": 32768,
+        "runtime.sqlite-wal": 12051032
+      },
+      "cumulativeWriteMs": 3721.17,
+      "repeatedReadMs": 297.29,
+      "reopenMs": 198.92
+    },
+    {
+      "round": 3,
+      "workload": "large",
+      "version": "dev13",
+      "closedFilesBytes": {
+        "runtime.sqlite": 3796992
+      },
+      "closedBytes": 3796992,
+      "committedPeakBytes": 6268832,
+      "lastCommitFilesBytes": {
+        "runtime.sqlite": 3796992,
+        "runtime.sqlite-shm": 32768,
+        "runtime.sqlite-wal": 2439072
+      },
+      "cumulativeWriteMs": 1738.7,
+      "repeatedReadMs": 635.37,
+      "reopenMs": 165.64
+    }
+  ],
+  "compatibility": {
+    "ordinary": {
+      "events": 447,
+      "journalPages": 9,
+      "runPages": 10,
+      "historyPages": 6,
+      "historyMessageReads": 42,
+      "encoding": {
+        "session_messages": {
+          "message_json": {
+            "large": 39,
+            "references": 39
+          }
+        },
+        "model_requests": {
+          "request_json": {
+            "large": 40,
+            "references": 40
+          },
+          "response_json": {
+            "large": 40,
+            "references": 40
+          }
+        },
+        "tool_calls": {
+          "call_json": {
+            "large": 0,
+            "references": 0
+          },
+          "definition_json": {
+            "large": 39,
+            "references": 39
+          },
+          "result_json": {
+            "large": 39,
+            "references": 39
+          }
+        },
+        "tool_executions": {
+          "observation_json": {
+            "large": 39,
+            "references": 39
+          }
+        }
+      },
+      "checkpoints": 1,
+      "pageSize": 4096,
+      "blobs": 197,
+      "rollback": "process terminated after uncommitted writes spilled to WAL",
+      "checked": [
+        "in-place upgrade",
+        "unclean reopen",
+        "rebuild",
+        "legacy backup restore",
+        "new backup restore"
+      ]
+    },
+    "large": {
+      "events": 447,
+      "journalPages": 9,
+      "runPages": 10,
+      "historyPages": 6,
+      "historyMessageReads": 42,
+      "encoding": {
+        "session_messages": {
+          "message_json": {
+            "large": 39,
+            "references": 39
+          }
+        },
+        "model_requests": {
+          "request_json": {
+            "large": 40,
+            "references": 40
+          },
+          "response_json": {
+            "large": 40,
+            "references": 40
+          }
+        },
+        "tool_calls": {
+          "call_json": {
+            "large": 0,
+            "references": 0
+          },
+          "definition_json": {
+            "large": 39,
+            "references": 39
+          },
+          "result_json": {
+            "large": 39,
+            "references": 39
+          }
+        },
+        "tool_executions": {
+          "observation_json": {
+            "large": 39,
+            "references": 39
+          }
+        }
+      },
+      "checkpoints": 1,
+      "pageSize": 4096,
+      "blobs": 197,
+      "rollback": "process terminated after uncommitted writes spilled to WAL",
+      "checked": [
+        "in-place upgrade",
+        "unclean reopen",
+        "rebuild",
+        "legacy backup restore",
+        "new backup restore"
+      ]
+    }
+  }
+}

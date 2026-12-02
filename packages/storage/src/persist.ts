@@ -1,3 +1,4 @@
+import { storeProjectionPayload } from './projection-payload.js';
 import type { ProjectionState, ProjectionChanges, ProjectionCollection } from '@saturn-universe/projections';
 import { coreProjectionName, coreProjectionVersion } from '@saturn-universe/projections';
 import type { Database, SqlValue, Statement } from './driver.js';
@@ -23,6 +24,10 @@ export function writeProjectionRows(
   }
   const put = (table: string, columns: Record<string, SqlValue>) =>
     upsert(db, statements, table, { generation, ...columns });
+  const packedJson = (value: unknown) => {
+    const text = json(value);
+    return text === null ? null : storeProjectionPayload(db, text);
+  };
   for (const w of rows('workspaces'))
     put('workspaces', { workspace_id: w.id, root_uri: w.rootUri, status: w.status, created_at: w.createdAt });
   for (const a of rows('agents'))
@@ -146,7 +151,7 @@ export function writeProjectionRows(
       order_part: item.orderPart,
       active: Number(item.active),
       superseded_by: item.supersededBy ?? null,
-      message_json: JSON.stringify(m),
+      message_json: storeProjectionPayload(db, JSON.stringify(m)),
     });
   }
   for (const c of rows('calls')) {
@@ -161,8 +166,8 @@ export function writeProjectionRows(
       execution_key: c.executionKey,
       policy_version: c.policyVersion,
       status: c.status,
-      call_json: JSON.stringify(c.call),
-      definition_json: json(c.definition),
+      call_json: storeProjectionPayload(db, JSON.stringify(c.call)),
+      definition_json: packedJson(c.definition),
       result_message_id:
         resultIds.get(c.call.id) ??
         (c.status === 'settled'
@@ -170,7 +175,7 @@ export function writeProjectionRows(
               .prepare('SELECT result_message_id FROM tool_calls WHERE generation=? AND tool_call_id=?')
               .get(generation, c.call.id)?.result_message_id ?? null)
           : null),
-      result_json: json(c.result),
+      result_json: packedJson(c.result),
     });
     for (const a of c.attempts) {
       if (changes && !changes.attempts.has(a.id)) continue;
@@ -185,7 +190,7 @@ export function writeProjectionRows(
         host_epoch: a.hostEpoch,
         started_at: a.startedAt,
         status: fact.status,
-        observation_json: json(fact.observation),
+        observation_json: packedJson(fact.observation),
         retry_at: fact.retryAt ?? null,
       });
     }
@@ -209,8 +214,8 @@ export function writeProjectionRows(
       turn_id: m.request.turnId,
       step_id: m.stepId,
       status: m.status,
-      request_json: JSON.stringify(m.request),
-      response_json: json(m.response),
+      request_json: storeProjectionPayload(db, JSON.stringify(m.request)),
+      response_json: packedJson(m.response),
       assistant_message_id: m.assistantMessageId ?? null,
       failure_json: json(m.failure),
       charged_usage_json: json(m.chargedUsage),

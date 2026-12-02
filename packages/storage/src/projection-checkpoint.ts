@@ -1,3 +1,4 @@
+import { packStoredJson, unpackStoredJson } from './stored-json.js';
 import { createHash } from 'node:crypto';
 import { isEventPosition, RuntimeError } from '@saturn-universe/core';
 import type { EventPosition } from '@saturn-universe/core';
@@ -90,7 +91,12 @@ export function readCheckpoint(db: Database, generation: number, head: EventPosi
     throw new RuntimeError('REBUILD_REQUIRED', 'missing or outdated checkpoint');
   if (!row.command_boundary)
     throw new RuntimeError('REBUILD_REQUIRED', 'checkpoint cursor is not a committed command boundary');
-  const serialized = String(row.snapshot_json);
+  let serialized: string;
+  try {
+    serialized = unpackStoredJson(String(row.snapshot_json));
+  } catch {
+    throw new RuntimeError('REBUILD_REQUIRED', 'invalid checkpoint encoding');
+  }
   const digest = snapshotDigest(serialized);
   if (digest !== row.snapshot_hash) throw new RuntimeError('REBUILD_REQUIRED', 'invalid checkpoint digest');
   // The generation digest is populated only for a checkpoint at the head.
@@ -119,7 +125,7 @@ export function writeCheckpoint(db: Database, state: ProjectionState, generation
     globalScope,
     coreProjectionVersion,
     BigInt(state.through),
-    serialized,
+    packStoredJson(serialized),
     digest,
   );
   db.prepare('UPDATE projection_generations SET digest=? WHERE generation=?').run(digest, generation);

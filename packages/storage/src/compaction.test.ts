@@ -30,6 +30,7 @@ import type {
 import type { ProjectionState } from '@saturn-universe/projections';
 import { openSqliteStore } from '../dist/index.js';
 import { Sqlite } from './driver.js';
+import { unpackStoredJson } from './stored-json.js';
 
 const time = '2026-11-24T00:00:00.000Z';
 const hash = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex');
@@ -636,7 +637,7 @@ describe('storage & projection compaction regression', () => {
 
         const snapshotJson = checkpointRows[0]!.snapshot_json;
         const snapshotBytes = Buffer.byteLength(snapshotJson, 'utf8');
-        const parsedSnapshot = JSON.parse(snapshotJson) as ProjectionState;
+        const parsedSnapshot = JSON.parse(unpackStoredJson(snapshotJson)) as ProjectionState;
 
         // Verify settled models, surface.requests, and continuations carry zero heavy O(N^2) fields
         expect(Object.keys(parsedSnapshot.surfaces[agentSessionId]!.requests)).toHaveLength(0);
@@ -656,14 +657,17 @@ describe('storage & projection compaction regression', () => {
           expect(block.maxOutputTokens).toBe(1024);
         }
 
-        const modelReqRows = db.prepare('SELECT request_json FROM model_requests').all() as {
-          request_json: string;
-        }[];
+        const modelReqRows = db
+          .prepare(
+            'SELECT m.request_json,d.request_json AS decoded FROM model_requests m JOIN model_requests_decoded d USING(generation,request_id)',
+          )
+          .all() as { decoded: string; request_json: string }[];
         expect(modelReqRows).toHaveLength(steps);
+        expect(modelReqRows.some((row) => row.request_json.startsWith('['))).toBe(true);
         let modelReqBytes = 0;
         for (const row of modelReqRows) {
           modelReqBytes += Buffer.byteLength(row.request_json, 'utf8');
-          const parsed = JSON.parse(row.request_json);
+          const parsed = JSON.parse(row.decoded);
           expect(parsed.messages).toBeUndefined();
           expect(parsed.tools).toBeUndefined();
           expect(parsed.responses.fullInput).toBeUndefined();
@@ -687,7 +691,7 @@ describe('storage & projection compaction regression', () => {
         expect(snapshotBytes).toBeLessThan(2 * 1024 * 1024);
         expect(modelReqBytes).toBeLessThan(512 * 1024);
         expect(modelRequestedEventBytes).toBeLessThan(512 * 1024);
-        expect(fileBytes).toBeLessThan(5 * 1024 * 1024);
+        expect(fileBytes).toBeLessThan(1.25 * 1024 * 1024);
       } finally {
         db.close();
       }

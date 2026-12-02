@@ -1,3 +1,5 @@
+import { storeEventPayload } from './event-payload.js';
+import { indexProjectionPayloads } from './projection-payload.js';
 import { parentPort, workerData } from 'node:worker_threads';
 import { existsSync } from 'node:fs';
 import { copyFile, mkdtemp, mkdir, rename, rm } from 'node:fs/promises';
@@ -35,7 +37,7 @@ import {
   type ProjectionState,
 } from '@saturn-universe/projections';
 import { Sqlite, type Row, type Database, type Statement } from './driver.js';
-import { initializeDatabaseSchema } from './database-schema.js';
+import { deleteRetiredCheckpoints, initializeDatabaseSchema } from './database-schema.js';
 import { canonicalDigest } from './integrity.js';
 import {
   insertProjectionGeneration,
@@ -80,6 +82,7 @@ const options = workerData as SqliteWorkerOptions;
 const LARGE_CHECKPOINT_BYTES = 4_000_000;
 const LARGE_CHECKPOINT_COOLDOWN_MS = 180_000;
 const DATABASE_BUSY_TIMEOUT_MS = 5000;
+const WAL_CHECKPOINT_BYTES = 2 * 1024 * 1024;
 const db = new Sqlite(options.filename);
 const artifactStore = new LocalArtifactStore(options.artifactRoot);
 let epoch = 0;
@@ -132,7 +135,7 @@ const commands = {
   readStream(stream: StreamRef, after: number, limit: number) {
     return db
       .prepare(
-        'SELECT * FROM events WHERE scope_kind=? AND stream_id=? AND stream_seq>? ORDER BY stream_seq LIMIT ?',
+        'SELECT * FROM events_decoded WHERE scope_kind=? AND stream_id=? AND stream_seq>? ORDER BY stream_seq LIMIT ?',
       )
       .safeIntegers()
       .all(stream.kind, stream.id, after, limit)
@@ -141,7 +144,9 @@ const commands = {
   readGlobal,
   readRunPage(runId: RunId, after: EventPosition, through: EventPosition, limit: number) {
     return db
-      .prepare('SELECT * FROM events WHERE run_id=? AND position>? AND position<=? ORDER BY position LIMIT ?')
+      .prepare(
+        'SELECT * FROM events_decoded WHERE run_id=? AND position>? AND position<=? ORDER BY position LIMIT ?',
+      )
       .safeIntegers()
       .all(runId, BigInt(after), BigInt(through), limit)
       .map(eventFromRow);
@@ -170,7 +175,7 @@ const commands = {
     const terminalEventParameters = terminalRunEventTypes.map(() => '?').join(', ');
     return db
       .prepare(
-        `SELECT * FROM events WHERE run_id=? AND position>? AND position<=? AND (
+        `SELECT * FROM events_decoded WHERE run_id=? AND position>? AND position<=? AND (
         event_type IN ('run.started','run.paused','run.resumed',${terminalEventParameters},'run.plugin.availability',
           'run.team.planned','run.team.member.stop_requested','run.team.message.sent','run.search.started','run.search.branch.created',
           'run.search.branch.evaluated','run.search.converged','model.failed')
@@ -185,7 +190,7 @@ const commands = {
     return Boolean(
       db
         .prepare(
-          `SELECT 1 FROM events WHERE run_id=? AND event_type IN ('tool.call.completed','tool.call.settled')
+          `SELECT 1 FROM events_decoded WHERE run_id=? AND event_type IN ('tool.call.completed','tool.call.settled')
         AND (json_extract(payload_json,'$.result.outcome.data.kind')='review_numeric_data'
           OR json_extract(payload_json,'$.message.result.outcome.data.kind')='review_numeric_data') LIMIT 1`,
         )
@@ -212,7 +217,7 @@ const commands = {
       for (const event of events) rows.set(event.id, event);
     for (const id of eventIds) {
       if (rows.has(id)) continue;
-      const row = db.prepare('SELECT * FROM events WHERE event_id=?').safeIntegers().get(id);
+      const row = db.prepare('SELECT * FROM events_decoded WHERE event_id=?').safeIntegers().get(id);
       if (row) {
         const event = eventFromRow(row);
         rows.set(event.id, event);
@@ -345,8 +350,12 @@ function requireWriteLease(requestEpoch = epoch): void {
 async function open() {
   db.pragma(`busy_timeout=${DATABASE_BUSY_TIMEOUT_MS}`);
   db.pragma('foreign_keys=ON');
+  db.pragma('page_size=4096');
+  db.pragma('auto_vacuum=INCREMENTAL');
   await enableWriteAheadLog();
   db.pragma('synchronous=FULL');
+  const pageBytes = Number(db.prepare('PRAGMA page_size').get()!.page_size);
+  db.pragma('wal_autocheckpoint=' + Math.max(1, Math.floor(WAL_CHECKPOINT_BYTES / pageBytes)));
   const integrity = db
     .transaction(() => {
       if (initializeDatabaseSchema(db)) {
@@ -375,7 +384,26 @@ async function open() {
       return verified;
     })
     .immediate();
+  reclaimFreePages();
   return { epoch, generation, startupTimings, ...integrity };
+}
+
+function reclaimFreePages(): void {
+  // Startup can rebuild under an outer transaction; reclaim after it commits.
+  if (db.inTransaction) return;
+  try {
+    if (db.prepare('PRAGMA auto_vacuum').get()!.auto_vacuum === 0) {
+      // Existing WAL databases need a one-time rewrite to add auto-vacuum metadata.
+      db.pragma('auto_vacuum=INCREMENTAL');
+      db.exec('VACUUM');
+    } else {
+      db.exec('PRAGMA incremental_vacuum');
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? '';
+    if (!/^(SQLITE_BUSY|SQLITE_LOCKED|SQLITE_FULL)(_|$)/.test(code)) throw error;
+    process.emitWarning('SQLite page reclamation deferred until the next open', { code });
+  }
 }
 
 // The storage worker owns one connection. These statements use fixed SQL and
@@ -539,8 +567,9 @@ function insertEvent(e: RuntimeEvent): void {
     e.metadata.commandEventIndex,
     e.metadata.commandEventCount,
     JSON.stringify(e.metadata.actor),
-    JSON.stringify(e.payload),
+    storeEventPayload(db, JSON.stringify(e.payload)),
   );
+  indexProjectionPayloads(db, BigInt(e.position), e.type, e.payload);
 }
 function eventFromRow(row: Row): RuntimeEvent {
   if (row.envelope_version !== 1n || row.event_version !== 1n)
@@ -602,7 +631,7 @@ function nextStepOrdinal(turnId: TurnId): number {
 function readRunTails(runs: readonly JournalRunCursor[]): JournalAppendSnapshot['tails'] {
   if (!runs.length) return [];
   const query = journalStatement(
-    'SELECT * FROM events WHERE run_id=? AND position>? ORDER BY position',
+    'SELECT * FROM events_decoded WHERE run_id=? AND position>? ORDER BY position',
   ).safeIntegers();
   return runs.map(({ runId, after }) => ({
     runId,
@@ -611,7 +640,7 @@ function readRunTails(runs: readonly JournalRunCursor[]): JournalAppendSnapshot[
 }
 function readGlobal(after: EventPosition, through: EventPosition, limit: number): RuntimeEvent[] {
   return db
-    .prepare('SELECT * FROM events WHERE position>? AND position<=? ORDER BY position LIMIT ?')
+    .prepare('SELECT * FROM events_decoded WHERE position>? AND position<=? ORDER BY position LIMIT ?')
     .safeIntegers()
     .all(BigInt(after), BigInt(through), limit)
     .map(eventFromRow);
@@ -620,7 +649,7 @@ function readGlobal(after: EventPosition, through: EventPosition, limit: number)
 // Replay and backup coverage read ranges that begin and end at command boundaries.
 function* readCompleteEventLog(database: Database, after: EventPosition, through: EventPosition) {
   const rows = database
-    .prepare('SELECT * FROM events WHERE position>? AND position<=? ORDER BY position')
+    .prepare('SELECT * FROM events_decoded WHERE position>? AND position<=? ORDER BY position')
     .safeIntegers()
     .iterate(BigInt(after), BigInt(through));
   let first: RuntimeEvent['metadata'] | undefined;
@@ -665,7 +694,9 @@ function scanBackupCoverage(database: Database, through: EventPosition) {
 }
 
 function receipt(commandId: string, deduplicated: boolean): CommitReceipt {
-  const events = journalStatement('SELECT * FROM events WHERE command_id=? ORDER BY command_event_index')
+  const events = journalStatement(
+    'SELECT * FROM events_decoded WHERE command_id=? ORDER BY command_event_index',
+  )
     .safeIntegers()
     .all(commandId)
     .map(eventFromRow);
@@ -735,12 +766,14 @@ function rebuild(through?: EventPosition) {
       db.prepare(
         'INSERT INTO projection_meta VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET active_generation=excluded.active_generation',
       ).run(target);
+      db.exec(deleteRetiredCheckpoints);
       return { target, replayed, checkpointBytes };
     })
     .immediate();
   generation = rebuilt.target;
   state = rebuilt.replayed;
   checkpoint = checkpointMark(state.through, rebuilt.checkpointBytes);
+  reclaimFreePages();
   return { generation, through: state.through, digest: canonicalDigest(state) };
 }
 function verify(database: Database) {

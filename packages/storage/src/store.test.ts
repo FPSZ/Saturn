@@ -26,6 +26,7 @@ import type {
 import { openSqliteStore, restoreSqliteBackup } from '../dist/index.js';
 import { writeFixtureBackupManifest } from '../test/backup-fixtures.js';
 import { Sqlite } from './driver.js';
+import { storeEventPayload } from './event-payload.js';
 
 const workspaceId = 'w' as WorkspaceId;
 const time = '2026-11-10T00:00:00.000Z';
@@ -202,6 +203,106 @@ describe('real worker SQLite commits', () => {
       expect(await store.head()).toBe('1');
     } finally {
       await store.close();
+    }
+  });
+
+  it('deduplicates identical event payloads and rolls back uncommitted blobs', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/storage-content-addressing-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    const store = await openSqliteStore({ filename, instanceId: 'content-addressing' });
+    const db = new Sqlite(filename);
+    try {
+      const opened = workspace('file:///' + 'same large payload/'.repeat(80));
+      const blobs = db.prepare('SELECT count(*) AS n FROM blobs');
+      db.exec(
+        "CREATE TRIGGER reject_create BEFORE INSERT ON workspaces BEGIN SELECT RAISE(ABORT,'injected projection failure'); END",
+      );
+      await expect(store.commit(request(store.epoch, [opened]))).rejects.toMatchObject({
+        code: 'PROJECTION_FAILED',
+      });
+      expect(blobs.get()?.n).toBe(0);
+      db.exec('DROP TRIGGER reject_create');
+
+      const receipt = await store.commit(request(store.epoch, [opened]));
+      expect(receipt.events[0]?.payload).toEqual(opened.payload);
+      const stored = db.prepare('SELECT payload_json FROM events').get()?.payload_json;
+      const repacked = db
+        .transaction(() => storeEventPayload(db, JSON.stringify(opened.payload)))
+        .immediate();
+      expect(repacked).toBe(stored);
+      expect(stored).toBe(
+        JSON.stringify('sha256:' + createHash('sha256').update(JSON.stringify(opened.payload)).digest('hex')),
+      );
+      expect(blobs.get()?.n).toBe(1);
+    } finally {
+      db.close();
+      await store.close();
+    }
+  });
+
+  it('migrates plain JSON atomically and preserves the original event and command receipt', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/storage-json-migration-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    const store = await openSqliteStore({ filename, instanceId: 'original', checkpointInterval: 1 });
+    const input = request(store.epoch, [workspace('file:///' + '資料/'.repeat(1024))]);
+    const receipt = await store.commit(input);
+    const snapshot = await store.snapshot();
+    const events = await store.readGlobal('0' as EventPosition, snapshot.state.through, 10);
+    await store.close();
+
+    // Recreate the v2 representation for this single-workspace fixture.
+    const db = new Sqlite(filename);
+    try {
+      const guard = String(
+        db.prepare("SELECT sql FROM sqlite_schema WHERE name='events_no_update'").get()!.sql,
+      );
+      db.transaction(() => {
+        db.exec(`DROP TRIGGER events_no_update;
+          UPDATE events SET payload_json=(SELECT d.payload_json FROM events_decoded d WHERE d.position=events.position);
+          DROP VIEW events_decoded;
+          DROP TABLE blobs;
+          DROP VIEW session_messages_decoded;
+          DROP VIEW model_requests_decoded;
+          DROP VIEW tool_calls_decoded;
+          DROP VIEW tool_executions_decoded;
+          DROP TABLE projection_payload_sources;
+          UPDATE checkpoints SET snapshot_json=saturn_unpack_json(snapshot_json);
+          DELETE FROM schema_migrations WHERE version>=3;`);
+        db.exec(guard);
+      })();
+      db.exec(
+        "CREATE TRIGGER reject_pack BEFORE UPDATE ON checkpoints BEGIN SELECT RAISE(ABORT,'interrupted migration'); END",
+      );
+      await expect(openSqliteStore({ filename, instanceId: 'failed' })).rejects.toThrow(
+        'interrupted migration',
+      );
+      expect(db.prepare('SELECT max(version) AS version FROM schema_migrations').get()?.version).toBe(2);
+      expect(db.prepare('SELECT json_type(payload_json) AS kind FROM events').get()?.kind).toBe('object');
+      expect(() => db.exec('UPDATE events SET payload_json=payload_json')).toThrow('events are append-only');
+      db.exec('DROP TRIGGER reject_pack');
+    } finally {
+      db.close();
+    }
+
+    const upgraded = await openSqliteStore({ filename, instanceId: 'retry' });
+    try {
+      expect(await upgraded.readGlobal('0' as EventPosition, snapshot.state.through, 10)).toEqual(events);
+      expect((await upgraded.receipt(input.commandId, input.commandHash))?.events).toEqual(receipt.events);
+      await upgraded.rebuild();
+      expect((await upgraded.snapshot()).state).toEqual(snapshot.state);
+      const physical = new Sqlite(filename, { readonly: true });
+      try {
+        expect(physical.prepare('SELECT json_type(payload_json) AS kind FROM events').get()?.kind).toBe(
+          'text',
+        );
+        expect(
+          physical.prepare('SELECT json_type(payload_json) AS kind FROM events_decoded').get()?.kind,
+        ).toBe('object');
+      } finally {
+        physical.close();
+      }
+    } finally {
+      await upgraded.close();
     }
   });
 
@@ -656,12 +757,16 @@ describe('real worker SQLite commits', () => {
         expect(
           db.prepare("SELECT COUNT(*) value FROM projection_generations WHERE status='active'").get()!.value,
         ).toBe(1);
+        const checkpoints = db.prepare('SELECT generation FROM checkpoints ORDER BY generation');
+        expect(checkpoints.all()).toEqual([{ generation: original.generation }]);
         db.exec('DROP TRIGGER reject_rebuild');
+        const rebuilt = await store.rebuild();
+        expect((await store.snapshot()).state).toEqual(original.state);
+        expect(checkpoints.all()).toEqual([{ generation: rebuilt.generation }]);
+        expect(db.prepare('PRAGMA auto_vacuum').get()?.auto_vacuum).toBe(2);
       } finally {
         db.close();
       }
-      await store.rebuild();
-      expect((await store.snapshot()).state).toEqual(original.state);
     } finally {
       await store.close();
     }

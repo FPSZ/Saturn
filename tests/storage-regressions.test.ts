@@ -501,32 +501,38 @@ it('reports Surface protocol errors as INVALID_TRANSITION', () => {
   }
 });
 
-it.each(['retired', 'behind', 'old-version', 'checkpoint-digest', 'checkpoint-shape', 'checkpoint-bytes'])(
-  'rebuilds only invalid projection cache: %s',
-  async (failure) => {
-    const f = await fixture();
-    const before = await f.store.snapshot();
-    await f.store.close();
-    stores.delete(f.store);
-    const db = new Sqlite(f.filename);
-    try {
-      if (failure === 'retired') db.exec("UPDATE projection_generations SET status='retired'");
-      if (failure === 'behind') db.exec('UPDATE projection_generations SET through_position=0');
-      if (failure === 'old-version') db.exec('UPDATE checkpoints SET projection_version=4');
-      if (failure === 'checkpoint-digest') db.exec("UPDATE checkpoints SET snapshot_hash='bad'");
-      if (failure === 'checkpoint-shape') db.exec("UPDATE checkpoints SET snapshot_json='[]'");
-      if (failure === 'checkpoint-bytes')
-        db.exec("UPDATE checkpoints SET snapshot_json=' ' || snapshot_json");
-    } finally {
-      db.close();
-    }
-    const reopened = await openSqliteStore({ filename: f.filename, instanceId: 'reopen' });
-    stores.add(reopened);
-    const after = await reopened.snapshot();
-    expect(after.generation).toBeGreaterThan(before.generation);
-    expect(after.state).toEqual(before.state);
-  },
-);
+it.each([
+  'retired',
+  'behind',
+  'old-version',
+  'checkpoint-digest',
+  'checkpoint-shape',
+  'checkpoint-bytes',
+  'packed-checkpoint',
+])('rebuilds only invalid projection cache: %s', async (failure) => {
+  const f = await fixture();
+  const before = await f.store.snapshot();
+  await f.store.close();
+  stores.delete(f.store);
+  const db = new Sqlite(f.filename);
+  try {
+    if (failure === 'retired') db.exec("UPDATE projection_generations SET status='retired'");
+    if (failure === 'behind') db.exec('UPDATE projection_generations SET through_position=0');
+    if (failure === 'old-version') db.exec('UPDATE checkpoints SET projection_version=4');
+    if (failure === 'checkpoint-digest') db.exec("UPDATE checkpoints SET snapshot_hash='bad'");
+    if (failure === 'checkpoint-shape') db.exec("UPDATE checkpoints SET snapshot_json='[]'");
+    if (failure === 'packed-checkpoint')
+      db.prepare('UPDATE checkpoints SET snapshot_json=?').run(JSON.stringify('zstd1:AAAA'));
+    if (failure === 'checkpoint-bytes') db.exec("UPDATE checkpoints SET snapshot_json=' ' || snapshot_json");
+  } finally {
+    db.close();
+  }
+  const reopened = await openSqliteStore({ filename: f.filename, instanceId: 'reopen' });
+  stores.add(reopened);
+  const after = await reopened.snapshot();
+  expect(after.generation).toBeGreaterThan(before.generation);
+  expect(after.state).toEqual(before.state);
+});
 
 it('rebuilds outdated projection rows even with a current-version checkpoint', async () => {
   const f = await fixture();
