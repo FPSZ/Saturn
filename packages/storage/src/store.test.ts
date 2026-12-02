@@ -26,6 +26,7 @@ import type {
 import { openSqliteStore, restoreSqliteBackup } from '../dist/index.js';
 import { writeFixtureBackupManifest } from '../test/backup-fixtures.js';
 import { Sqlite } from './driver.js';
+import { storeEventPayload } from './event-payload.js';
 
 const workspaceId = 'w' as WorkspaceId;
 const time = '2026-11-10T00:00:00.000Z';
@@ -201,6 +202,40 @@ describe('real worker SQLite commits', () => {
     try {
       expect(await store.head()).toBe('1');
     } finally {
+      await store.close();
+    }
+  });
+
+  it('deduplicates identical event payloads and rolls back uncommitted blobs', async () => {
+    const root = await mkdtemp(path.resolve('.tmp/storage-content-addressing-'));
+    const filename = path.join(root, 'runtime.sqlite');
+    const store = await openSqliteStore({ filename, instanceId: 'content-addressing' });
+    const db = new Sqlite(filename);
+    try {
+      const opened = workspace('file:///' + 'same large payload/'.repeat(80));
+      const blobs = db.prepare('SELECT count(*) AS n FROM blobs');
+      db.exec(
+        "CREATE TRIGGER reject_create BEFORE INSERT ON workspaces BEGIN SELECT RAISE(ABORT,'injected projection failure'); END",
+      );
+      await expect(store.commit(request(store.epoch, [opened]))).rejects.toMatchObject({
+        code: 'PROJECTION_FAILED',
+      });
+      expect(blobs.get()?.n).toBe(0);
+      db.exec('DROP TRIGGER reject_create');
+
+      const receipt = await store.commit(request(store.epoch, [opened]));
+      expect(receipt.events[0]?.payload).toEqual(opened.payload);
+      const stored = db.prepare('SELECT payload_json FROM events').get()?.payload_json;
+      const repacked = db
+        .transaction(() => storeEventPayload(db, JSON.stringify(opened.payload)))
+        .immediate();
+      expect(repacked).toBe(stored);
+      expect(stored).toBe(
+        JSON.stringify('sha256:' + createHash('sha256').update(JSON.stringify(opened.payload)).digest('hex')),
+      );
+      expect(blobs.get()?.n).toBe(1);
+    } finally {
+      db.close();
       await store.close();
     }
   });
