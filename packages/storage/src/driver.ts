@@ -21,6 +21,7 @@ export interface Database {
   prepare(sql: string): Statement;
   exec(sql: string): void;
   pragma(sql: string): unknown;
+  readonly inTransaction: boolean;
   transaction<T>(fn: () => T): { (): T; immediate(): T };
   backup(destination: string): Promise<unknown>;
   close(): void;

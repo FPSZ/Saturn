@@ -722,12 +722,16 @@ describe('real worker SQLite commits', () => {
         expect(
           db.prepare("SELECT COUNT(*) value FROM projection_generations WHERE status='active'").get()!.value,
         ).toBe(1);
+        const checkpoints = db.prepare('SELECT generation FROM checkpoints ORDER BY generation');
+        expect(checkpoints.all()).toEqual([{ generation: original.generation }]);
         db.exec('DROP TRIGGER reject_rebuild');
+        const rebuilt = await store.rebuild();
+        expect((await store.snapshot()).state).toEqual(original.state);
+        expect(checkpoints.all()).toEqual([{ generation: rebuilt.generation }]);
+        expect(db.prepare('PRAGMA auto_vacuum').get()?.auto_vacuum).toBe(2);
       } finally {
         db.close();
       }
-      await store.rebuild();
-      expect((await store.snapshot()).state).toEqual(original.state);
     } finally {
       await store.close();
     }

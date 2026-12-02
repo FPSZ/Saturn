@@ -43,6 +43,12 @@ FROM events e LEFT JOIN blobs b ON b.hash=CASE WHEN substr(e.payload_json,1,8)='
   THEN unhex(substr(e.payload_json,9,64)) END;
 `;
 
+export const deleteRetiredCheckpoints = `
+DELETE FROM checkpoints WHERE generation IN (
+  SELECT generation FROM projection_generations WHERE status='retired'
+);
+`;
+
 const schemaLedger = (
   [
     [1, migration],
@@ -50,6 +56,7 @@ const schemaLedger = (
     [3, packedJsonMigration],
     [4, eventPayloadMigration],
     [5, projectionPayloadMigration],
+    [6, deleteRetiredCheckpoints],
   ] as const
 ).map(([version, sql]) => ({
   version,

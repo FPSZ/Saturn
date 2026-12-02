@@ -37,7 +37,7 @@ import {
   type ProjectionState,
 } from '@saturn-universe/projections';
 import { Sqlite, type Row, type Database, type Statement } from './driver.js';
-import { initializeDatabaseSchema } from './database-schema.js';
+import { deleteRetiredCheckpoints, initializeDatabaseSchema } from './database-schema.js';
 import { canonicalDigest } from './integrity.js';
 import {
   insertProjectionGeneration,
@@ -384,19 +384,26 @@ async function open() {
       return verified;
     })
     .immediate();
-  // Existing WAL databases need a one-time rewrite to add auto-vacuum metadata.
-  // A later open can retry if SQLite could not reclaim the file now.
-  if (db.prepare('PRAGMA auto_vacuum').get()!.auto_vacuum === 0) {
-    try {
+  reclaimFreePages();
+  return { epoch, generation, startupTimings, ...integrity };
+}
+
+function reclaimFreePages(): void {
+  // Startup can rebuild under an outer transaction; reclaim after it commits.
+  if (db.inTransaction) return;
+  try {
+    if (db.prepare('PRAGMA auto_vacuum').get()!.auto_vacuum === 0) {
+      // Existing WAL databases need a one-time rewrite to add auto-vacuum metadata.
       db.pragma('auto_vacuum=INCREMENTAL');
       db.exec('VACUUM');
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code ?? '';
-      if (!/^(SQLITE_BUSY|SQLITE_LOCKED|SQLITE_FULL)(_|$)/.test(code)) throw error;
-      process.emitWarning('SQLite page reclamation deferred until the next open', { code });
+    } else {
+      db.exec('PRAGMA incremental_vacuum');
     }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? '';
+    if (!/^(SQLITE_BUSY|SQLITE_LOCKED|SQLITE_FULL)(_|$)/.test(code)) throw error;
+    process.emitWarning('SQLite page reclamation deferred until the next open', { code });
   }
-  return { epoch, generation, startupTimings, ...integrity };
 }
 
 // The storage worker owns one connection. These statements use fixed SQL and
@@ -759,12 +766,14 @@ function rebuild(through?: EventPosition) {
       db.prepare(
         'INSERT INTO projection_meta VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET active_generation=excluded.active_generation',
       ).run(target);
+      db.exec(deleteRetiredCheckpoints);
       return { target, replayed, checkpointBytes };
     })
     .immediate();
   generation = rebuilt.target;
   state = rebuilt.replayed;
   checkpoint = checkpointMark(state.through, rebuilt.checkpointBytes);
+  reclaimFreePages();
   return { generation, through: state.through, digest: canonicalDigest(state) };
 }
 function verify(database: Database) {
