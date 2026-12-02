@@ -37,7 +37,7 @@ import {
 import type { Registry } from '@saturn-universe/tools';
 import type { RequiredHostPlugin } from '../apps/runtime-host/src/cordis/required-host-plugin.js';
 import { hash } from './fixtures/event-fixtures.js';
-import { callItem, modelFixture, nativeResponse } from './fixtures/responses-fixtures.js';
+import { callItem, modelFixture, nativeResponse, textItem } from './fixtures/responses-fixtures.js';
 import { composeRuntime } from '../apps/runtime-host/src/composition.js';
 import { formatProviderCatalog, parseProviderCatalog } from '../apps/runtime-host/src/provider-catalog.js';
 import * as hostContext from '../apps/runtime-host/src/cordis/host-context.js';
@@ -140,7 +140,10 @@ function captureTools(prepare?: (registry: Registry) => void) {
   return () => registry;
 }
 
-async function setup(model: Parameters<typeof modelFixture>[0], { metadata = false } = {}) {
+async function setup(
+  model: Parameters<typeof modelFixture>[0],
+  { metadata = false, maxActiveDepth1 }: { metadata?: boolean; maxActiveDepth1?: number } = {},
+) {
   const fixture = await modelFixture(model);
   const root = await mkdtemp(path.resolve('.tmp/cordis-bindings-'));
   vi.spyOn(envProbe, 'probeHostEnvironment').mockResolvedValue({
@@ -170,6 +173,18 @@ async function setup(model: Parameters<typeof modelFixture>[0], { metadata = fal
           version: 1,
           workspace_tools: true,
           default_profile: 'fixture',
+          ...(maxActiveDepth1 !== undefined
+            ? {
+                run_defaults: { mode_ref: 'async@1' },
+                modes: {
+                  'async@1': {
+                    display_name: 'Async Team Mode',
+                    sandbox: { backend: 'host', scope: 'none' },
+                    team: { async_coordinator: true, max_active_depth1: maxActiveDepth1 },
+                  },
+                },
+              }
+            : {}),
           profiles: {
             fixture: {
               provider_id: 'fixture',
@@ -713,6 +728,166 @@ it.each([false, true])(
       await f.store.rebuild();
       expect((await f.store.toolReader.read(call!.call.id)).result).toEqual(expectedResult);
     } finally {
+      await f.close();
+    }
+  },
+);
+
+it.each(['tool_outcome_unknown', 'approval'] as const)(
+  'stops an async worker paused for %s and immediately backfills its Depth-1 slot',
+  async (pauseReason) => {
+    const unknown = pauseReason === 'tool_outcome_unknown';
+    const pauseObserved = gate();
+    const finishReplacement = gate();
+    const stopReason = 'Replace the blocked worker';
+    const workerReady = 'Paused worker is starting its tool';
+    const invoke = vi.fn<ToolHandler['invoke']>(async () => ({
+      effect: 'unknown',
+      outcome: { status: 'error', error: { code: 'UNKNOWN', message: 'No receipt', retryable: false } },
+    }));
+    captureTools((registry) => {
+      registry.release('counter', '1');
+      registry.register(counterVersion, { invoke }, currentWorkspaceVersions);
+    });
+
+    const tool = (name: string, args: object, id: string) => ({
+      response: nativeResponse([callItem(name, JSON.stringify(args), id)]),
+    });
+    const spawn = (id: string, task: string, callId: string) =>
+      tool('spawn_team', { reason: 'Delegate work', members: [{ id, parent: 'main', task }] }, callId);
+    const f = await setup(
+      async (body, index) => {
+        const input = requestInput(body);
+        const task = JSON.stringify(input[0]);
+        const context = JSON.stringify(input);
+        const returned = (id: string) =>
+          input.some(({ type, call_id }) => type === 'function_call_output' && call_id === id);
+        if (task.includes('PAUSE_AND_STOP_WORKER')) {
+          if (returned('worker_notice')) return { response: counterCall() };
+          return tool('team_notify_parent', { message: workerReady }, 'worker_notice');
+        }
+        if (task.includes('REPLACEMENT_WORKER')) {
+          await finishReplacement.promise;
+          return {
+            response: nativeResponse([textItem('Replacement finished.', 'final_answer', 'msg_replacement')]),
+          };
+        }
+        if (index === 0) return spawn('blocked', 'PAUSE_AND_STOP_WORKER', 'initial_spawn');
+        if (context.includes('Replacement finished.') || returned('backfill_spawn'))
+          return {
+            response: nativeResponse([textItem('Acknowledged.', 'final_answer', `msg_ack_${index}`)]),
+          };
+        if (context.includes('requestedBy') && context.includes(stopReason))
+          return spawn('replacement', 'REPLACEMENT_WORKER', 'backfill_spawn');
+        if (returned('stop_blocked'))
+          return {
+            response: nativeResponse([textItem('Stop requested.', 'final_answer', `msg_stop_${index}`)]),
+          };
+        if (returned('probe_cap'))
+          return tool('team_stop_member', { memberId: 'blocked', reason: stopReason }, 'stop_blocked');
+        if (context.includes(workerReady)) {
+          await pauseObserved.promise;
+          return spawn('replacement', 'REPLACEMENT_WORKER', 'probe_cap');
+        }
+        return { response: nativeResponse([textItem('Waiting.', 'final_answer', `msg_wait_${index}`)]) };
+      },
+      { maxActiveDepth1: 1 },
+    );
+
+    try {
+      const { runId } = await f.submit(f.sessionId, unknown ? 'full' : undefined);
+      const team = () => f.store.stateReader.team!(runId);
+      const member = async (id: string) => (await team())?.members.find((entry) => entry.id === id);
+      await expect.poll(async () => (await member('blocked'))?.status, { timeout: 8000 }).toBe('paused');
+      const blockedTurnId = (await member('blocked'))!.turnId!;
+      expect(await f.store.stateReader.turnResult(blockedTurnId)).toMatchObject({
+        status: 'paused',
+        reason: pauseReason,
+      });
+      const [pending] = await f.store.toolReader.pending(blockedTurnId);
+      expect(pending?.status).toBe(unknown ? 'outcome_unknown' : 'waiting_approval');
+      expect((await f.state(runId)).status).toBe('running');
+      pauseObserved.resolve();
+
+      const main = (await member('main'))!;
+      const outcomes = async () =>
+        (await f.store.surfaceReader.read(main.agentSessionId)).items.flatMap(({ message }) =>
+          message.role === 'tool' ? [message.result.outcome] : [],
+        );
+      await expect.poll(outcomes, { timeout: 8000 }).toContainEqual(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            kind: 'team_stop_member',
+            memberId: 'blocked',
+            status: 'accepted',
+          }),
+        }),
+      );
+      expect(await outcomes()).toContainEqual(
+        expect.objectContaining({
+          error: expect.objectContaining({
+            message: expect.stringContaining('max_active_depth1 is 1, currently 1 active'),
+          }),
+        }),
+      );
+      await expect.poll(async () => (await member('replacement'))?.status, { timeout: 8000 }).toBe('running');
+      expect(await member('blocked')).toMatchObject({
+        status: 'stopped',
+        stopRequest: { requestedBy: 'main', reason: stopReason },
+      });
+      expect((await f.state(runId)).status).toBe('running');
+      expect((await f.state(runId)).blockedTurnIds).not.toContain(blockedTurnId);
+      const report = (await team())?.inbox.find(
+        ({ messageId }) => messageId === `${blockedTurnId}:stop-report:main`,
+      );
+      expect(report).toMatchObject({ from: 'blocked', to: 'main', readAt: expect.any(String) });
+      expect(JSON.parse(report!.text)).toEqual({
+        status: 'stopped',
+        memberId: 'blocked',
+        requestedBy: 'main',
+        reason: stopReason,
+        cleanup: unknown ? 'tool_outcome_unconfirmed' : 'complete',
+        ...(unknown ? { unresolvedToolCallIds: [pending!.call.id] } : {}),
+      });
+      expect(await f.events(runId)).toContainEqual(
+        expect.objectContaining({
+          type: 'turn.interrupted',
+          payload: expect.objectContaining({
+            turnId: blockedTurnId,
+            reason: 'cancelled',
+            stoppedByMain: true,
+          }),
+        }),
+      );
+      expect(invoke).toHaveBeenCalledTimes(unknown ? 1 : 0);
+      if (!unknown) {
+        expect(await f.store.toolReader.read(pending!.call.id)).toMatchObject({
+          status: 'settled',
+          approval: { status: 'denied' },
+          result: { outcome: { status: 'cancelled' } },
+        });
+      }
+
+      finishReplacement.resolve();
+      await f.status(runId, unknown ? 'failed' : 'completed');
+      if (unknown) {
+        expect(await f.events(runId)).toContainEqual(
+          expect.objectContaining({
+            type: 'run.failed',
+            payload: expect.objectContaining({
+              error: expect.objectContaining({ code: 'WORKER_STOP_OUTCOME_UNKNOWN' }),
+            }),
+          }),
+        );
+      }
+      expect((await member('replacement'))?.status).toBe('completed');
+      const [beforeTeam, beforeRun] = await Promise.all([team(), f.state(runId)]);
+      await f.store.rebuild();
+      expect(await team()).toEqual(beforeTeam);
+      expect(await f.state(runId)).toEqual(beforeRun);
+    } finally {
+      pauseObserved.resolve();
+      finishReplacement.resolve();
       await f.close();
     }
   },

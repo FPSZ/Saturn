@@ -387,13 +387,13 @@ export function projectTeamStopRequest(
     !config ||
     !isAsyncCoordinatorConfig(config) ||
     !worker?.parent ||
-    worker.status !== 'running' ||
+    !['running', 'paused'].includes(worker.status) ||
     worker.turnId !== turnId ||
     worker.stopRequest ||
     !reason.trim() ||
     reason.length > 4000
   )
-    invalid('member stop requires a running worker and the main coordinator');
+    invalid('member stop requires a running or paused worker and the main coordinator');
   s.teams[runId] = {
     ...team,
     members: team.members.map((member) =>
