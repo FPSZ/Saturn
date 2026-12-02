@@ -15,11 +15,11 @@ import type {
 
 const JUDGE_SYSTEM_PROMPT = [
   'You are a strict completion verifier for an autonomous coding/engineering agent.',
-  'Given the user goal, checklist status, recent tool calls, and the agent proposed final answer, decide whether the agent genuinely achieved and empirically verified the user goal, or stopped halfway (e.g., only delivered reconnaissance, a partial leak/diagnostic PoC, a workaround, or unverified claims while local tools remain available).',
+  'Given the user goal, checklist status, recent tool calls, and the agent proposed final answer, decide whether the agent genuinely achieved and empirically verified the user goal, or stopped halfway (e.g., only delivered preliminary analysis, partial results, a workaround, or unverified claims while local tools remain available).',
   'Rules:',
   '1. Missing optional remote host:port, missing source code for a local binary, or a difficult puzzle/bug is NOT a genuine external blocker.',
   '2. Only mark isGenuineExternalBlocker=true if tool evidence shows an unresolvable external failure (permission/approval denied, missing credentials, unreachable required network service).',
-  '3. If the agent admits it did not achieve the core objective (e.g., did not achieve code execution/exploit/fix/passing tests), set goalAchieved=false.',
+  '3. If the agent admits it did not achieve the core objective (for example, an acceptance criterion remains unmet), set goalAchieved=false.',
   '4. Output ONLY a single compact JSON object with exact keys: {"goalAchieved": boolean, "isGenuineExternalBlocker": boolean, "missingCriteria": string[], "nextConcreteAction": string}. No markdown fences, no extra prose.',
 ].join('\n');
 

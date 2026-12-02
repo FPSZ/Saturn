@@ -8,8 +8,8 @@ This guide explains how to design, configure, extend, and test custom **Modes** 
 
 One Runtime Host owns the workspace, SQLite journal, and artifact store. It opens them once for all sessions. The startup Mode is the default for sessions without a selection.
 
-1. The Host starts with built-in Modes, scans `$SATURN_HOME/modes/*/mode.toml` (default `~/.saturn/modes/*/mode.toml`), then applies `[modes."<ref>"]` overrides from `config.toml`. The scan sorts directories by name and uses the last definition when packages share a ref. Config overrides preserve fields they omit.
-2. The Host and CLI use the same selector. A versioned reference selects that exact mode. A short name such as `ctf` selects the highest matching version. Two digit-only versions compare numerically. Other pairs compare using locale order. The legacy name `m4-c` selects `default@1`.
+1. The Host starts with the built-in `default@1` Mode, scans `$SATURN_HOME/modes/*/mode.toml` (default `~/.saturn/modes/*/mode.toml`), then applies `[modes."<ref>"]` overrides from `config.toml`. The scan sorts directories by name and uses the last definition when packages share a ref. Config overrides preserve fields they omit.
+2. The Host and CLI use the same selector. A versioned reference selects that exact mode. A short name such as `code-audit` selects the highest matching version. Two digit-only versions compare numerically. Other pairs compare using locale order. The legacy name `m4-c` selects `default@1`.
 3. In an open session, use `/mode <name|name@version>` or send `session.mode.select` with `sessionId` and `modeRef`. The Host returns `SESSION_BUSY` while a Run is created, running, paused, or cancelling. Every accepted Run freezes its Mode and contributions for its lifetime. An explicit Mode on `run.submit` must match the session's selection or default.
 4. The Host mounts each in-use Mode in an isolated Cordis scope. When the last session leaves a scope, the Host disposes its plugins, hooks, and tools before activating the next scope. Other sessions can continue using their scopes. The Host appends `session.mode.selected` after activation succeeds. Failed activation restores the previous scope and selection. `session.query` reports the persisted Mode after recovery. `host.status` reports the startup default.
 5. When building a model request, Saturn represents calls from older Modes to tools absent from the current tool list as historical text. It includes the tool name, up to 512 UTF-8 bytes of arguments, and up to 1,024 UTF-8 bytes of result text. It removes those calls and results from the request's tool blocks and rebuilds the provider replay prefix without their private state. The journal retains the original messages. Active Turn calls and persisted replay prefixes keep their original semantics.
@@ -225,6 +225,8 @@ task = "Review this request: {{prompt}}"
 
 Each member of `spawn_team` may set `modeRef` to a short name such as `beta` or a versioned reference such as `beta@1`. The Host validates every explicit selector before accepting the dispatch. A member that omits `modeRef` inherits its parent's Mode. A worker using a different Mode gets that Mode's prompts, tools, plugins, and budgets within the parent Run's limits. Saturn retains the worker's Cordis scope while the worker is active and releases its reference when it finishes, fails, or is stopped, including on Run cancellation. Sessions and other workers using that scope keep their own references.
 
+When async coordination uses a per-run-and-worker container sandbox, the coordinator snapshots the session’s assets directory. Each depth-one worker supplies its own `workSubpath`, which a depth-two worker can inherit.
+
 ### Important Invariants
 
 - **Do not duplicate top-level & nested prompt/tool keys**: `instructions`, `allowed_tools`, and `denied_tools` can be specified either directly under `[modes."..."]` or under `[modes."...".prompts]` / `[modes."...".tools]`, not both simultaneously.
@@ -304,25 +306,21 @@ Valid `SaturnPluginScopeV1` shapes:
 
 ---
 
-## 4. Reference Walkthrough: `ctf@1`
+## 4. Official External Mode Bundles
 
-The built-in `ctf@1` Mode (`apps/runtime-host/src/modes.ts` + `plugins/saturn-plugin-ctf/`) demonstrates all extension mechanisms working together:
+Saturn Universe distributes domain workflows in standalone Mode Bundle v1 repositories. [knowledge-wiki](https://github.com/Saturn-Universe/knowledge-wiki) declares several Mode refs in one manifest and bundles its own prompts, plugin, and skills. It supports building, reviewing, and querying a local source-backed wiki.
 
-1. **Plugin Entry (`plugins/saturn-plugin-ctf/index.mjs`)**:
-   - Validates `[modes."ctf@1"]` settings (`max_active_challenges`, `max_helpers_per_challenge`, `board_port`, `auto_submit`, `max_remote_instances`, etc.) in `settingsFor()`.
-   - Manages per-session challenge boards, platform adapters (`ctfd`, `gzctf`, `ctfplus`), instance leases, and cleans up board/ledger handles via `api.onDispose()`.
-2. **Per-Challenge Evidence-Checked Ledger (`src/ledger.mjs`)**:
-   - Registers `ctf_record_fact`, `ctf_record_hypothesis`, and `ctf_query_ledger` scoped to each challenge (`challengeId` on `main` or bound `workSubpath` on workers).
-   - Rejects `confidence = "verified"` facts without non-empty `evidence`, and rejects `verified` / `falsified` hypotheses without `outcome` and `evidence`.
-   - Persists append-only JSONL under `<workspaceRoot>/.saturn/sessions/<sessionId>/plugins/ctf/ledgers/<challengeId>.jsonl`.
-3. **Challenge Board & Live WebUI (`src/board.mjs`, `src/server.mjs`, `src/view.mjs`)**:
-   - Registers `ctf_scan_workspace`, `ctf_board_init`, `ctf_board_register`, `ctf_board_update`, and `ctf_board_status`.
-   - Serves a live loopback challenge board (`/board`) with SSE updates and per-challenge ledger inspection.
-4. **Role-Scoped Policies (`apps/runtime-host/src/modes.ts`)**:
-   - Defines global `prompts.instructions` and role-scoped sections for `main` (`<ctf_coordinator_policy>`) and `worker` (`<ctf_worker_policy>`).
-5. **Mode & Sandbox Binding (`apps/runtime-host/src/modes.ts`)**:
-   - Binds the `ctf` plugin with explicit `allowedTools`, `readOnlyTools`, and `autoApproveTools`.
-   - Configures `docker` backend, `per_run_and_worker` scope, `saturn-sandbox:latest`, `network: 'none'`, `capAdd: ['SYS_PTRACE']`, resource limits, 24h TTL retention, `workerAllowTargetServices: true`, and `fallbackPolicy: 'fail_closed'`.
+```sh
+saturn --version
+saturn doctor
+saturn mode install https://github.com/Saturn-Universe/knowledge-wiki
+saturn mode list
+saturn mode check
+saturn --mode wiki-query@1
+saturn mode remove knowledge-wiki
+```
+
+Run `saturn mode check <local-directory>` to validate an unpacked bundle before installing it. The former built-in `ctf@1` has moved out of the core.
 
 ---
 
@@ -384,8 +382,8 @@ saturn mode install https://github.com/example/code-audit.git --ref v1.2.0
 
 ### Automated Testing
 
-- **Plugin unit tests**: Test `setup(api, rawConfig)` with a lightweight mock `SaturnPluginRegistrarV1` object (see `tests/ctf-plugin.test.ts` for board, ledger, platform, and scope isolation assertions).
-- **Host Mode integration tests**: Follow `tests/single-host-mode.test.ts` using `composeRuntime(store, root, undefined, { configFile, mode: 'code-audit@1' })` with `modelFixture` from `tests/fixtures/responses-fixtures.ts` to verify prompt injection, tool allowlists, sandbox configuration, live switching, rollback, and historical tool projection.
+- **Plugin unit tests**: Test `setup(api, rawConfig)` with a lightweight mock `SaturnPluginRegistrarV1` object.
+- **Host Mode integration tests**: Follow `tests/single-host-mode.test.ts` using `composeRuntime(store, root, { configFile, mode: 'code-audit@1' })` with `modelFixture` from `tests/fixtures/responses-fixtures.ts` to verify prompt injection, tool allowlists, sandbox configuration, live switching, rollback, and historical tool projection.
 
 Run the existing Mode and Plugin test suites to verify your environment:
 

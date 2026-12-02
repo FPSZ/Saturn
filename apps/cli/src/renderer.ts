@@ -743,7 +743,7 @@ function resolveToolBlock(input: UnifiedToolBlockInput): ToolBlock | undefined {
   const str = (value: unknown, limit: number) =>
     typeof value === 'string' ? value.trim().slice(0, limit) : '';
 
-  if (name === 'security_record_fact' || name === 'ctf_record_fact') {
+  if (name === 'security_record_fact') {
     const id = str(dataObj.id, 80);
     const category = str(dataObj.category, 80);
     return {
@@ -752,7 +752,7 @@ function resolveToolBlock(input: UnifiedToolBlockInput): ToolBlock | undefined {
       ...(category ? { category } : {}),
     };
   }
-  if (name === 'security_record_hypothesis' || name === 'ctf_record_hypothesis') {
+  if (name === 'security_record_hypothesis') {
     const id = str(dataObj.id, 80);
     const status = str(dataObj.status, 80);
     return {
@@ -1360,7 +1360,7 @@ export function renderReplHelp(): string {
     '  /skill [list|show|toggle|clear] [name] Inspect or toggle discovered/versioned skills',
     '  /mcp [list|trust|untrust|show] [name]  Inspect MCP servers and manage workspace .mcp.json trust',
     '  /config [show|check|init] [--force]    Inspect or initialize ~/.saturn/ config',
-    '  /board                                 查看当前 CTF 看板 WebUI 地址',
+    '  /board                                 查看当前模式插件的看板 WebUI 地址',
     '  /pwd                                   Print current workspace path',
     '  /shortcuts                             查看全屏终端快捷键',
     '  /clear                                 Clear terminal screen',

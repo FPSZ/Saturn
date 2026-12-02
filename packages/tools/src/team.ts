@@ -52,10 +52,6 @@ interface SpawnTeamInput {
 
 const MAIN_PARENT_ALIASES = new Set(['coordinator', 'root', 'self']);
 
-function isCtfModeRef(modeRef?: string): boolean {
-  return modeRef === 'ctf@1' || Boolean(modeRef?.startsWith('ctf@'));
-}
-
 export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolBinding {
   const includeSandboxProfile = options?.includeSandboxProfile === true;
   const includeWorkSubpath = options?.includeWorkSubpath === true;
@@ -111,7 +107,7 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
                         minLength: 1,
                         maxLength: 512,
                         description:
-                          "Relative directory path under workspace root mounted at container /workspace root. Required for Depth-1 workers in ctf@1 mode; Depth-2 helpers omit it to inherit their parent worker's workSubpath.",
+                          'Relative directory path under workspace root mounted at container /workspace root. A worker can omit it to inherit its parent worker’s workSubpath.',
                       },
                     }
                   : {}),
@@ -186,24 +182,13 @@ export function createSpawnTeamTool(options?: CreateSpawnTeamToolOptions): ToolB
             ...(modeRef !== undefined ? { modeRef } : {}),
           });
         }
-        if (includeWorkSubpath && isCtfModeRef(caller.modeRef) && caller.depth === 0) {
-          for (const member of members) {
-            if (member.parent !== 'main') continue;
-            if (typeof member.workSubpath !== 'string' || !member.workSubpath.trim()) {
-              return invalidTeam(
-                `In ctf@1 mode, every Depth-1 worker spawned by main (member "${member.id}") must provide a non-empty workSubpath matching its challenge directory name (for example, "task_01"). Do not omit workSubpath.`,
-              );
-            }
-          }
-        }
         if (caller.depth === 0 && caller.maxActiveDepth1 !== undefined) {
           const requestedDepth1 = members.filter((member) => member.parent === 'main').length;
           const activeDepth1 = caller.activeDepth1Count ?? 0;
           const availableSlots = Math.max(0, caller.maxActiveDepth1 - activeDepth1);
           if (requestedDepth1 > availableSlots) {
-            const limit = isCtfModeRef(caller.modeRef) ? 'max_active_challenges' : 'max_active_depth1';
             return invalidTeam(
-              `Cannot spawn ${requestedDepth1} Depth-1 worker(s): ${limit} is ${caller.maxActiveDepth1}, currently ${activeDepth1} active Depth-1 worker(s) (${availableSlots} slot(s) available). Spawn at most ${availableSlots} Depth-1 worker(s) now and backfill incrementally as active workers complete.`,
+              `Cannot spawn ${requestedDepth1} Depth-1 worker(s): max_active_depth1 is ${caller.maxActiveDepth1}, currently ${activeDepth1} active Depth-1 worker(s) (${availableSlots} slot(s) available). Spawn at most ${availableSlots} Depth-1 worker(s) now and backfill incrementally as active workers complete.`,
             );
           }
         }

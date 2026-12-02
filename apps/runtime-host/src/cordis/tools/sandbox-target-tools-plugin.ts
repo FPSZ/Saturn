@@ -64,7 +64,7 @@ export function createSandboxTargetToolBindings(sandbox: SandboxManager): readon
       name: sandboxTargetUpToolName,
       version: '1',
       description:
-        'Start an isolated target service container on a per-run --internal Docker network (no external internet access) with a snapshot of the current /workspace, optional read-only seed files (such as /flag), and allowlisted capabilities (e.g. SYS_CHROOT). Returns { targetId, name, host, port, network, status, initialLogs } so the main sandbox can connect to host:port.',
+        'Start an isolated target service container on a per-run --internal Docker network (no external internet access) with a snapshot of the current /workspace, optional read-only seed files (such as /fixtures/settings.json), and allowlisted capabilities (e.g. SYS_CHROOT). Returns { targetId, name, host, port, network, status, initialLogs } so the main sandbox can connect to host:port.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -96,7 +96,7 @@ export function createSandboxTargetToolBindings(sandbox: SandboxManager): readon
             type: 'object',
             additionalProperties: { type: 'string' },
             description:
-              'Optional map of absolute container paths (e.g. "/flag") to read-only file contents.',
+              'Optional map of absolute container paths (for example, "/fixtures/settings.json") to read-only file contents.',
           },
           readyTimeoutMs: {
             type: 'integer',

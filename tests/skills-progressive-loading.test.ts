@@ -290,18 +290,18 @@ describe('Agent Skills progressive disclosure integration', () => {
     }
   });
 
-  it('discovers native <available_skills> consistently in both ctf@1 and default@1 without security skill index', async () => {
-    const directory = await mkdtemp(path.resolve('.tmp/skills-ctf-avail-'));
+  it('discovers native <available_skills> consistently in both review@1 and default@1 without security skill index', async () => {
+    const directory = await mkdtemp(path.resolve('.tmp/skills-review-avail-'));
     const root = path.join(directory, 'workspace');
     const home = path.join(directory, 'saturn-home');
     const agentsHome = path.join(directory, 'agents-home');
     await mkdir(root, { recursive: true });
-    await mkdir(path.join(home, 'skills', 'saturn-pwn'), { recursive: true });
+    await mkdir(path.join(home, 'skills', 'project-review'), { recursive: true });
     await mkdir(path.join(agentsHome, 'skills', 'helper-skill'), { recursive: true });
 
     await writeFile(
-      path.join(home, 'skills', 'saturn-pwn', 'SKILL.md'),
-      '---\nname: saturn-pwn\ndescription: Binary exploitation methodology\n---\n# Saturn Pwn\n',
+      path.join(home, 'skills', 'project-review', 'SKILL.md'),
+      '---\nname: project-review\ndescription: Binary exploitation methodology\n---\n# Saturn Pwn\n',
       'utf8',
     );
     await writeFile(
@@ -341,7 +341,7 @@ describe('Agent Skills progressive disclosure integration', () => {
           default_profile: 'fixture',
           workspace_tools: true,
           modes: {
-            'ctf@1': {
+            'review@1': {
               sandbox: { backend: 'host', scope: 'none' },
             },
           },
@@ -414,16 +414,16 @@ describe('Agent Skills progressive disclosure integration', () => {
     };
 
     try {
-      const ctfInstructions = await runInMode('ctf@1');
-      expect(ctfInstructions).not.toContain('<security_skills_index>');
-      const ctfAvailMatch = /<available_skills>[\s\S]*?<\/available_skills>/.exec(ctfInstructions);
-      expect(ctfAvailMatch?.[0]).toContain('saturn-pwn');
-      expect(ctfAvailMatch?.[0]).toContain('helper-skill');
+      const reviewInstructions = await runInMode('review@1');
+      expect(reviewInstructions).not.toContain('<security_skills_index>');
+      const reviewAvailMatch = /<available_skills>[\s\S]*?<\/available_skills>/.exec(reviewInstructions);
+      expect(reviewAvailMatch?.[0]).toContain('project-review');
+      expect(reviewAvailMatch?.[0]).toContain('helper-skill');
 
       const defaultInstructions = await runInMode('default@1');
       expect(defaultInstructions).not.toContain('<security_skills_index>');
       const defaultAvailMatch = /<available_skills>[\s\S]*?<\/available_skills>/.exec(defaultInstructions);
-      expect(defaultAvailMatch?.[0]).toContain('saturn-pwn');
+      expect(defaultAvailMatch?.[0]).toContain('project-review');
       expect(defaultAvailMatch?.[0]).toContain('helper-skill');
     } finally {
       await fixture.close();

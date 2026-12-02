@@ -95,7 +95,7 @@ it('lists built-ins and installed bundles through the CLI with version, Mode ref
   });
   expect(JSON.parse(stdout)).toEqual({
     ok: true,
-    builtins: ['default@1', 'ctf@1'],
+    builtins: ['default@1'],
     bundles: [
       {
         directory: 'installed-name',

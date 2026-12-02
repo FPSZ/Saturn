@@ -12,7 +12,7 @@ import {
   pluginIdSchema,
 } from './plugin-configuration.js';
 import { configuredPluginGrantFields, validConfiguredPluginGrant } from './plugin-tool-grants.js';
-import { configuredRunBudgetShape, unlimitedInt } from './run-budget.js';
+import { configuredRunBudgetShape } from './run-budget.js';
 import { modeCompactionSchema, modeRetrySchema } from './runtime-tuning.js';
 
 const maxFileBytes = 64 * 1024;
@@ -223,18 +223,6 @@ const modeDefinitionShape = {
   limits: modeLimitsSchema.optional(),
   retry: modeRetrySchema.optional(),
   compaction: modeCompactionSchema.optional(),
-  max_active_challenges: z.number().int().min(1).optional(),
-  max_helpers_per_challenge: z.number().int().min(0).optional(),
-  per_challenge_wall_time_ms: unlimitedInt().optional(),
-  worker_soft_checkpoint_ms: unlimitedInt().optional(),
-  board_port: z.number().int().min(0).max(65535).optional(),
-  board_token: z.string().min(1).optional(),
-  board_public_host: z.string().min(1).optional(),
-  coordinator_poll_interval_ms: z.number().int().min(0).optional(),
-  auto_submit: z.boolean().optional(),
-  max_remote_instances: z.number().int().min(1).max(16).optional(),
-  instance_cooldown_ms: z.number().int().min(0).optional(),
-  auto_stop_on_solve: z.boolean().optional(),
 };
 
 type LegacyModeFields = Pick<z.output<typeof modeToolsSchema>, 'allowed_tools' | 'denied_tools'> & {

@@ -339,7 +339,7 @@ export const SLASH_COMMAND_HINTS: readonly (SlashCommandHint & { readonly takesA
   },
   {
     command: '/board',
-    summary: 'Show the active CTF WebUI board URL',
+    summary: 'Show the active Mode plugin WebUI board URL',
     takesArgs: false,
     currentValue: (ctx) => ctx.boardUrl,
   },
@@ -699,13 +699,9 @@ export async function handleSlashCommand(
         return 'continue';
       }
       const modeRef = status?.activeMode?.ref ?? state.activeMode?.ref ?? state.modeRef;
-      if (modeRef !== 'ctf@1') {
-        hooks.writeLine(
-          `当前模式 (${modeRef ?? DEFAULT_MODE_REF}) 未启用 CTF 看板 WebUI；可使用 \`/mode ctf@1\` 切换开启。`,
-        );
-        return 'continue';
-      }
-      hooks.writeLine('CTF 看板 WebUI 暂未就绪或启动失败，请检查 Host 日志或稍后重试 `/board`。');
+      hooks.writeLine(
+        `当前模式 (${modeRef ?? DEFAULT_MODE_REF}) 没有可用的插件看板 WebUI 地址。若插件提供看板，请查看 Host 日志或稍后重试 /board。`,
+      );
       return 'continue';
     }
 
@@ -1331,7 +1327,7 @@ export async function handleSlashCommand(
       }
       const normalizedInput = target === 'clear' || target === 'none' ? DEFAULT_MODE_REF : target;
       if (!modeSelectorPattern.test(normalizedInput)) {
-        throw new Error('Mode 格式无效，请使用短名或版本化名称（如 ctf 或 ctf@1）');
+        throw new Error('Mode 格式无效，请使用短名或版本化名称（如 default 或 default@1）');
       }
       if (hooks.isRunActive?.()) {
         throw new Error('当前有正在执行的任务，请等待完成或先 /cancel 后再切换 Mode');

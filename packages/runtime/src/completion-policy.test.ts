@@ -376,7 +376,7 @@ describe('createContinuationCompletionPolicy', () => {
 
   it('continues when todo_write still has pending or in_progress items, and completes once all todos finish', async () => {
     const pendingSurface = makeSurface([
-      userItem(turn1, 1, '完成当前工作区的挑战'),
+      userItem(turn1, 1, '实现并验证所有数据导出格式'),
       ...toolExchange(
         turn1,
         2,
@@ -407,7 +407,7 @@ describe('createContinuationCompletionPolicy', () => {
     }
 
     const doneSurface = makeSurface([
-      userItem(turn1, 1, '完成当前工作区的挑战'),
+      userItem(turn1, 1, '实现并验证所有数据导出格式'),
       ...toolExchange(
         turn1,
         2,
@@ -437,7 +437,7 @@ describe('createContinuationCompletionPolicy', () => {
 
   it('does NOT treat unverified prose excuses about remote host as an external blocker when no tool failed', async () => {
     const surface = makeSurface([
-      userItem(turn1, 1, '完成当前工作区的挑战'),
+      userItem(turn1, 1, '实现并验证所有数据导出格式'),
       ...toolExchange(turn1, 2, 'run_readonly_command', {
         program: 'objdump',
         args: ['-d', 'chal'],
@@ -453,9 +453,9 @@ describe('createContinuationCompletionPolicy', () => {
     });
   });
 
-  it('continues when assistant surrenders with a partial-goal / info-leak-only deliverable even after running a script and closing todos', async () => {
+  it('continues when assistant surrenders with a partial deliverable even after running a script and closing todos', async () => {
     const surface = makeSurface([
-      userItem(turn1, 1, '完成当前工作区的挑战'),
+      userItem(turn1, 1, '实现并验证所有数据导出格式'),
       ...toolExchange(turn1, 2, 'write_file', { path: 'solve.py' }),
       ...toolExchange(turn1, 3, 'run_process', { program: 'python3', args: ['solve.py'], cwd: '.' }),
       ...toolExchange(
@@ -481,14 +481,14 @@ describe('createContinuationCompletionPolicy', () => {
       finalTextItem(
         turn1,
         5,
-        '已复核并运行本地目标，验证了格式化字符串漏洞，但没有确认可实现代码执行或读取 flag 的利用链。因此，已完成并验证的是信息泄露利用，而不是代码执行或 flag 获取。',
+        '已运行本地脚本并验证了 CSV 导出，目前仅完成了部分要求，尚未实现完整的导出功能。',
       ),
     ]);
     const decision = await policy.decide(makeState(), makeResult(turn1), baseContext(turn1, surface));
     expect(decision).toMatchObject({ kind: 'continue', reason: 'premature_bailout' });
     if (typeof decision === 'object' && decision.kind === 'continue') {
       expect(decision.input).toContain('Continue using the available tools');
-      expect(decision.input).toContain('gdb');
+      expect(decision.input).toContain('verify the complete outcome');
     }
   });
 
@@ -497,7 +497,7 @@ describe('createContinuationCompletionPolicy', () => {
     const asstId = 'm-a-invalid-path' as MessageId;
     const toolMsgId = 'm-t-invalid-path' as MessageId;
     const surface = makeSurface([
-      userItem(turn1, 1, '完成当前工作区的挑战'),
+      userItem(turn1, 1, '实现并验证所有数据导出格式'),
       {
         sourceEventId: 'ev-a-2' as EventId,
         orderSeq: 2,
@@ -738,7 +738,7 @@ describe('createContinuationCompletionPolicy', () => {
 
   it('intercepts self-cancelled core todos when no verified external blocker exists', async () => {
     const surface = makeSurface([
-      userItem(turn1, 1, '完成当前工作区的Pwn题'),
+      userItem(turn1, 1, '完成数据导出并验证所有格式'),
       ...toolExchange(turn1, 2, 'run_process', { program: 'gdb', args: ['-batch'], cwd: '.' }),
       ...toolExchange(
         turn1,
@@ -770,16 +770,12 @@ describe('createContinuationCompletionPolicy', () => {
     }
   });
 
-  it('intercepts rephrased partial-goal surrender ("没有完成代码执行", "尚未建立利用链", "不是完整利用脚本")', async () => {
+  it('intercepts rephrased partial-goal surrender', async () => {
     const surface = makeSurface([
-      userItem(turn1, 1, '完成当前工作区的Pwn题'),
+      userItem(turn1, 1, '完成数据导出并验证所有格式'),
       ...toolExchange(turn1, 2, 'write_file', { path: 'solve.py' }),
       ...toolExchange(turn1, 3, 'run_process', { program: 'python3', args: ['solve.py'], cwd: '.' }),
-      finalTextItem(
-        turn1,
-        4,
-        '**目前没有完成代码执行或拿到 flag**，因此不能把这题称为已解。已在本地动态复现格式化字符串漏洞，但尚未建立通往控制流劫持的利用链。它是漏洞验证脚本，不是完整利用脚本。',
-      ),
+      finalTextItem(turn1, 4, '已在本地验证了 CSV 导出，但还没有完成完整的数据导出功能。'),
     ]);
     const decision = await policy.decide(makeState(), makeResult(turn1), baseContext(turn1, surface));
     expect(decision).toMatchObject({ kind: 'continue', reason: 'premature_bailout' });

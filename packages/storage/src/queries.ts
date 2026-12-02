@@ -621,8 +621,6 @@ function teamMemberSession(state: ProjectionState, id: string) {
 const blockHistoryTools = new Set([
   'security_record_fact',
   'security_record_hypothesis',
-  'ctf_record_fact',
-  'ctf_record_hypothesis',
   'security_skill',
   'skill',
   'web_search',
@@ -943,7 +941,7 @@ export function readSessionExport(
   state: ProjectionState,
   generation: number,
   command: Extract<HostCommand, { type: 'session.export' }>,
-): SessionExportPage & { readonly platformCredentials: readonly string[] } {
+): SessionExportPage & { readonly toolCredentials: readonly string[] } {
   const targetSessionId = state.sessions[command.sessionId]
     ? command.sessionId
     : teamMemberSession(state, command.sessionId).run.sessionId;
@@ -1050,12 +1048,12 @@ export function readSessionExport(
       };
     },
   );
-  const platformCredentials = db
+  const toolCredentials = db
     .prepare(
       `SELECT json_extract(e.payload_json, '$.call.arguments.value.auth') AS auth
        FROM events_decoded e
        WHERE e.session_id = ? AND e.event_type = 'tool.call.requested'
-         AND json_extract(e.payload_json, '$.call.toolName') = 'ctf_platform_connect'`,
+         AND json_type(e.payload_json, '$.call.arguments.value.auth') = 'object'`,
     )
     .all(targetSessionId)
     .flatMap(({ auth }) => {
@@ -1075,7 +1073,7 @@ export function readSessionExport(
     sessionId: targetSessionId,
     through,
     records,
-    platformCredentials,
+    toolCredentials,
     ...(nextAfter ? { nextAfter } : {}),
   };
 }

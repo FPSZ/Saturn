@@ -116,7 +116,7 @@ describe('context prompts', () => {
     expect(sandboxEnv).toContain('unshare');
     expect(sandboxEnv).toContain('network=none');
     expect(sandboxEnv).toContain('/tmp is noexec');
-    expect(sandboxEnv).toContain('LD_PRELOAD');
+    expect(sandboxEnv).toContain('Use local fixtures');
     expect(sandboxEnv).not.toContain('sandbox_target_up');
 
     const targetEnabledEnv = buildEnvironmentContext({

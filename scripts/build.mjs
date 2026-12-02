@@ -2,7 +2,6 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  cpSync,
   existsSync,
   lstatSync,
   readdirSync,
@@ -109,17 +108,9 @@ for (const name of dependencyOrder(graph)) {
     lstatSync(dist, { throwIfNoEntry: false })?.isDirectory();
   if (builtDist) pruneCompilerOutputs(dist, emitted);
   if (name === '@saturn-universe/runtime-host') {
+    // Remove assets left by builds from before plugins were distributed separately.
     const builtinTarget = path.join(dist, 'builtin-plugins');
     rmSync(builtinTarget, { recursive: true, force: true });
-    for (const plugin of ['saturn-plugin-ctf']) {
-      cpSync(path.join(root, 'plugins', plugin), path.join(builtinTarget, plugin), {
-        recursive: true,
-        filter: (src) => {
-          const base = path.basename(src);
-          return base !== 'node_modules' && base !== '.git' && !base.startsWith('.env');
-        },
-      });
-    }
   }
   if (releaseManifest) {
     if (!builtDist) throw new Error(`Release build produced no compiler output for ${name}`);

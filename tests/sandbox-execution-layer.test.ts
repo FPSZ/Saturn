@@ -228,10 +228,43 @@ truncation = "${caps.responses.truncation}"
 metadataParameter = ${caps.responses.metadataParameter}`;
 }
 
+const containerMode = {
+  ref: 'container@1',
+  displayName: 'Container fixture',
+  description: 'Test isolated worker execution',
+  sandbox: {
+    backend: 'docker',
+    scope: 'per_run_and_worker',
+    image: 'saturn-sandbox:latest',
+    network: 'bridge',
+    fallbackPolicy: 'fail_closed',
+    allowTargetServices: true,
+    workerAllowTargetServices: true,
+    maxTargetsPerRun: 2,
+    maxConcurrentContainers: 16,
+    allowedTargetCapabilities: ['SYS_CHROOT'],
+  },
+  team: { asyncCoordinator: true },
+} as const;
+
+const containerModeToml = `
+[modes."container@1".sandbox]
+backend = "docker"
+scope = "per_run_and_worker"
+image = "saturn-sandbox:latest"
+network = "bridge"
+fallback_policy = "fail_closed"
+allow_target_services = true
+worker_allow_target_services = true
+max_targets_per_run = 2
+max_concurrent_containers = 16
+allowed_target_capabilities = ["SYS_CHROOT"]
+`;
+
 async function createSandboxHarness(
   respond: Parameters<typeof modelFixture>[0],
   {
-    mode = 'ctf@1',
+    mode = 'container@1',
     tomlOverride,
     allowUnsafeSandboxFallback = false,
     runner,
@@ -291,7 +324,7 @@ ${capsToml}
     configFile,
     tomlOverride
       ? tomlOverride.replace('__BASE_URL__', fixture.baseURL).replace('__CAPS_TOML__', capsToml)
-      : baseToml,
+      : baseToml + (mode === containerMode.ref ? containerModeToml : ''),
     'utf8',
   );
 
@@ -368,20 +401,10 @@ ${capsToml}
 }
 
 describe('Sandbox Execution Layer integration', () => {
-  it('defines builtin default@1 (host) and ctf@1 (docker) and parses TOML sandbox config', () => {
+  it('defines only the built-in default@1 and parses container sandbox config', () => {
     const byRef = new Map(BUILTIN_MODES.map((m) => [m.ref, m]));
+    expect([...byRef.keys()]).toEqual(['default@1']);
     expect(byRef.get('default@1')?.sandbox).toMatchObject({ backend: 'host', scope: 'none' });
-    expect(byRef.get('ctf@1')?.sandbox).toMatchObject({
-      backend: 'docker',
-      scope: 'per_run_and_worker',
-      image: 'saturn-sandbox:latest',
-      network: 'bridge',
-      capAdd: ['SYS_PTRACE'],
-      fallbackPolicy: 'fail_closed',
-    });
-    expect(byRef.has('security@1')).toBe(false);
-    expect(byRef.has('cve-repro@1')).toBe(false);
-
     const parsed = parseProviderToml(`
 version = 1
 default_profile = "fixture"
@@ -426,7 +449,7 @@ fallback_policy = "fail_closed"
   it('enforces fail-closed onActivate preflight, cleans orphan containers, and supports explicit unsafe fallback', async () => {
     const missingDaemon = createMockRunner({ runtimeOk: false, runtimeReason: 'No Docker daemon' });
     const f1 = await createSandboxHarness(() => ({ response: nativeResponse() }), {
-      mode: 'ctf@1',
+      mode: 'container@1',
       runner: missingDaemon.runner,
     });
     try {
@@ -441,7 +464,7 @@ fallback_policy = "fail_closed"
       orphans: [{ id: 'orphan-123', name: 'saturn-orphan', labels: { 'saturn.managed': 'true' } }],
     });
     const f2 = await createSandboxHarness(() => ({ response: nativeResponse() }), {
-      mode: 'ctf@1',
+      mode: 'container@1',
       runner: missingImage.runner,
     });
     try {
@@ -454,7 +477,7 @@ fallback_policy = "fail_closed"
     // With explicit --allow-unsafe-sandbox-fallback, Host starts and reports fallbackActive
     const fallbackRunner = createMockRunner({ runtimeOk: false });
     const f3 = await createSandboxHarness(() => ({ response: nativeResponse() }), {
-      mode: 'ctf@1',
+      mode: 'container@1',
       allowUnsafeSandboxFallback: true,
       runner: fallbackRunner.runner,
     });
@@ -471,7 +494,7 @@ fallback_policy = "fail_closed"
     }
   });
 
-  it('routes main and per-worker tools into isolated containers, shares host fact-ledger, and cleans up on completion', async () => {
+  it('routes main and worker tools into isolated containers and cleans up on completion', async () => {
     const mock = createMockRunner();
     let mainStep = 0;
     let roStep = 0;
@@ -491,19 +514,20 @@ credential_ref = "env:SATURN_SANDBOX_TEST_KEY"
 
 __CAPS_TOML__
 
-[modes."ctf@1".team]
-async_coordinator = false
+${containerModeToml}
+[[modes."container@1".prompts.roles.worker]]
+text = "SANDBOX_WORKER_FIXTURE"
 `;
 
     const f = await createSandboxHarness(
       (body) => {
-        const isMain = ((body.tools as { name: string }[]) ?? []).some((t) => t.name === 'ctf_board_init');
+        const inputText = JSON.stringify(body.input);
+        const isWorker = String(body.instructions).includes('SANDBOX_WORKER_FIXTURE');
         const outputs = (body.input as Array<{ type: string; call_id?: string; output?: string }>).filter(
           (i) => i.type === 'function_call_output',
         );
 
-        if (!isMain) {
-          const inputText = JSON.stringify(body.input);
+        if (isWorker) {
           if (inputText.includes('AUDIT_ONLY')) {
             if (roStep === 0) {
               roStep++;
@@ -514,27 +538,17 @@ async_coordinator = false
                     JSON.stringify({ path: 'should-fail.txt', content: 'x' }),
                     'ro-write',
                   ),
-                  callItem('ctf_query_ledger', '{}', 'ro-ledger'),
+                  callItem('read_file', JSON.stringify({ path: 'target.txt' }), 'ro-read'),
                 ]),
               };
             }
             return { response: nativeResponse() };
           }
-          if (inputText.includes('BUILD_POC') && rwStep === 0) {
+          if (inputText.includes('BUILD_FIXTURE') && rwStep === 0) {
             rwStep++;
             return {
               response: nativeResponse([
                 callItem('shell', JSON.stringify({ command: 'touch worker_marker' }), 'rw-shell'),
-                callItem(
-                  'ctf_record_fact',
-                  JSON.stringify({
-                    category: 'primitive',
-                    summary: 'Worker verified heap overflow',
-                    confidence: 'verified',
-                    evidence: 'gdb crash dump',
-                  }),
-                  'rw-fact',
-                ),
               ]),
             };
           }
@@ -545,7 +559,6 @@ async_coordinator = false
           mainStep++;
           return {
             response: nativeResponse([
-              callItem('ctf_scan_workspace', '{}', 'main-scan'),
               callItem('shell', JSON.stringify({ command: 'echo main_probe' }), 'main-shell'),
             ]),
           };
@@ -555,33 +568,22 @@ async_coordinator = false
           return {
             response: nativeResponse([
               callItem(
-                'ctf_record_fact',
-                JSON.stringify({
-                  challengeId: 'chal-a',
-                  category: 'target',
-                  summary: 'x86_64 ELF binary',
-                  confidence: 'verified',
-                  evidence: 'file ./target',
-                }),
-                'main-fact',
-              ),
-              callItem(
                 'spawn_team',
                 JSON.stringify({
-                  reason: 'Parallel audit and exploitation',
+                  reason: 'Parallel review and build',
                   members: [
                     {
                       id: 'auditor',
                       parent: 'main',
                       workSubpath: 'chal-a',
-                      task: 'AUDIT_ONLY inspect binary',
+                      task: 'AUDIT_ONLY inspect files',
                       sandboxProfile: 'readonly',
                     },
                     {
-                      id: 'exploiter',
+                      id: 'builder',
                       parent: 'main',
                       workSubpath: 'chal-a',
-                      task: 'BUILD_POC',
+                      task: 'BUILD_FIXTURE',
                       sandboxProfile: 'default',
                     },
                   ],
@@ -593,7 +595,7 @@ async_coordinator = false
         }
         return { response: nativeResponse() };
       },
-      { mode: 'ctf@1', tomlOverride: toml, runner: mock.runner },
+      { mode: 'container@1', tomlOverride: toml, runner: mock.runner },
     );
 
     try {
@@ -624,27 +626,27 @@ async_coordinator = false
       expect(mock.started).toHaveLength(3);
       const mainContainer = mock.started.find((s) => s.spec.memberId === 'main')!;
       const auditorContainer = mock.started.find((s) => s.spec.memberId === 'auditor')!;
-      const exploiterContainer = mock.started.find((s) => s.spec.memberId === 'exploiter')!;
+      const builderContainer = mock.started.find((s) => s.spec.memberId === 'builder')!;
 
       expect(mainContainer.spec.workDirReadOnly).toBe(false);
       expect(auditorContainer.spec.workDirReadOnly).toBe(true);
       expect(auditorContainer.spec.network).toBe('none');
-      expect(exploiterContainer.spec.workDirReadOnly).toBe(false);
+      expect(builderContainer.spec.workDirReadOnly).toBe(false);
 
       // .saturn and .env must NOT exist inside sandbox workDir
       await expect(access(path.join(mainContainer.spec.workDirHost, '.saturn'))).rejects.toThrow();
       await expect(access(path.join(mainContainer.spec.workDirHost, '.env'))).rejects.toThrow();
-      await expect(access(path.join(exploiterContainer.spec.workDirHost, '.saturn'))).rejects.toThrow();
-      await expect(access(path.join(exploiterContainer.spec.workDirHost, '.env'))).rejects.toThrow();
+      await expect(access(path.join(builderContainer.spec.workDirHost, '.saturn'))).rejects.toThrow();
+      await expect(access(path.join(builderContainer.spec.workDirHost, '.env'))).rejects.toThrow();
       await expect(
-        access(path.join(exploiterContainer.spec.workDirHost, 'target.txt')),
+        access(path.join(builderContainer.spec.workDirHost, 'target.txt')),
       ).resolves.toBeUndefined();
 
       // Environment context enriched with Sandbox probe, container workdir, boundaries, and no readonly command list
       const mainInstructions = String(f.fixture.requests[0]!.body.instructions);
       expect(mainInstructions).toContain('Workspace root: /workspace');
       expect(mainInstructions).not.toContain(`Workspace root: ${f.root}`);
-      expect(mainInstructions).not.toContain('Available read-only commands:');
+      expect(mainInstructions).toContain('Available read-only commands: (none)');
       expect(mainInstructions).toContain('Sandbox: backend=docker');
       expect(mainInstructions).toContain('Sandbox probe:');
       expect(mainInstructions).toContain('Sandbox boundaries:');
@@ -656,38 +658,20 @@ async_coordinator = false
         workdir: '/workspace',
       });
       expect(mock.execCalls).toContainEqual({
-        containerId: exploiterContainer.containerId,
+        containerId: builderContainer.containerId,
         command: ['/bin/sh', '-c', 'touch worker_marker'],
         workdir: '/workspace',
       });
 
-      // Readonly worker write_file was rejected with SANDBOX_READONLY, while query_ledger read Main's F1!
+      // The read-only worker can read files in its assigned directory.
       const details = await f.store.runDetails(runId);
       const roWrite = details.tools.find((t) => t.call.providerCallId === 'ro-write');
       expect(roWrite?.result?.outcome).toMatchObject({
         status: 'denied',
         error: { code: 'SANDBOX_READONLY' },
       });
-      const roLedger = details.tools.find((t) => t.call.providerCallId === 'ro-ledger');
-      expect(roLedger?.result?.outcome.status).toBe('success');
-      if (roLedger?.result?.outcome.status === 'success') {
-        expect(JSON.stringify(roLedger.result.outcome.data)).toContain('x86_64 ELF binary');
-      }
-
-      // Host-resident ledger file received both main and worker facts under session isolation
-      const ledgerFile = path.join(
-        f.root,
-        '.saturn',
-        'sessions',
-        sessionId,
-        'plugins',
-        'ctf',
-        'ledgers',
-        'chal-a.jsonl',
-      );
-      const ledgerText = await readFile(ledgerFile, 'utf8');
-      expect(ledgerText).toContain('x86_64 ELF binary');
-      expect(ledgerText).toContain('Worker verified heap overflow');
+      const roRead = details.tools.find((t) => t.call.providerCallId === 'ro-read');
+      expect(roRead?.result?.outcome.status).toBe('success');
 
       // Run completion is committed before the Host finishes sandbox teardown.
       await expect
@@ -696,7 +680,7 @@ async_coordinator = false
           expect.arrayContaining([
             mainContainer.containerId,
             auditorContainer.containerId,
-            exploiterContainer.containerId,
+            builderContainer.containerId,
           ]),
         );
       const mainMetaFile = path.join(
@@ -821,7 +805,7 @@ fallback_policy = "fail_closed"
         await secondTurnHold;
         return { response: nativeResponse() };
       },
-      { mode: 'ctf@1', runner: mock.runner },
+      { mode: 'container@1', runner: mock.runner },
     );
     try {
       await f.start();
@@ -858,10 +842,10 @@ fallback_policy = "fail_closed"
     }
   });
 
-  it('exposes sandbox_target_* only in container security mode and hides them in default@1 and unsafe fallback', async () => {
+  it('exposes sandbox_target_* only in configured container mode and hides them in default@1 and unsafe fallback', async () => {
     const secMock = createMockRunner();
     const sec = await createSandboxHarness(() => ({ response: nativeResponse() }), {
-      mode: 'ctf@1',
+      mode: 'container@1',
       runner: secMock.runner,
     });
     try {
@@ -914,7 +898,7 @@ fallback_policy = "fail_closed"
 
     const fbMock = createMockRunner({ runtimeOk: false });
     const fb = await createSandboxHarness(() => ({ response: nativeResponse() }), {
-      mode: 'ctf@1',
+      mode: 'container@1',
       allowUnsafeSandboxFallback: true,
       runner: fbMock.runner,
     });
@@ -1036,7 +1020,7 @@ fallback_policy = "fail_closed"
         }
         return { response: nativeResponse() };
       },
-      { mode: 'ctf@1', runner: mock.runner },
+      { mode: 'container@1', runner: mock.runner },
     );
 
     try {
@@ -1291,7 +1275,6 @@ fallback_policy = "fail_closed"
   });
 
   it('isolates worker snapshots via workSubpath, inherits parent subpath at depth 2, and rejects traversal', async () => {
-    const ctfMode = BUILTIN_MODES.find((m) => m.ref === 'ctf@1')!;
     const dir = await mkdtemp(path.resolve('.tmp/sandbox-subpath-'));
     try {
       const workspaceDir = path.join(dir, 'workspace');
@@ -1304,9 +1287,9 @@ fallback_policy = "fail_closed"
       const mgr = createSandboxManager({
         root: workspaceDir,
         mode: {
-          ...ctfMode,
+          ...containerMode,
           sandbox: {
-            ...ctfMode.sandbox!,
+            ...containerMode.sandbox!,
             fallbackPolicy: 'fail_closed',
           },
         },
@@ -1381,7 +1364,6 @@ fallback_policy = "fail_closed"
   });
 
   it('isolates target services per_member across workers and enforces workerAllowTargetServices', async () => {
-    const ctfMode = BUILTIN_MODES.find((m) => m.ref === 'ctf@1')!;
     const dir = await mkdtemp(path.resolve('.tmp/sandbox-per-member-'));
     try {
       const workspaceDir = path.join(dir, 'workspace');
@@ -1393,9 +1375,9 @@ fallback_policy = "fail_closed"
       const mgrDenied = createSandboxManager({
         root: workspaceDir,
         mode: {
-          ...ctfMode,
+          ...containerMode,
           sandbox: {
-            ...ctfMode.sandbox!,
+            ...containerMode.sandbox!,
             allowTargetServices: true,
             workerAllowTargetServices: false,
           },
@@ -1430,9 +1412,9 @@ fallback_policy = "fail_closed"
       const mgr = createSandboxManager({
         root: workspaceDir,
         mode: {
-          ...ctfMode,
+          ...containerMode,
           sandbox: {
-            ...ctfMode.sandbox!,
+            ...containerMode.sandbox!,
             allowTargetServices: true,
             workerAllowTargetServices: true,
             maxTargetsPerRun: 4,
@@ -1500,7 +1482,6 @@ fallback_policy = "fail_closed"
   });
 
   it('enforces maxConcurrentContainers cap and cascades cleanup in teardownWorker', async () => {
-    const ctfMode = BUILTIN_MODES.find((m) => m.ref === 'ctf@1')!;
     const dir = await mkdtemp(path.resolve('.tmp/sandbox-pool-cascade-'));
     try {
       const workspaceDir = path.join(dir, 'workspace');
@@ -1512,9 +1493,9 @@ fallback_policy = "fail_closed"
       const mgrCap = createSandboxManager({
         root: workspaceDir,
         mode: {
-          ...ctfMode,
+          ...containerMode,
           sandbox: {
-            ...ctfMode.sandbox!,
+            ...containerMode.sandbox!,
             allowTargetServices: true,
             workerAllowTargetServices: true,
             maxConcurrentContainers: 3,
@@ -1557,9 +1538,9 @@ fallback_policy = "fail_closed"
       const mgrCascade = createSandboxManager({
         root: workspaceDir,
         mode: {
-          ...ctfMode,
+          ...containerMode,
           sandbox: {
-            ...ctfMode.sandbox!,
+            ...containerMode.sandbox!,
             allowTargetServices: true,
             workerAllowTargetServices: true,
             maxConcurrentContainers: 6,
@@ -1619,8 +1600,8 @@ fallback_policy = "fail_closed"
       expect(w1Target.targetId).not.toBe(leafTarget.targetId);
       await mgrCascade.dispose();
 
-      // 3. Option B per-session sandbox isolation: ctf@1 main snapshots ONLY its session assets dir
-      const sessionRoot = path.join(dir, 'ctf-session-ws');
+      // 3. Option B per-session sandbox isolation: an async coordinator snapshots its session assets directory
+      const sessionRoot = path.join(dir, 'isolated-session-ws');
       const sessADir = path.join(sessionRoot, '.saturn', 'sessions', 'sess-alpha', 'assets', 'chal-1');
       const sessBDir = path.join(sessionRoot, '.saturn', 'sessions', 'sess-beta', 'assets', 'chal-1');
       await mkdir(sessADir, { recursive: true });
@@ -1632,7 +1613,7 @@ fallback_policy = "fail_closed"
       const mockSess = createMockRunner();
       const mgrSess = createSandboxManager({
         root: sessionRoot,
-        mode: ctfMode,
+        mode: containerMode,
         logger: { info: () => {}, error: () => {} },
         runner: mockSess.runner,
       });
@@ -1808,7 +1789,7 @@ fallback_policy = "fail_closed"
 
   it('keeps quota-exceeded sessions fail-closed even when unsafe startup fallback is enabled', async () => {
     const dir = await mkdtemp(path.resolve('.tmp/sandbox-quota-fallback-'));
-    const base = BUILTIN_MODES.find((m) => m.ref === 'ctf@1')!;
+    const base = containerMode;
     const mode = {
       ...base,
       sandbox: {

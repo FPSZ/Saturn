@@ -8,10 +8,9 @@
 
 <p><a href="README.md">中文</a> · <strong>English</strong></p>
 
-<p><strong>Everything is a Mode — One local runtime for every security agent framework.</strong></p>
+<p><strong>Saturn is a local multi-agent runtime you can extend with Modes.</strong></p>
 
 <p>
-  Penetration testing, security auditing, CTF, and CVE reproduction — switch scenarios with a single <code>--mode</code> flag instead of rewriting a new agent framework every time.<br>
   Built-in multi-agent orchestration powered by the <a href="https://github.com/cordiverse/cordis">Cordis</a> plugin system lets you compose prompts, toolsets, sandboxes, and live boards into pluggable Modes.
 </p>
 
@@ -24,7 +23,7 @@
 
 <p>
   <a href="#3-minute-quickstart">Quickstart</a> ·
-  <a href="#built-in-security-mode">Built-in Mode</a> ·
+  <a href="#modes-and-bundles">Modes and Bundles</a> ·
   <a href="#runtime-architecture">Architecture</a> ·
   <a href="#configuration">Configuration</a> ·
   <a href="docs/mode-development.md">Build a Mode</a> ·
@@ -36,7 +35,7 @@
 </div>
 
 ```bash
-saturn --mode ctf   # Concurrent container solvers · platform sync · live challenge board (/board)
+saturn --mode default@1
 ```
 
 <!-- TUI Demo Preview: save terminal recording to docs/assets/tui-demo.gif and uncomment below -->
@@ -44,18 +43,17 @@ saturn --mode ctf   # Concurrent container solvers · platform sync · live chal
 
 ## Why Saturn
 
-- **Everything is a Mode, composable on [Cordis](https://github.com/cordiverse/cordis)**: Package prompts, toolsets, container images, permission policies, and web boards into self-contained Modes. Security audits, CTF, and CVE reproduction share one local runtime core with zero cross-mode residue.
+- **Everything is a Mode, composable on [Cordis](https://github.com/cordiverse/cordis)**: Package prompts, toolsets, container images, permission policies, and web boards into self-contained Modes. Different domain workflows share the same local runtime.
 - **Real container isolation, `fail_closed` by default**: Supports Docker / gVisor / Sysbox with `per_run_and_worker` isolation (every concurrent task gets its own container, excluding `.saturn/` and `.env*`). If the container runtime is unavailable, Saturn refuses execution instead of silently falling back to the host.
 - **Multi-agent orchestration with crash-safe `/resume`**: A coordinator decomposes and dispatches subtasks across isolated containers while persisting every event to local SQLite. Resume interrupted sessions with `/resume`, redirect live runs with `/steer`, or ask side questions with `/btw`.
-- **Evidence chains and live boards for security workflows**: Built-in fact and hypothesis ledgers track targets, verified findings, and execution evidence; CTF mode ships with a live web challenge board (`/board`) and concurrent solvers for traceable results.
 
-## Built-in Security Mode
+## Modes and Bundles
 
-| Mode | Use Case | Default Sandbox Backend | Core Capabilities |
-| --- | --- | --- | --- |
-| `ctf@1` | Automated CTF solving | `docker` (`per_run_and_worker`) | Concurrent container solvers, CTFd / GZCTF / CTFPlus platform sync & target instance leases, and live web challenge board (`/board`) |
+Saturn ships with one built-in Mode, `default@1`, for general development and engineering. Domain workflows are distributed from standalone Mode Bundle v1 repositories. The former built-in `ctf@1` has moved out of the core.
 
-> Package penetration testing, code auditing, CVE reproduction, or other vertical security workflows as custom Modes with `pnpm mode:create`. [Mode Quickstart (zh-CN)](docs/mode-quickstart.zh-CN.md) · [Mode Development Guide](docs/mode-development.md)
+- [knowledge-wiki](https://github.com/Saturn-Universe/knowledge-wiki) is a Saturn Universe bundle for building, reviewing, and querying a local wiki backed by source documents.
+
+Install a bundle directly from Git with `saturn mode install <git-url>`. A bundle includes its Mode definitions and any prompts, plugins, and skills it needs. See the [Mode Development Guide](docs/mode-development.md) to create a bundle.
 
 ## Runtime Architecture
 
@@ -67,7 +65,7 @@ saturn --mode ctf   # Concurrent container solvers · platform sync · live chal
 
 ## 3-Minute Quickstart
 
-Prerequisites: **Node.js `>= 26`**, **Docker** (source builds require **pnpm `12.18.0`**; **Sysbox** is optional if you configure custom Modes with a Sysbox sandbox).
+The CLI requires Node.js `>= 26`. Installing a bundle from a Git URL requires Git. Source builds require pnpm `12.18.0`. Container-based Modes also require their selected container backend and image.
 
 ### 1. Install CLI (npm or source build)
 
@@ -88,17 +86,24 @@ pnpm install --frozen-lockfile && pnpm build && pnpm link:cli
 ### 2. Configure Provider & Credentials
 
 ```bash
+saturn --version        # Print the CLI version
 saturn provider add     # Interactively connect a provider, save keys under ~/.saturn/, and pick a model
-saturn config check     # Validate ~/.saturn/config.toml and the active profile
+saturn doctor           # Check Node.js, SQLite, Docker, configuration, and installed Modes
 ```
 
-### 3. Prepare the Sandbox Image & Launch a Security Mode
+### 3. Launch Saturn or install an external Mode
 
 ```bash
-# Build the unified saturn-sandbox:latest image from source (or pull via install.sh / install.ps1)
-./docker/sandboxes/build.sh
-saturn --mode ctf
+saturn --mode default@1
+saturn mode list
+saturn mode install https://github.com/Saturn-Universe/knowledge-wiki
+saturn mode check
+saturn --mode wiki-query@1
+# Remove the bundle by its installed directory name when you no longer need it
+saturn mode remove knowledge-wiki
 ```
+
+Use `saturn mode check <local-directory>` to validate a local bundle before installing it.
 
 ## Configuration
 
@@ -115,7 +120,7 @@ credential_ref = "env:SATURN_PROVIDER_API_KEY"
 models = ["example-model"]
 
 [run_defaults]
-mode_ref = "ctf@1"
+mode_ref = "default@1"
 permission_mode = "default"
 
 [modes."custom@1".plugins.my_plugin]
@@ -153,7 +158,7 @@ See the full template in [`config.example.toml`](config.example.toml), which cov
 ## Common Interactive & Management Commands
 
 - **Session & Mode Control**: `/mode` to inspect or switch Mode, `/resume` to continue from SQLite state, `/permission [strict|default|full]` to adjust approval policy.
-- **Live Intervention & Board**: `/steer` to guide an active run, `/btw` for side questions without polluting history, `/board` to open the live web board, `/usage` to inspect token usage.
+- **Live Intervention & Board**: `/steer` to guide an active run, `/btw` for side questions without polluting history, `/board` to show the active Mode plugin’s web board URL, `/usage` to inspect token usage.
 
 ```bash
 # Skills · MCP · Sandbox Lifecycle
@@ -165,24 +170,23 @@ saturn sandbox list && saturn sandbox clean --older-than 24
 ## FAQ
 
 1. **What is the difference between a Mode, Plugin, Skill, and MCP?**
-   In short: a **Skill** is an instruction playbook, an **MCP** server exposes external tools, a **Plugin** is Cordis extension code running inside the Host, and a **Mode** packages prompts, plugins, sandbox policies, and boards into one complete security workflow. Pick a `--mode` for daily use, add Skills/MCP for quick capabilities, or build a Mode to package a full vertical workflow.
+   In short: a **Skill** is an instruction playbook, an **MCP** server exposes external tools, a **Plugin** is Cordis extension code running inside the Host, and a **Mode** packages prompts, plugins, sandbox policies, and boards into a complete workflow. Pick a `--mode` for daily use, add Skills/MCP for quick capabilities, or build a Mode to package a full vertical workflow.
 2. **Why does it refuse to run without Docker?**
-   Security Modes (such as `ctf`) default to `fail_closed` container isolation so untrusted binaries and exploits never silently execute on your host. Start Docker and pull `saturn-sandbox:latest` (or run `./docker/sandboxes/build.sh`). For trusted local debugging only, pass `--allow-unsafe-sandbox-fallback`.
-3. **How do I plug in my own security scripts, MCP servers, or build a custom Mode?**
-   For lightweight extensions, drop skills into `~/.saturn/skills/` or attach MCP servers via `saturn mcp add`. To package a full security workflow (prompts, Cordis plugin tools, sandbox policy, and board) as a reusable Mode, run `pnpm mode:create <name>` and configure `[modes."<name>@1"]` in `~/.saturn/config.toml` — see the [Mode Development Guide](docs/mode-development.md).
+   Modes configured to run in a container default to `fail_closed` container isolation so untrusted binaries and exploits never silently execute on your host. Start Docker and pull `saturn-sandbox:latest` (or run `./docker/sandboxes/build.sh`). For trusted local debugging only, pass `--allow-unsafe-sandbox-fallback`.
+3. **How do I plug in my own tools, MCP servers, or build a custom Mode?**
+   For lightweight extensions, drop skills into `~/.saturn/skills/` or attach MCP servers via `saturn mcp add`. To package a full domain workflow (prompts, Cordis plugin tools, sandbox policy, and board) as a reusable Mode, run `pnpm mode:create <name>` and install the generated bundle with `saturn mode install ./modes/<name>`. See the [Mode Development Guide](docs/mode-development.md).
 
 ## Responsible Use
 
-Saturn is built strictly for **authorized penetration testing, security auditing, CTF competitions, CVE research, and defensive hardening**. Unauthorized scanning, exploitation, or data access against systems you do not own or have explicit permission to test is strictly prohibited. Operators are solely responsible for obtaining proper authorization and complying with all applicable laws.
+Use Saturn and its external Modes in accordance with applicable laws and with the necessary authorization. Unauthorized scanning, exploitation, or data access against systems you do not own or have explicit permission to test is strictly prohibited. Operators are solely responsible for obtaining proper authorization and complying with all applicable laws.
 
 ## Documentation
 
-For Mode SDK APIs, full configuration templates, and built-in security Mode details, see:
+For Mode SDK APIs, full configuration templates, and external Mode installation, see:
 
 - **[Mode Quickstart (zh-CN)](docs/mode-quickstart.zh-CN.md)** — scaffold and verify your first read-only Mode with `pnpm mode:create`.
 - **[Mode Development Guide](docs/mode-development.md)** — `ModeDefinition` schema, `@saturn-universe/plugin-sdk` v1, Cordis plugin registration, and custom Mode testing.
 - **[Configuration Template](config.example.toml)** — complete starter config for providers, defaults, MCP, Web Search, plugins, and custom Modes.
-- **Built-in Security Mode**: [CTF Mode](plugins/saturn-plugin-ctf/README.md) (concurrent container solvers, platform sync, per-challenge ledgers, and live board).
 
 To report a security vulnerability, see [SECURITY.md](SECURITY.md). To contribute code and verify workspace boundaries, see [CONTRIBUTING.md](CONTRIBUTING.md).
 

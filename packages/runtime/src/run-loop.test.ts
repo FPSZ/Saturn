@@ -2346,7 +2346,7 @@ describe('createRunLoop multi-turn continuation', () => {
     const baseCfg = makeConfig();
     const config: RunConfig = {
       ...baseCfg,
-      modeRef: 'ctf@1',
+      modeRef: 'review@1',
       teamMaxDepth: 2,
       teamAsyncCoordinator: true,
       coordinatorPollIntervalMs: 600_000,

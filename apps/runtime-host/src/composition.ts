@@ -221,20 +221,6 @@ async function assembleRuntime(
     catalog,
     options.mode,
   );
-  for (const plugin of activeMode.plugins ?? []) {
-    const token = plugin.config?.board_token;
-    if (typeof token === 'string' && token.trim() && !secrets.includes(token)) {
-      secrets.push(token);
-    }
-  }
-  const catalogBoardToken = catalog?.modes?.['ctf@1']?.board_token;
-  if (
-    typeof catalogBoardToken === 'string' &&
-    catalogBoardToken.trim() &&
-    !secrets.includes(catalogBoardToken)
-  ) {
-    secrets.push(catalogBoardToken);
-  }
   const toolLayers = resolveModeToolLayers(activeMode, catalog?.workspaceTools);
   const suppressedGuidanceRoles = new Set<'main' | 'worker'>(
     (['main', 'worker'] as const).filter((role) =>
@@ -1021,16 +1007,10 @@ async function assembleRuntime(
   }
   const runtime = {
     get status() {
-      const ctfBoardUrl = pluginStatuses.get('ctf')?.boardUrl;
-      const fallbackBoardUrl = [...pluginStatuses.values()].find(
-        (entry) => typeof entry.boardUrl === 'string' && entry.boardUrl.length > 0,
+      const boardUrl = [...pluginStatuses.values()].find(
+        (entry): entry is typeof entry & { boardUrl: string } =>
+          typeof entry.boardUrl === 'string' && entry.boardUrl.length > 0,
       )?.boardUrl;
-      const boardUrl =
-        typeof ctfBoardUrl === 'string' && ctfBoardUrl.length > 0
-          ? ctfBoardUrl
-          : typeof fallbackBoardUrl === 'string'
-            ? fallbackBoardUrl
-            : undefined;
       return {
         ...saturnModel.statusSummary(),
         configSource,
@@ -1178,13 +1158,17 @@ async function assembleRuntime(
             );
             if (team.members.some(({ modeRef }) => modeRef !== undefined))
               throw new RuntimeError('INVALID_TEAM_CONFIG', 'Team member modeRef is supported by spawn_team');
-            if (activeMode.ref === 'ctf@1' || activeMode.ref.startsWith('ctf@')) {
+            if (
+              activeMode.team?.asyncCoordinator &&
+              activeMode.sandbox?.backend !== 'host' &&
+              activeMode.sandbox?.scope === 'per_run_and_worker'
+            ) {
               for (const member of team.members) {
                 if (member.parent !== 'main') continue;
                 if (typeof member.workSubpath !== 'string' || !member.workSubpath.trim()) {
                   throw new RuntimeError(
                     'INVALID_TEAM_CONFIG',
-                    `In ctf@1 mode, Depth-1 worker "${member.id}" must provide a non-empty workSubpath`,
+                    `Depth-1 worker "${member.id}" must provide a non-empty workSubpath in an async container team`,
                   );
                 }
               }
@@ -1519,8 +1503,8 @@ async function assembleRuntime(
       case 'session.list':
         return (await store.sessionList(command)) as unknown as JsonValue;
       case 'session.export': {
-        const { platformCredentials, ...page } = await store.sessionExport(command);
-        const exportSecrets = [...shared.secrets, ...platformCredentials];
+        const { toolCredentials, ...page } = await store.sessionExport(command);
+        const exportSecrets = [...shared.secrets, ...toolCredentials];
         return {
           ...page,
           records: page.records.map((record) => ({
