@@ -13,7 +13,7 @@ Saturn separates **Host control** from **untrusted workspace inputs** and **sand
 
 ### Fail-Closed Defaults & Permission Monotonicity
 
-- **Fail-Closed Sandboxes**: Modes configured with a container backend (`ctf@1` with `docker`, or custom Modes configured with `docker` / `gvisor` / `sysbox`) default to `fallback_policy = "fail_closed"`. If the container runtime is unavailable, Saturn refuses execution rather than silently running commands on the Host. Host fallback requires explicit operator opt-in (`--allow-unsafe-sandbox-fallback` or `fallback_policy = "allow_host_fallback"`).
+- **Fail-Closed Sandboxes**: Modes configured with a container backend (`docker`, `gvisor`, or `sysbox`) default to `fallback_policy = "fail_closed"`. If the container runtime is unavailable, Saturn refuses execution rather than silently running commands on the Host. Host fallback requires explicit operator opt-in (`--allow-unsafe-sandbox-fallback` or `fallback_policy = "allow_host_fallback"`).
 - **Protected Paths & Monotonic Hooks**: Even in `/permission full` mode, access to `.saturn/`, `.env*`, and non-`git` `.git` paths remains hard-denied. Plugin hooks (`RuntimeHooks.evaluateToolPermission`) can only monotonically tighten—never relax—tool permissions.
 - **Skill Path Containment**: Built-in and plugin-managed skill loaders validate paths with `realpath` containment to prevent directory traversal (`..`), absolute path escapes, and symlink escapes.
 
@@ -33,7 +33,7 @@ If you discover a security vulnerability in Saturn (including sandbox escapes, p
 
 Please include:
 
-- Affected version / commit SHA and active Mode (`default@1`, `ctf@1`, or custom Mode)
+- Affected version / commit SHA and active Mode (`default@1` or the installed Mode ref)
 - Minimal reproduction steps or proof-of-concept
 - Expected vs. actual security boundary behavior and impact assessment
 

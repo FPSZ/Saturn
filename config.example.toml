@@ -7,7 +7,7 @@ default_profile = "example/example-model"
 workspace_tools = true
 
 [run_defaults]
-mode_ref = "default@1"             # "default@1" | "ctf@1" | "<custom>@1"
+mode_ref = "default@1"             # Built-in default or an installed Mode ref
 permission_mode = "default"        # "strict" | "default" | "full"
 planner = "off"                    # "off" | "auto"
 search = "off"                     # "off" | "selective"
@@ -86,14 +86,6 @@ models = ["example-model"]
 # image = "saturn-sandbox:latest"
 # network = "none"
 # fallback_policy = "fail_closed"
-
-# Optional: local challenge board (`saturn --mode ctf@1`)
-# [modes."ctf@1"]
-# max_active_challenges = 3
-# max_helpers_per_challenge = 2
-# per_challenge_wall_time_ms = 1200000
-# board_port = 0                       # 0 selects a free loopback port
-# auto_submit = false
 
 # Optional: heavy sandbox mode for kernel/QEMU/multi-question workflows (`saturn --mode security-heavy@1`)
 # Build the sandbox image first: `./docker/sandboxes/build.sh`
